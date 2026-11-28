@@ -3,14 +3,24 @@
 // The whole screen: the intake form, then the report filling in as stream events arrive (out of
 // order is normal: each specialist reports when it is done).
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { StreamEvent } from "@/lib/contracts";
+import { isModelId, MODEL_IDS, MODELS, type ModelId, type ModelProfile } from "@/lib/models";
+import { SignInPanel, UsageStrip } from "./bits";
 import { Board } from "./board";
 import { Disagreements } from "./disagreements";
 import { ExplainerTag, PlanTag } from "./plan-tag";
-import { AUDIT_ROOM_COUNT, deriveView, isAuditRoom, reportedCount, type RunView } from "./view";
+import { postStream } from "./stream";
+import { AUDIT_ROOM_COUNT, auditCostRange, deriveView, isAuditRoom, reportedCount, roughUsd, usageLine, type RunView } from "./view";
 
-type Body = { url: string } | { sample: true };
+type Body = { url: string; profile?: ModelProfile } | { sample: true };
+type Choice = "default" | ModelId; // default: no profile sent, the service's own mix applies
+
+function costText(m: ModelId): string {
+  const r = auditCostRange({ rooms: m, judge: m });
+  return `${roughUsd(r.low)} to ${roughUsd(r.high)}`;
+}
 
 function host(url: string): string {
   try {
@@ -29,19 +39,23 @@ interface IntakeProps {
   busy: boolean;
   onStart: (b: Body) => void;
   error: string | null;
+  signedOut: boolean;
   url: string;
   setUrl: (u: string) => void;
+  model: Choice;
+  setModel: (m: Choice) => void;
 }
 
-function Intake({ busy, compact, onStart, error, url, setUrl }: IntakeProps & { compact: boolean }) {
+function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, setModel }: IntakeProps & { compact: boolean }) {
   const [empty, setEmpty] = useState(false);
   const shown = error ?? (empty && !url.trim() ? "Type a website address first, such as yourbusiness.com." : null);
   return (
+    <>
     <form
-      className={compact ? "flex flex-col gap-3 sm:flex-row sm:items-end" : "flex flex-col gap-3"}
+      className={compact ? "flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-end" : "flex flex-col gap-3"}
       onSubmit={(e) => {
         e.preventDefault();
-        if (url.trim()) onStart({ url: url.trim() });
+        if (url.trim()) onStart(model === "default" ? { url: url.trim() } : { url: url.trim(), profile: { rooms: model, judge: model } });
         else setEmpty(true);
       }}
     >
@@ -65,6 +79,31 @@ function Intake({ busy, compact, onStart, error, url, setUrl }: IntakeProps & { 
           className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-3 text-lg placeholder:text-ink-soft"
         />
       </div>
+      <div className={compact ? "min-w-0 lg:w-[22rem]" : "min-w-0"}>
+        <label htmlFor="model" className="block font-bold">
+          AI model
+        </label>
+        <select
+          id="model"
+          name="model"
+          value={model}
+          onChange={(e) => setModel(isModelId(e.target.value) ? e.target.value : "default")}
+          aria-describedby="model-help"
+          className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base"
+        >
+          <option value="default">Service default (its standard mix)</option>
+          {MODEL_IDS.map((m) => (
+            <option key={m} value={m}>
+              {MODELS[m].displayName}: {costText(m)}
+            </option>
+          ))}
+        </select>
+        {/* Hidden beside the compact form so its fields line up; still read as the select's description. */}
+        <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
+          Cost per audit: a typical run, up to the most one can cost. The model runs every specialist, the critic and the chair. Scores are computed by code, so they do
+          not change with the model.
+        </p>
+      </div>
       <div className="flex flex-wrap gap-2">
         <button type="submit" className="btn btn-ink" disabled={busy}>
           Examine this site
@@ -79,6 +118,12 @@ function Intake({ busy, compact, onStart, error, url, setUrl }: IntakeProps & { 
         </p>
       )}
     </form>
+    {signedOut && (
+      <div className="mt-4">
+        <SignInPanel what="A live audit" />
+      </div>
+    )}
+    </>
   );
 }
 
@@ -185,6 +230,22 @@ function StatusStrip({ v, busy, elapsed }: { v: RunView; busy: boolean; elapsed:
   );
 }
 
+function RunCost({ v }: { v: RunView }) {
+  const u = usageLine(v);
+  if (!u) return null;
+  const p = v.usage!.profile;
+  const who = p.rooms === p.judge ? MODELS[p.rooms].displayName : `${MODELS[p.rooms].displayName} for the specialists, ${MODELS[p.judge].displayName} for the critic and chair`;
+  return (
+    <section aria-labelledby="cost-h">
+      <h2 id="cost-h" className="text-sm font-bold">
+        What this audit cost
+      </h2>
+      <p className="mb-2 text-sm text-ink-soft">{u.calls ? who : "No AI calls were made, so this audit cost nothing."}</p>
+      <UsageStrip u={u} />
+    </section>
+  );
+}
+
 function Unreachable({ v, onStart }: { v: RunView; onStart: (b: Body) => void }) {
   const e = v.fatal!;
   return (
@@ -203,6 +264,8 @@ function Unreachable({ v, onStart }: { v: RunView; onStart: (b: Body) => void })
 export function RescueRoom() {
   const [events, setEvents] = useState<StreamEvent[]>([]);
   const [url, setUrl] = useState("");
+  const [model, setModel] = useState<Choice>("default");
+  const [signedOut, setSignedOut] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [startedAt, setStartedAt] = useState(0);
@@ -223,29 +286,15 @@ export function RescueRoom() {
     abortRef.current = ac;
     setEvents([]);
     setError(null);
+    setSignedOut(false);
     setBusy(true);
     setStartedAt(Date.now());
     setNow(Date.now());
     try {
-      const res = await fetch("/api/audit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: ac.signal });
-      if (!res.body) throw new Error("no body");
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        const batch = lines.filter((l) => l.trim()).map((l) => JSON.parse(l) as StreamEvent);
-        // A refused address arrives as one fatal error before any run: keep the visitor on the form.
-        if (!res.ok && batch[0]?.type === "error") {
-          setError(batch[0].message);
-          return;
-        }
-        if (batch.length) setEvents((prev) => [...prev, ...batch]);
-      }
-      if (!res.ok) setError("The audit could not start. Try again in a moment.");
+      const r = await postStream<StreamEvent>("/api/audit", body, ac.signal, (batch) => setEvents((prev) => [...prev, ...batch]));
+      // A refusal arrives as one fatal error before any run: keep the visitor on the form.
+      if (!r.ok && r.refusal?.code === "unauthorized") setSignedOut(true);
+      else if (!r.ok) setError(r.refusal?.message ?? "The audit could not start. Try again in a moment.");
     } catch (err) {
       if (!ac.signal.aborted) setError(`The connection dropped before the audit finished${(err as Error)?.name === "SyntaxError" ? " (a garbled reply)" : ""}. Try again, or open the recorded example.`);
     } finally {
@@ -271,17 +320,22 @@ export function RescueRoom() {
         >
           Web Rescue Room
         </button>
-        <p className="hidden text-sm font-bold sm:block">An emergency room for websites</p>
+        <nav aria-label="Main" className="flex items-center gap-5 text-sm font-bold">
+          <span className="hidden md:inline">An emergency room for websites</span>
+          <Link href="/compare" className="underline">
+            Compare models
+          </Link>
+        </nav>
       </header>
 
       {!v.run ? (
         <main>
-          <Landing busy={busy} onStart={start} error={error} url={url} setUrl={setUrl} />
+          <Landing busy={busy} onStart={start} error={error} signedOut={signedOut} url={url} setUrl={setUrl} model={model} setModel={setModel} />
         </main>
       ) : (
         <main className="space-y-8 py-6">
           <div className="border-b border-rule pb-5">
-            <Intake busy={busy} compact onStart={start} error={error} url={url} setUrl={setUrl} />
+            <Intake busy={busy} compact onStart={start} error={error} signedOut={signedOut} url={url} setUrl={setUrl} model={model} setModel={setModel} />
           </div>
           <ModeBanner v={v} />
           {v.notices.map((n, i) => (
@@ -290,6 +344,7 @@ export function RescueRoom() {
             </p>
           ))}
           <StatusStrip v={v} busy={busy} elapsed={now - startedAt} />
+          <RunCost v={v} />
           {v.fatal && !v.rooms.some((r) => r.result) ? (
             <Unreachable v={v} onStart={start} />
           ) : (

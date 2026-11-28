@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Fact, Finding, Room, RoomResult, SiteTypeGuess, StreamEvent } from "./contracts";
+import { createLlmClient } from "./llm";
 import { runAudit, type AuditDeps } from "./pipeline";
 import { critic, chair } from "./rooms/registry";
 import { fakePageContext, samplePsi } from "./testing";
@@ -133,6 +134,17 @@ describe("runAudit", () => {
     const plan = events.find((e) => e.type === "plan");
     if (plan?.type !== "plan") throw new Error("no plan");
     expect(plan.plan.now.length).toBeLessThanOrEqual(3);
+    expect(events.find((e) => e.type === "run")).toMatchObject({ mode: "code-only" });
+  });
+
+  it("sends the run's usage summary just before done when it has an LLM client", async () => {
+    const events: StreamEvent[] = [];
+    vi.stubEnv("DEEPSEEK_API_KEY", ""); // never a real provider call from a test
+    const llm = createLlmClient({ profile: { rooms: "deepseek-flash", judge: "deepseek-flash" } });
+    vi.unstubAllEnvs();
+    await runAudit({ url: "https://shop.example/", mode: "live", llm, signal: new AbortController().signal, emit: (e) => events.push(e), deps: deps([]) });
+    expect(events.slice(-2).map((e) => e.type)).toEqual(["usage", "done"]);
+    expect(events.at(-2)).toMatchObject({ usage: { calls: 0, totalUsd: 0, profile: { rooms: "deepseek-flash" } } });
     expect(events.find((e) => e.type === "run")).toMatchObject({ mode: "code-only" });
   });
 

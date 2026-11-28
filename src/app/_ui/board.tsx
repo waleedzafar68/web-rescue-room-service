@@ -16,7 +16,7 @@ const STATUS_WORDS: Record<RoomStatus, string> = {
   "timed-out": "Timed out",
 };
 
-function StatusMark({ status }: { status: RoomStatus }) {
+export function StatusMark({ status }: { status: RoomStatus }) {
   const fill = status === "done" ? "bg-ink" : status === "examining" ? "bg-yellow" : "bg-sheet";
   return (
     <span className="inline-flex items-center gap-1.5 text-sm font-bold whitespace-nowrap">

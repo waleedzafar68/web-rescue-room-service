@@ -37,6 +37,12 @@ describe("secrets", () => {
     expect(findSecretTypes(`token="${JWT}"`)).toEqual([{ type: "JSON Web Token", count: 1 }]);
   });
 
+  it("redacts a DeepSeek-shaped key", () => {
+    const key = "sk-" + "0123456789abcdef".repeat(2);
+    expect(redactSecrets(`DEEPSEEK_KEY="${key}"`)).toBe('DEEPSEEK_KEY="[redacted DeepSeek API key]"');
+    expect(findSecretTypes(key)).toEqual([{ type: "DeepSeek API key", count: 1 }]);
+  });
+
   it("leaves ordinary text alone", () => {
     const text = "Call us on 555-0100. Our sk-team builds sites.";
     expect(redactSecrets(text)).toBe(text);

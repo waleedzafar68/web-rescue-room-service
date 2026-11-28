@@ -1,16 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { AI_RUNS_PER_DAY, clientIp, LIVE_RUNS_PER_IP_PER_DAY, normalizeUrl, readCache, sameSite, takeAiRun, takeLiveRun, writeCache } from "./guard";
-
-describe("clientIp", () => {
-  const ip = (v: string) => clientIp(new Request("https://app.example/api/audit", { headers: { "x-real-ip": v } }));
-  it("keeps IPv4 as is and counts IPv6 by its /64, so rotating addresses in one /64 shares one limit", () => {
-    expect(ip("203.0.113.7")).toBe("203.0.113.7");
-    expect(ip("2001:db8:1:2::1")).toBe("2001:db8:1:2::/64");
-    expect(ip("2001:0DB8:0001:0002:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");
-    expect(ip("2001:db8::5")).toBe("2001:db8:0:0::/64");
-    expect(ip("::ffff:203.0.113.7")).toBe("::ffff:203.0.113.7");
-  });
-});
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { budgetExhausted, flagBudgetExhausted, normalizeUrl, readCache, reserve, sameSite, settle, writeCache } from "./guard";
 
 describe("normalizeUrl", () => {
   it("adds https, lower-cases the host, drops the fragment and default port", () => {
@@ -43,37 +32,68 @@ describe("sameSite", () => {
   });
 });
 
-describe("in-memory fallback (no Upstash configured)", () => {
-  it("limits live runs per IP and AI runs per day", async () => {
-    for (let i = 0; i < LIVE_RUNS_PER_IP_PER_DAY; i++) expect(await takeLiveRun("203.0.113.1")).toBe(true);
-    expect(await takeLiveRun("203.0.113.1")).toBe(false);
-    expect(await takeLiveRun("203.0.113.2")).toBe(true);
-    for (let i = 0; i < AI_RUNS_PER_DAY; i++) expect(await takeAiRun()).toBe(true);
-    expect(await takeAiRun()).toBe(false);
+// Each test uses its own UTC day: the in-memory store starts every counter at zero on a new day.
+const day = (d: string) => new Date(`${d}T12:00:00Z`);
+
+describe("per-user quotas (in-memory, no Upstash configured)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("counts audits per user per day, a comparison of N models as N", async () => {
+    const at = day("2030-01-01");
+    expect(await reserve("user-a", 4, 0, at)).toMatchObject({ ok: true });
+    expect(await reserve("user-a", 2, 0, at)).toEqual({ ok: false, reason: "audits" }); // default 5 a day
+    expect(await reserve("user-a", 1, 0, at)).toMatchObject({ ok: true });
+    expect(await reserve("user-a", 1, 0, at)).toEqual({ ok: false, reason: "audits" });
+    expect(await reserve("user-b", 1, 0, at)).toMatchObject({ ok: true });
+    expect(await reserve("user-a", 1, 0, day("2030-01-02"))).toMatchObject({ ok: true }); // a new day
   });
-  it("caches a run by URL", async () => {
-    expect(await readCache("https://cached.example/")).toBeNull();
-    await writeCache("https://cached.example/", { at: "2026-11-28T00:00:00.000Z", mode: "code-only", events: [] });
-    expect(await readCache("https://cached.example/")).toMatchObject({ mode: "code-only" });
+
+  it("reserves the worst case against the user's daily spend and settles the real cost", async () => {
+    const at = day("2030-01-03");
+    const first = await reserve("user-c", 1, 0.6, at);
+    if (!first.ok) throw new Error("expected a reservation");
+    expect(await reserve("user-c", 1, 0.6, at)).toEqual({ ok: false, reason: "user_spend" }); // 1.20 > $1.00
+    await settle(first.reservation, 0.05); // the run cost 5 cents: 55 cents come back
+    const second = await reserve("user-c", 1, 0.6, at);
+    expect(second).toMatchObject({ ok: true });
+    expect(await reserve("user-c", 1, 0.36, at)).toEqual({ ok: false, reason: "user_spend" }); // 0.05 + 0.60 + 0.36 > 1.00
+    expect(await reserve("user-c", 1, 0.35, at)).toMatchObject({ ok: true }); // exactly 1.00
+  });
+
+  it("caps the whole service's daily spend across users", async () => {
+    vi.stubEnv("SERVICE_DAILY_USD", "1.5");
+    const at = day("2030-01-04");
+    expect(await reserve("user-d", 1, 0.9, at)).toMatchObject({ ok: true });
+    expect(await reserve("user-e", 1, 0.9, at)).toEqual({ ok: false, reason: "global_spend" });
+    expect(await reserve("user-e", 1, 0.6, at)).toMatchObject({ ok: true });
+  });
+
+  it("reads the limits from the environment", async () => {
+    vi.stubEnv("SERVICE_AUDITS_PER_USER_PER_DAY", "1");
+    vi.stubEnv("SERVICE_USER_DAILY_USD", "0.10");
+    const at = day("2030-01-05");
+    expect(await reserve("user-f", 1, 0.2, at)).toEqual({ ok: false, reason: "user_spend" });
+    expect(await reserve("user-f", 1, 0.1, at)).toMatchObject({ ok: true });
+    expect(await reserve("user-f", 1, 0, at)).toEqual({ ok: false, reason: "audits" });
   });
 });
 
-describe("budgetExhausted spend stop", () => {
-  it("stops the AI path within $1 of the gateway cap, from /key/info", async () => {
-    const { vi } = await import("vitest");
-    vi.resetModules();
-    const env = { ...process.env };
-    process.env.LITELLM_BASE_URL = "https://gateway.example/litellm/v1";
-    process.env.LITELLM_API_KEY = "test-key";
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ info: { spend: 24.2, max_budget: 25 } })));
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      const { budgetExhausted } = await import("./guard");
-      expect(await budgetExhausted()).toBe(true);
-      expect(fetchMock.mock.calls[0][0]).toBe("https://gateway.example/litellm/key/info");
-    } finally {
-      process.env = env;
-      vi.unstubAllGlobals();
-    }
+describe("provider balance flag", () => {
+  it("flags one provider without stopping the other", async () => {
+    expect(await budgetExhausted("deepseek")).toBe(false);
+    await flagBudgetExhausted("deepseek");
+    expect(await budgetExhausted("deepseek")).toBe(true);
+    expect(await budgetExhausted("anthropic")).toBe(false);
+  });
+});
+
+describe("result cache (in-memory)", () => {
+  it("caches a run by URL and model profile", async () => {
+    const a = { rooms: "deepseek-flash", judge: "claude-sonnet-5-5" } as const;
+    const b = { rooms: "deepseek-flash", judge: "claude-opus-5-5" } as const;
+    expect(await readCache("https://cached.example/", a)).toBeNull();
+    await writeCache("https://cached.example/", a, { at: "2026-11-28T00:00:00.000Z", mode: "code-only", events: [] });
+    expect(await readCache("https://cached.example/", a)).toMatchObject({ mode: "code-only" });
+    expect(await readCache("https://cached.example/", b)).toBeNull();
   });
 });

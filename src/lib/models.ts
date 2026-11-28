@@ -1,0 +1,191 @@
+// The service's model registry and cost maths (docs/ARCHITECTURE.md "Service: models, cost and
+// quotas"). Prices are USD per 1M tokens, checked 2026-11-29: DeepSeek from
+// https://api-docs.deepseek.com/quick_start/pricing, Claude from Anthropic's model docs.
+// Pure: no network, no environment reads except defaultProfile().
+
+export const MODEL_IDS = ["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5", "claude-opus-5-5"] as const;
+export type ModelId = (typeof MODEL_IDS)[number];
+export type Provider = "deepseek" | "anthropic";
+
+// rooms: the ten rooms and their rebuttals. judge: the critic and the chair (requests with tier "main").
+export const ROLES = ["rooms", "judge"] as const;
+export type Role = (typeof ROLES)[number];
+
+// Which model answers each role in one audit run. A comparison uses one model for both.
+export interface ModelProfile {
+  rooms: ModelId;
+  judge: ModelId;
+}
+
+export interface Price {
+  input: number; // uncached input (DeepSeek: cache miss)
+  cacheRead: number; // cached input (DeepSeek: cache hit)
+  cacheWrite: number; // Claude 5-minute cache write; DeepSeek has none, so it is the input price
+  output: number; // includes thinking tokens
+}
+
+// Token counts of one billed attempt, in the provider-neutral shape costUsd prices.
+export interface Usage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+export interface RoleSettings {
+  // max_tokens sent is max(request maxTokens, this). Thinking counts against it on Claude and on
+  // DeepSeek with thinking on, so it carries the headroom; it is also the budgeting cap per call.
+  maxTokens: number;
+  // Claude: output_config.effort. DeepSeek: reasoning_effort, only when thinking is on.
+  effort?: "low" | "medium" | "high";
+  // DeepSeek only: thinking {type: enabled|disabled}. Claude 5.5 models always think adaptively.
+  thinking?: boolean;
+  timeoutMs: number;
+}
+
+export interface ModelSpec {
+  id: ModelId;
+  provider: Provider;
+  apiModel: string; // the id sent to the provider
+  displayName: string;
+  images: boolean; // an image request to a model without image input goes text-only
+  price: Price; // DeepSeek: off-peak
+  peakPrice?: Price; // DeepSeek only: see isPeak
+  roles: Record<Role, RoleSettings>;
+}
+
+const DEEPSEEK_ROLES: Record<Role, RoleSettings> = {
+  rooms: { maxTokens: 1_000, thinking: false, timeoutMs: 60_000 },
+  judge: { maxTokens: 8_192, thinking: true, effort: "low", timeoutMs: 150_000 },
+};
+const CLAUDE_ROLES: Record<Role, RoleSettings> = {
+  rooms: { maxTokens: 3_000, effort: "low", timeoutMs: 90_000 },
+  judge: { maxTokens: 6_000, effort: "medium", timeoutMs: 150_000 },
+};
+
+export const MODELS: Record<ModelId, ModelSpec> = {
+  "deepseek-flash": {
+    id: "deepseek-flash",
+    provider: "deepseek",
+    apiModel: "deepseek-flash",
+    displayName: "DeepSeek V4.1 Flash",
+    images: true,
+    price: { input: 0.15, cacheRead: 0.003, cacheWrite: 0.15, output: 0.6 },
+    peakPrice: { input: 0.3, cacheRead: 0.006, cacheWrite: 0.3, output: 1.2 },
+    roles: DEEPSEEK_ROLES,
+  },
+  "deepseek-v4-pro": {
+    id: "deepseek-v4-pro",
+    provider: "deepseek",
+    apiModel: "deepseek-v4-pro",
+    displayName: "DeepSeek V4 Pro",
+    images: false,
+    price: { input: 0.66, cacheRead: 0.022, cacheWrite: 0.66, output: 1.98 },
+    peakPrice: { input: 1.32, cacheRead: 0.044, cacheWrite: 1.32, output: 3.96 },
+    roles: DEEPSEEK_ROLES,
+  },
+  "claude-sonnet-5-5": {
+    id: "claude-sonnet-5-5",
+    provider: "anthropic",
+    apiModel: "claude-sonnet-5-5",
+    displayName: "Claude Sonnet 5.5",
+    images: true,
+    price: { input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 },
+    roles: CLAUDE_ROLES,
+  },
+  "claude-opus-5-5": {
+    id: "claude-opus-5-5",
+    provider: "anthropic",
+    apiModel: "claude-opus-5-5",
+    displayName: "Claude Opus 5.5",
+    images: true,
+    price: { input: 4, cacheRead: 0.2, cacheWrite: 5, output: 20 },
+    roles: CLAUDE_ROLES,
+  },
+};
+
+// Models a Claude server-side refusal fallback ("fallbacks": "default") can answer with. Billing
+// follows the model that answered; an unknown one is billed at the dearest of these.
+const FALLBACK_PRICES: Record<string, Price> = {
+  "claude-sonnet-5": { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10 },
+  "claude-opus-5": { input: 5, cacheRead: 0.5, cacheWrite: 6.25, output: 25 },
+  "claude-opus-4-8": { input: 5, cacheRead: 0.5, cacheWrite: 6.25, output: 25 },
+};
+const DEAREST = FALLBACK_PRICES["claude-opus-5"];
+
+export function isModelId(v: unknown): v is ModelId {
+  return typeof v === "string" && (MODEL_IDS as readonly string[]).includes(v);
+}
+
+// DeepSeek peak: 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. DeepSeek bills Chinese public
+// holidays off-peak; they are treated as peak here on purpose, so a holiday is over-charged, never under.
+export function isPeak(at: Date): boolean {
+  const day = at.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const m = at.getUTCHours() * 60 + at.getUTCMinutes();
+  return (m >= 60 && m < 240) || (m >= 360 && m < 600);
+}
+
+function priceFor(model: string, at: Date): Price {
+  const spec = isModelId(model) ? MODELS[model] : undefined;
+  if (!spec) return FALLBACK_PRICES[model] ?? DEAREST;
+  return spec.peakPrice && isPeak(at) ? spec.peakPrice : spec.price;
+}
+
+// Cost of one billed attempt. model is a registry id, or the provider model id that answered (a
+// Claude refusal fallback). at is when the request was made (DeepSeek peak pricing).
+export function costUsd(model: ModelId | string, usage: Usage, at: Date): number {
+  const p = priceFor(model, at);
+  return (
+    (usage.inputTokens * p.input + usage.cacheReadTokens * p.cacheRead + usage.cacheWriteTokens * p.cacheWrite + usage.outputTokens * p.output) /
+    1_000_000
+  );
+}
+
+// One attempt with every input token uncached and every allowed output token used, at the peak price.
+function attemptUsd(model: ModelId, inputTokens: number, maxTokens: number): number {
+  const p = MODELS[model].peakPrice ?? MODELS[model].price;
+  return (inputTokens * p.input + maxTokens * p.output) / 1_000_000;
+}
+
+// The most one call can cost. On Claude a refusal fallback bills the declined attempt and then a
+// second attempt at the fallback model's (possibly dearer) price, so that attempt is counted too.
+export function worstCallUsd(model: ModelId, inputTokens: number, maxTokens: number): number {
+  const fallback = MODELS[model].provider === "anthropic" ? (inputTokens * DEAREST.input + maxTokens * DEAREST.output) / 1_000_000 : 0;
+  return attemptUsd(model, inputTokens, maxTokens) + fallback;
+}
+
+// Assumptions behind a run's worst case. Measured on 2026-11-29 (three public sites, code-only):
+// every prompt was 3,000 to 10,000 characters, about 1,000 to 3,000 tokens; 4,000 adds room for the
+// screenshot and a retry's longer transcript.
+const ASSUMED_INPUT_TOKENS = 4_000;
+// rooms: ten rooms, up to four rebuttals and two retries. judge: critic, chair and one retry.
+const CALLS_PER_RUN: Record<Role, number> = { rooms: 16, judge: 3 };
+
+// The pre-run reservation for one audit with this profile, sized for every call answering in one
+// attempt. It is also the run's spend ceiling: the run client admits a call only if that call's
+// worstCallUsd (refusal fallback included) still fits, so a run never costs more than this.
+export function runEstimateUsd(profile: ModelProfile): number {
+  return ROLES.reduce((sum, role) => {
+    const model = profile[role];
+    return sum + CALLS_PER_RUN[role] * attemptUsd(model, ASSUMED_INPUT_TOKENS, MODELS[model].roles[role].maxTokens);
+  }, 0);
+}
+
+// SERVICE_DEFAULT_ROOMS_MODEL / SERVICE_DEFAULT_JUDGE_MODEL, else deepseek-flash rooms and a
+// claude-sonnet-5-5 judge. An unknown id in the environment falls back to the default.
+export function defaultProfile(): ModelProfile {
+  const rooms = process.env.SERVICE_DEFAULT_ROOMS_MODEL?.trim();
+  const judge = process.env.SERVICE_DEFAULT_JUDGE_MODEL?.trim();
+  return { rooms: isModelId(rooms) ? rooms : "deepseek-flash", judge: isModelId(judge) ? judge : "claude-sonnet-5-5" };
+}
+
+// A profile from a request body, or null when it is not one.
+export function parseProfile(v: unknown): ModelProfile | null {
+  const p = v as Partial<Record<Role, unknown>> | null;
+  return p && typeof p === "object" && isModelId(p.rooms) && isModelId(p.judge) ? { rooms: p.rooms, judge: p.judge } : null;
+}
+
+export function providersOf(profile: ModelProfile): Provider[] {
+  return [...new Set(ROLES.map((r) => MODELS[profile[r]].provider))];
+}

@@ -1,6 +1,6 @@
 import jpeg from "jpeg-js";
 import { describe, expect, it } from "vitest";
-import type { Fact, PsiResult, RoomResult } from "@/lib/contracts";
+import type { Fact, LlmClient, LlmJsonRequest, PsiResult, RoomResult } from "@/lib/contracts";
 import { fakeLlm, fakePageContext, factMap, OTHER_SITE, samplePsi, type FakeFile } from "@/lib/testing";
 import { colour, detectBuilders, normCssValue, normFamily, paletteLook, screenshotPalette } from "./collect";
 import { room } from "./index";
@@ -314,6 +314,24 @@ describe("design-slop room", () => {
     expect(result.score).toBe(70);
     expect(result.degraded).toBeUndefined();
     expectCitedFacts(facts, result);
+  });
+
+  it("ignores screenshot tells from a model that was not sent the screenshot", async () => {
+    const psi = samplePsi();
+    if (psi.ok) {
+      const data = Buffer.alloc(32 * 32 * 4, 200);
+      psi.screenshot = `data:image/jpeg;base64,${jpeg.encode({ data, width: 32, height: 32 }, 90).data.toString("base64")}`;
+    }
+    const answer = {
+      summary: "The page keeps a builder's default title, so it looks like a default.",
+      screenshot_tells: [{ tell: "bento_grid", region: "lower half", note: "Six tiles.", factIds: ["dslop.screenshot_status"] }],
+    };
+    // A text-only model (deepseek-v4-pro) answers without imageSent.
+    const textOnly: LlmClient = { json: async <T,>(req: LlmJsonRequest<T>) => ({ ok: true as const, data: req.schema.parse(answer) }) };
+    const { result } = await run({ html: page("<title>Lovable App</title><style>p{margin:0}</style>", FILLER), psi }, textOnly);
+    expect(result.usedLlm).toBe(true);
+    expect(result.findings.some((x) => x.id.startsWith("design-slop.screenshot_"))).toBe(false);
+    expect(result.notes).toContain("The screenshot layout check (bento grids, stock 3D shapes) did not run.");
   });
 
   it("LLM failure falls back to the same code-only result", async () => {

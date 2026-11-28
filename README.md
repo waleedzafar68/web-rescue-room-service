@@ -2,7 +2,7 @@
 
 Paste a website address and a panel of specialist agents audits it, argues about what to fix first, and hands back one repair plan: what to do now, next and later.
 
-Built for the SSI Agent-A-Thon 2026.
+This is the service copy of the app first built for the SSI Agent-A-Thon 2026. It calls DeepSeek and Anthropic directly with the owner's own keys, puts sign-in in front of every live audit, caps spend per user and per day, and can run one audit on up to four models side by side to compare them. It never uses the competition's LiteLLM gateway.
 
 ## What it checks
 
@@ -39,15 +39,26 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000. Every key is optional:
+Open http://localhost:3000. Every key is optional, and every key is server-only (never a `NEXT_PUBLIC_` variable):
 
-- With no keys at all the app still runs every audit in code-only mode: real measurements, scores computed in code and a plan ordered by code rules, with no AI debate.
-- `LITELLM_BASE_URL`, `LITELLM_API_KEY` and `LITELLM_MODEL` turn on the AI specialists, the critic and the chair.
+- Live audits and comparisons need a signed-in user. No auth provider is wired in yet (see `src/lib/auth.ts`), so for local development set `DEV_AUTH_USER` to any id, for example `DEV_AUTH_USER=dev-owner`. It is honoured only when `NODE_ENV` is `development` or `test` (`next dev`, the tests), so a production build answers 401 to every live request until a provider is added. When one is added, gate account creation (invite list, verified email or payment), or the per-user caps mean nothing. The recorded example needs no sign-in.
+- With no provider keys the app still runs every audit in code-only mode: real measurements, scores computed in code and a plan ordered by code rules, with no AI debate.
+- `DEEPSEEK_API_KEY` and `ANTHROPIC_API_KEY` turn on the AI specialists, the critic and the chair. `SERVICE_DEFAULT_ROOMS_MODEL` and `SERVICE_DEFAULT_JUDGE_MODEL` choose the default models (DeepSeek Flash for the rooms and Claude Sonnet 5.5 for the critic and chair unless set).
+- `SERVICE_AUDITS_PER_USER_PER_DAY` (default 5), `SERVICE_USER_DAILY_USD` (default 1.00) and `SERVICE_DAILY_USD` (default 10.00) cap use per user and for the whole service. Each run reserves its worst-case cost first and is settled with its real cost afterwards. Comparing all four models reserves about $2.77, so raise `SERVICE_USER_DAILY_USD` to compare them all.
 - `PSI_API_KEY` turns on Google's PageSpeed Insights lab results for Speed and Access. Without it those rooms say Google's data is unavailable and Access falls back to static checks.
-- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` make the per-visitor limit, the daily AI cap and the result cache shared across instances. Without them they live in one instance's memory.
+- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` make the quotas and the result cache shared across instances. Without them they live in one instance's memory, which is not a real daily cap, so in production no live run can reserve AI spend without them (runs are code-only). If Upstash is configured but unreachable, live runs are code-only too.
 - `RECORDED_ONLY=1` serves only the recorded example and makes no live calls.
 
-Fill in `.env.local` with your own values. It is ignored by git and must never be committed. On Vercel, set the same variables in the project settings.
+Fill in `.env.local` with your own values. It is ignored by git and must never be committed. When deployed, set the same variables in the host's settings.
+
+To compare models on one site (needs a signed-in user and a key for each model's provider):
+
+```sh
+curl -sN -X POST http://localhost:3000/api/compare -H 'content-type: application/json' \
+  -d '{"url":"https://example.org","models":["deepseek-flash","deepseek-v4-pro"]}'
+```
+
+Every event carries the model it belongs to, and each model's run ends with a `usage` event (cost, calls, tokens) and `done`. Model ids: `deepseek-flash`, `deepseek-v4-pro`, `claude-sonnet-5-5`, `claude-opus-5-5`. `/api/audit` also takes an optional `"profile": {"rooms": "<model id>", "judge": "<model id>"}`.
 
 Checks:
 
@@ -67,12 +78,12 @@ npm run dev
 npm run record -- https://example.org
 ```
 
-The second command runs the audit through the app's own `/api/audit` route, saves `src/data/recorded/<site>-<timestamp>.json` with a labelled banner, and regenerates `src/data/recorded/index.ts` so the newest real recording is the one replayed. Use `--base http://localhost:3123` if the app runs on another port. Run `npm test` afterwards: it checks every recording.
+Run the app with `DEV_AUTH_USER` set, since live audits need a signed-in user. The second command runs the audit through the app's own `/api/audit` route, saves `src/data/recorded/<site>-<timestamp>.json` with a labelled banner, and regenerates `src/data/recorded/index.ts` so the newest real recording is the one replayed. Use `--base http://localhost:3123` if the app runs on another port. Run `npm test` afterwards: it checks every recording.
 
 ## Documents
 
 - `docs/PLAN.md`: the implementation plan, including what was borrowed from prior work and why
-- `docs/ARCHITECTURE.md`: the contracts every room codes against
+- `docs/ARCHITECTURE.md`: the contracts every room codes against, and the service's models, cost, quotas, auth seam and comparison stream
 - `docs/research/`: the research behind the plan, with sources
 - `docs/exemplars/`: the ten category playbooks used by the benchmark coach
 
@@ -89,7 +100,8 @@ Verified on 28 November 2026, with no AI key and no PageSpeed key (code-only):
 
 Not yet verified:
 
-- Any run with the AI gateway or a PageSpeed key. The AI paths are covered by tests with a fake model only, and the PageSpeed path only by a sample response.
+- Any run with a real DeepSeek or Anthropic key, or a PageSpeed key. The AI paths are covered by tests with a stubbed DeepSeek API and a fake Claude client only, and the PageSpeed path only by a sample response.
+- A sign-in provider: none is wired in yet.
 - A deployment on Vercel, including the five-minute streamed response and the third-party lookups (DNS over HTTPS, hstspreload.org) from Vercel's network.
 - The recorded example is still the made-up placeholder until a real run is recorded.
 

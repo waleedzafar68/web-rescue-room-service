@@ -3,6 +3,7 @@
 // reshaping a type locally. Spec: docs/PLAN.md; guide for builders: docs/ARCHITECTURE.md.
 
 import type { ZodType } from "zod";
+import type { ModelId, ModelProfile, Role, Usage } from "./models";
 
 // ---------------------------------------------------------------------------------------------
 // Rooms
@@ -582,20 +583,24 @@ export interface LlmJsonRequest<T> {
   schema: ZodType<T>;
   // Default 800.
   maxTokens?: number;
-  // "main" uses LITELLM_MODEL; otherwise LITELLM_MODEL_FAST when set.
+  // "main" goes to the run profile's judge model (critic, chair); otherwise its rooms model.
   tier?: "main";
-  // Optional data:image URI (the PSI screenshot). If the model rejects images, the one retry is
-  // sent as text only.
+  // Optional data:image URI (the PSI screenshot). Dropped for a model without image input; if the
+  // model rejects it, the one retry is sent as text only.
   image?: string;
 }
 
-// Never throws. detail is plain language and safe to show; raw gateway messages never appear.
+// Never throws. detail is plain language and safe to show; raw provider messages never appear.
 export type LlmResult<T> =
-  | { ok: true; data: T }
+  // imageSent: the request that answered carried req.image. Without it the model saw no image
+  // (no image input, rejected, or unreadable), so nothing it says about the image may be used.
+  | { ok: true; data: T; imageSent?: true }
   | {
       ok: false;
-      // unavailable: no key configured, budget flag set, or this room already used its call.
-      reason: "unavailable" | "budget_exceeded" | "rate_limited" | "timeout" | "invalid_output" | "error";
+      // unavailable: no key configured for the model, or this room already used its call.
+      // budget_exceeded: the provider's balance is used up, or the call could take the run past its
+      // spend ceiling. refused: the model declined (Claude stop_reason "refusal" after fallbacks).
+      reason: "unavailable" | "budget_exceeded" | "rate_limited" | "timeout" | "invalid_output" | "refused" | "error";
       detail: string;
     };
 
@@ -792,6 +797,9 @@ export type ErrorCode =
   | "rate_limited" // visitor's daily live runs used; a recorded run follows
   | "contract_violation" // a room returned facts or findings outside the contract; they were dropped
   | "deadline" // the run deadline cut some work short
+  | "unauthorized" // no signed-in user (sent with HTTP 401)
+  | "quota_exceeded" // a comparison was refused by the per-user or global daily quota
+  | "model_unavailable" // a requested model is unknown, has no key configured, or its provider balance is used up
   | "internal";
 
 // Every event carries t: milliseconds since the run started, used for replay pacing.
@@ -830,9 +838,66 @@ export type StreamEvent =
       finalUrl?: string;
     }
   | { type: "heartbeat"; t: number }
+  // Sent just before done whenever the run had an LLM client (zero calls in code-only mode).
+  | { type: "usage"; t: number; usage: RunUsageSummary }
   | { type: "done"; t: number; llmCalls: number };
 
 export type StreamEventType = StreamEvent["type"];
+
+// ---------------------------------------------------------------------------------------------
+// Service: per-call usage, run summaries and the comparison stream (docs/ARCHITECTURE.md
+// "Service: models, cost and quotas"; registry and prices in src/lib/models.ts)
+// ---------------------------------------------------------------------------------------------
+
+// How one HTTP call to a provider ended. ok: valid JSON that passed the schema. invalid_output and
+// truncated (hit max_tokens) are followed by the one retry. schema_rejected: Claude refused the
+// structured-output schema, re-sent without it. image_rejected: re-sent as text only.
+export type LlmCallOutcome =
+  | "ok"
+  | "invalid_output"
+  | "truncated"
+  | "refused"
+  | "schema_rejected"
+  | "image_rejected"
+  | "budget_exceeded"
+  | "rate_limited"
+  | "timeout"
+  | "error";
+
+// One HTTP call to a provider. Calls the run's spend ceiling refused before sending are not recorded.
+export interface LlmCallRecord {
+  label: string; // room or stage: "content", "critic", "speed:rebuttal"
+  role: Role;
+  model: ModelId; // requested
+  servedBy: string; // provider model id that answered; differs from model after a Claude refusal fallback
+  outcome: LlmCallOutcome;
+  at: string; // ISO time the request was sent (prices DeepSeek peak hours)
+  latencyMs: number;
+  usage: Usage; // summed over every billed attempt of the call
+  costUsd: number; // each attempt priced at the model that ran it
+}
+
+export interface RoleUsage {
+  model: ModelId;
+  calls: number;
+  costUsd: number;
+  inputTokens: number; // uncached + cache read + cache write
+  outputTokens: number; // includes thinking
+}
+
+export interface RunUsageSummary {
+  profile: ModelProfile;
+  budgetUsd: number; // the run's spend ceiling (its pre-run reservation)
+  totalUsd: number;
+  calls: number; // HTTP calls, retries included
+  byRole: Record<Role, RoleUsage>;
+  records: LlmCallRecord[];
+}
+
+// POST /api/compare streams these: every event of one model's run carries that model's id, so a
+// client demultiplexes by model. An event without model concerns the whole comparison: only a
+// fatal error sent before any run started (quota_exceeded or model_unavailable).
+export type CompareStreamEvent = StreamEvent & { model?: ModelId };
 
 // An event before the emitter stamps t on it.
 type OmitT<E> = E extends unknown ? Omit<E, "t"> : never;

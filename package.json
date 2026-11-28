@@ -11,6 +11,7 @@
     "record": "node scripts/record.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "1.8.0",
     "@upstash/ratelimit": "2.2.1",
     "@upstash/redis": "1.41.0",
     "cheerio": "1.2.0",

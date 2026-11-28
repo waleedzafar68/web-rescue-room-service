@@ -197,7 +197,7 @@ export function fakeLlm(answer: (req: LlmJsonRequest<unknown>) => unknown): LlmC
       const raw = answer(req as LlmJsonRequest<unknown>);
       if (raw === undefined) return { ok: false, reason: "unavailable", detail: "The AI gateway is not configured." };
       const parsed = req.schema.safeParse(raw);
-      return parsed.success ? { ok: true, data: parsed.data } : { ok: false, reason: "invalid_output", detail: "invalid" };
+      return parsed.success ? { ok: true, data: parsed.data, ...(req.image ? { imageSent: true as const } : {}) } : { ok: false, reason: "invalid_output", detail: "invalid" };
     },
   };
 }

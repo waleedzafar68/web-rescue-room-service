@@ -17,6 +17,8 @@ export const SECRET_PATTERNS: SecretPattern[] = [
   { type: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { type: "Stripe secret key", re: /\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b/g },
   { type: "Anthropic API key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
+  // "sk-" and 32 lower-case hex characters: too short for the OpenAI shape below.
+  { type: "DeepSeek API key", re: /\bsk-[a-f0-9]{32}\b/g },
   // Prefixed project keys, or a legacy key of 40+ letters and digits; bare "sk-" CSS class names
   // such as spinner kits ("sk-fading-circle") do not match.
   { type: "OpenAI API key", re: /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{40,}\b)/g },

@@ -40,7 +40,7 @@ Static data a room ships (phrase lists, marker tables, playbook JSON) goes in it
 
 ## How a run works
 
-1. `POST /api/audit` normalises the URL and applies the guard chain (`src/lib/guard.ts`): forgery rules, per-URL cache, per-IP daily limit, AI budget flag and daily AI cap.
+1. `POST /api/audit` normalises the URL and applies the guard chain (`src/lib/guard.ts`, `src/lib/auth.ts`): forgery rules, a signed-in user (401 otherwise), the model profile, the cache for this URL and profile, the provider balance flag, then the per-user and global daily quotas. See "Service: models, cost and quotas".
 2. `runAudit` (`src/lib/pipeline.ts`) starts PSI and the guarded page fetch together. A page that is not HTTP 200 HTML on the submitted site ends the run as unreachable before any room starts.
 3. Every room's `collect(ctx)` starts at once. Facts stream to the browser as each finishes.
 4. Scout's `interpret` runs first. Every other room's `interpret` waits for Scout's site type (at most 60 s, then `"other"`). The coach's `interpret` also waits until every other room has collected.
@@ -210,10 +210,12 @@ const r = await llm?.json({
   maxTokens: 800,
   image: screenshotDataUri, // optional; retried as text only if the model rejects images
 });
+// r.imageSent is true only when the answering request carried the image; without it, ignore
+// anything the model says about the image (a text-only model, or the image was rejected).
 if (!r?.ok) { /* code-only result; r.detail is safe to show */ }
 ```
 
-Helpers in `src/lib/llm.ts`: `zTarget`, `zSeverity`, `zEffort`, `zImpact`, `zAction`, `zConfidence`, `zFindingKind`, `zFactIds(facts)` (drops unknown ids, requires one known id), `targetsForPrompt(ids)` and `isVerbatim(quote, pageText)` to reject invented quotes. State the exact flat JSON shape with a short filled example in `task`. The model never returns a score; compute it from its per-item answers. Validate quotes and fact ids before using anything. Failure reasons are `unavailable`, `budget_exceeded`, `rate_limited`, `timeout`, `invalid_output` and `error`; treat all of them the same way: fall back to code.
+Helpers in `src/lib/llm.ts`: `zTarget`, `zSeverity`, `zEffort`, `zImpact`, `zAction`, `zConfidence`, `zFindingKind`, `zFactIds(facts)` (drops unknown ids, requires one known id), `targetsForPrompt(ids)` and `isVerbatim(quote, pageText)` to reject invented quotes. State the exact flat JSON shape with a short filled example in `task`. The model never returns a score; compute it from its per-item answers. Validate quotes and fact ids before using anything. Failure reasons are `unavailable`, `budget_exceeded`, `rate_limited`, `timeout`, `invalid_output`, `refused` and `error`; treat all of them the same way: fall back to code. Rooms never see which model answered: a request goes to the run's rooms model, or to its judge model when it sets `tier: "main"` (critic and chair only).
 
 `rebut` is optional. When one of your findings is in one of the first two conflicts, it gets the conflict, the side, the cited facts and the site type, and returns at most about 60 plain words with `concedes`.
 
@@ -232,9 +234,9 @@ Helpers in `src/lib/llm.ts`: `zTarget`, `zSeverity`, `zEffort`, `zImpact`, `zAct
 
 ## Stream, modes and recorded runs
 
-The browser receives newline-delimited JSON `StreamEvent`s, each with `t` in milliseconds since the run started: `run`, `room_started`, `facts`, `room_finished`, `prepass`, `conflict`, `rebuttal`, `ruling`, `plan`, `error`, `heartbeat`, `done`. `run.mode` is `live`, `code-only` (no key, budget spent or daily AI cap reached) or `recorded`. A replay carries `run.recorded` for the banner; a cache replay carries `run.cachedFrom`.
+The browser receives newline-delimited JSON `StreamEvent`s, each with `t` in milliseconds since the run started: `run`, `room_started`, `facts`, `room_finished`, `prepass`, `conflict`, `rebuttal`, `ruling`, `plan`, `error`, `heartbeat`, `usage`, `done`. `usage` comes just before `done` (see "Service: models, cost and quotas"). `run.mode` is `live`, `code-only` (no key for the profile's models, a provider balance used up, or a daily spend cap reached) or `recorded`. A replay carries `run.recorded` for the banner; a cache replay carries `run.cachedFrom`.
 
-`src/data/recorded/placeholder.json` is a made-up run for building the screen. To record a real one, run a live audit and save its events:
+`src/data/recorded/placeholder.json` is a made-up run for building the screen. To record a real one, run a live audit and save its events (live audits need a signed-in user; under `next dev`, set `DEV_AUTH_USER`):
 
 ```sh
 curl -sN -X POST http://localhost:3000/api/audit -H 'content-type: application/json' -d '{"url":"https://example.org"}' > run.ndjson
@@ -245,8 +247,78 @@ Then import it in `src/lib/recorded.ts` ahead of the placeholder; `src/lib/recor
 
 ## Environment
 
-Names only (values live in `.env.local` locally and in Vercel settings; never read, print or commit them, and never use a `NEXT_PUBLIC_` prefix): `LITELLM_BASE_URL`, `LITELLM_API_KEY`, `LITELLM_MODEL`, `PSI_API_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `RECORDED_ONLY`. Without the LiteLLM variables every run is code-only. Without `PSI_API_KEY`, `ctx.psi` resolves to `no_key`. Without Upstash the limits and cache are per-instance memory. `RECORDED_ONLY=1` serves only the recorded run.
+Names only (values live in `.env.local` locally and in the host's settings; never read, print or commit them, and never use a `NEXT_PUBLIC_` prefix): `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `SERVICE_DEFAULT_ROOMS_MODEL`, `SERVICE_DEFAULT_JUDGE_MODEL`, `SERVICE_AUDITS_PER_USER_PER_DAY`, `SERVICE_USER_DAILY_USD`, `SERVICE_DAILY_USD`, `DEV_AUTH_USER`, `PSI_API_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `RECORDED_ONLY`. Without a provider key, runs whose profile needs it are code-only. Without `PSI_API_KEY`, `ctx.psi` resolves to `no_key`. Without Upstash the quotas and cache are per-instance memory, and in production no live run can reserve spend (runs are code-only). `RECORDED_ONLY=1` serves only the recorded run. This service never uses the competition's LiteLLM gateway or any `LITELLM_*` variable.
 
 ## Installed libraries
 
 Use these; `package.json` is closed to rooms. `cheerio` (HTML), `robots-parser` (RFC 9309 groups), `zod` (schemas), `jsonrepair` (used by the LLM helper), `exifr` (XMP and IPTC from a 64 KB buffer), `defuddle` and `linkedom` (main-content extraction; ESM, check it bundles before relying on it), `postcss` (CSS parsing), `culori` (colour maths), `jpeg-js` and `quantize` (screenshot palette), `syllable`, `flesch`, `gunning-fog` (readability), `nspell` and `dictionary-en` (spelling, optional). Sitemaps are fetched with `ctx.fetcher`, not `sitemapper`, which would bypass `safeFetch`.
+
+## Service: models, cost and quotas
+
+This copy is a separate service. It calls DeepSeek and Anthropic directly with the owner's server-only keys and never uses the competition's LiteLLM gateway. The shapes below are the contract for the benchmark script and the compare page: types in `src/lib/contracts.ts` and `src/lib/models.ts`, behaviour in the files named.
+
+### Models (`src/lib/models.ts`)
+
+`MODEL_IDS`: `deepseek-flash`, `deepseek-v4-pro`, `claude-sonnet-5-5`, `claude-opus-5-5`. `MODELS[id]` is a `ModelSpec`: `provider` (`deepseek` or `anthropic`), `apiModel`, `displayName`, `images`, `price` and, for DeepSeek, `peakPrice` (USD per 1M tokens: `input`, `cacheRead`, `cacheWrite`, `output`), and `roles` settings.
+
+| Model | Images | Input (cache miss / hit) | Output | Rooms | Judge |
+|---|---|---|---|---|---|
+| `deepseek-flash` | yes | 0.15 / 0.003 off-peak, 0.30 / 0.006 peak | 0.60 off-peak, 1.20 peak | thinking off, max_tokens 1,000 | thinking on (`reasoning_effort` low), 8,192 |
+| `deepseek-v4-pro` | no (sent text only) | 0.66 / 0.022 off-peak, 1.32 / 0.044 peak | 1.98 off-peak, 3.96 peak | as flash | as flash |
+| `claude-sonnet-5-5` | yes | 2.00 / cache read 0.10, write 2.50 | 10.00 | effort low, max_tokens 3,000 | effort medium, 6,000 |
+| `claude-opus-5-5` | yes | 4.00 / cache read 0.20, write 5.00 | 20.00 | effort low, max_tokens 3,000 | effort medium, 6,000 |
+
+- **Roles.** `rooms` is the ten rooms and their rebuttals; `judge` is the critic and the chair (requests with `tier: "main"`). A `ModelProfile` is `{ rooms: ModelId, judge: ModelId }`. `defaultProfile()` reads `SERVICE_DEFAULT_ROOMS_MODEL` and `SERVICE_DEFAULT_JUDGE_MODEL` (default `deepseek-flash` and `claude-sonnet-5-5`); `parseProfile(body)` accepts only known ids.
+- **max_tokens** sent is `max(request maxTokens, role maxTokens)`. Thinking counts against it (Claude always thinks adaptively; Opus 5.5 cannot turn it off), so the role value carries the headroom; the rooms' own 200 to 1,800 are never sent raw to Claude.
+- **Peak** (`isPeak`): 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. DeepSeek bills Chinese public holidays off-peak; this service charges them as peak, so it over-charges a holiday and never under-charges.
+- **`costUsd(model, usage, at)`** is pure: `usage` is `{ inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens }` (DeepSeek cache miss is `inputTokens`, cache hit is `cacheReadTokens`; output includes thinking), priced at the time `at`. `model` may also be a Claude fallback model that answered (`claude-sonnet-5`, `claude-opus-5`, `claude-opus-4-8`); an unknown one is billed at the dearest of those.
+- **`worstCallUsd(model, inputTokens, maxTokens)`** is the most one call can cost: every input token uncached and every allowed output token used, at the peak price. On Claude it adds a second attempt at the dearest fallback price ($5 / $25), because a refusal fallback bills the declined attempt and then the fallback model.
+- **`runEstimateUsd(profile)`** is a run's pre-run reservation and its spend ceiling: 16 room calls and 3 judge calls (rebuttals and one retry each included), 4,000 input tokens each (measured prompts were 1,000 to 3,000 tokens), every allowed output token used in one attempt, at the peak price. Per model, for both roles: flash $0.0715, v4-pro $0.2610, Sonnet $0.8120, Opus $1.6240; the default profile $0.2424. The run client admits a call only if the spend so far, plus the worst case of calls in flight, plus that call's `worstCallUsd` (refusal fallback included; input sized at one token per two UTF-8 bytes) fits under it, so a run never costs more; refused calls fall back to code.
+
+### Transports (`src/lib/llm.ts`)
+
+`createLlmClient({ profile, signal, budgetUsd?, onBudgetExceeded?(provider), anthropic?, now? })` returns an `LlmRunClient`: `available` (keys exist for every provider the profile needs), `profile`, `forRoom(label)`, `calls()`, `summary()` and `close()`. `close()` ends the run: no queued call or retry starts afterwards, and it returns the amount to settle the quota with, the spend so far plus the worst case of calls still in flight (the pipeline stops waiting for slow stages but cannot cancel their requests). Prompt building, delimiter neutralising, secret redaction, zod validation and the one retry are shared by both providers. The retry after a cut-off reply runs at effort `low`, since thinking counts against `max_tokens`.
+
+- **DeepSeek:** `fetch` to `https://api.deepseek.com/chat/completions` with `DEEPSEEK_API_KEY`, `response_format: {type: "json_object"}` (every prompt says "JSON", which the mode requires), `thinking: {type: "disabled"}` and `temperature: 0` for rooms, `thinking: {type: "enabled"}` with `reasoning_effort` for the judge. Usage from `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`, `completion_tokens`. 402 is "insufficient balance", 429 a rate limit, 500 and 503 get the same one short wait. Only `finish_reason` `stop` is parsed: `length` is a truncation, `content_filter` a refusal, and anything else (`insufficient_system_resource`, `aborted`) an error, since jsonrepair would close a cut-off fragment into a valid-looking object. A busy DeepSeek sends headers at once and blank keep-alive lines until it answers, so a timeout while the body is read is a `timeout`, not an empty reply.
+- **Claude:** the official SDK (`@anthropic-ai/sdk`, `client.beta.messages.create`, `maxRetries: 0`) with `ANTHROPIC_API_KEY`. No temperature, top_p, top_k, thinking field or prefill. `output_config.effort` per role, and `output_config.format` (a JSON schema from `z.toJSONSchema`) when the request schema has no open-keyed objects; a 400 whose message names the schema re-sends without it and remembers the room label (rooms build a fresh schema object per call). Other 400s are errors, except one naming the image (retried text-only) or a low credit balance (`budget_exceeded`); the message is read in memory only. 500 and 529 get one short wait. An image Claude cannot take (not JPEG, PNG, GIF or WebP base64) is not sent. `fallbacks: "default"` with beta `server-side-fallback-2026-07-01` retries a policy decline on Anthropic's recommended model; every attempt in `usage.iterations` is billed at the model that ran it. `stop_reason` is checked before content: `refusal` becomes reason `refused`, `max_tokens` a truncation.
+- **Errors** are classified by status and type only: balance used up (402, `billing_error`) gives `budget_exceeded` and calls `onBudgetExceeded(provider)`; 429 waits once if `retry-after` is at most 10 s, then `rate_limited`; aborts and timeouts give `timeout`; a rejected image is retried text-only once. A call that timed out, was aborted or lost its connection reports no usage but may still be billed, so it is charged its `worstCallUsd`. Raw provider messages are never forwarded or logged (logs carry status, type and the request id).
+- **Tests** inject a fake SDK client (`anthropic`) and stub `fetch`; nothing in the suite reaches a provider.
+
+### Usage records and the `usage` event (`src/lib/contracts.ts`)
+
+Every HTTP call is an `LlmCallRecord`: `label` ("content", "critic", "speed:rebuttal"), `role`, `model` (requested), `servedBy` (the provider's model id that answered; differs after a Claude refusal fallback), `outcome` (`ok`, `invalid_output`, `truncated`, `refused`, `schema_rejected`, `image_rejected`, `budget_exceeded`, `rate_limited`, `timeout`, `error`), `at`, `latencyMs`, `usage` and `costUsd` (a timeout or dropped connection: zero usage, charged its worst case). Calls the run budget refused before sending are not recorded.
+
+`summary()` is a `RunUsageSummary`: `profile`, `budgetUsd`, `totalUsd`, `calls`, `byRole.rooms` and `byRole.judge` (`model`, `calls`, `costUsd`, `inputTokens`, `outputTokens`) and `records`. `runAudit` streams it as `{ type: "usage", t, usage }` just before `done` whenever it was given a run client, with zero calls in code-only mode. A cache replay repeats the original run's usage event; it cost nothing to replay.
+
+### Comparisons (`src/lib/compare.ts`, `POST /api/compare`)
+
+`runComparison({ url, models, userId, signal, emit, deps?, llmFor? })` runs the full pipeline once per model (1 to 4 distinct ids, each model used for both rooms and judge), in parallel. The page fetch, PSI and every room's `collect` run once and are shared (one memoised fetcher, one collect promise per room; `compare.test.ts` proves the facts are identical). It refuses before any run if a model has no key or its provider's balance flag is set (`model_unavailable`), or if the quota reservation fails (`quota_exceeded`), emitting one fatal error with no `model`. It returns `{ ok, totalUsd, usage: { [model]: RunUsageSummary } }` and settles the quota with each client's `close()` (real cost plus calls still in flight at their worst case) even if the visitor leaves.
+
+`POST /api/compare` takes `{ "url": "...", "models": ["deepseek-flash", "claude-sonnet-5-5"] }` and streams NDJSON `CompareStreamEvent`s: a `StreamEvent` plus `model`. Each model's run is a complete stream of its own (`run` ... `usage`, `done`), interleaved with the others; demultiplex by `model`. 400 for a bad body, URL or model list, 401 without a user. There is no result cache for comparisons.
+
+`POST /api/audit` accepts an optional `profile: { rooms, judge }` (400 if unknown); without it the default profile applies.
+
+### Screens (`src/app/_ui/`)
+
+- The audit form has an "AI model" select: the service default (no profile sent) or one model for both roles, each with a cost range from `auditCostRange` in `view.ts` (a typical run at the off-peak price, up to `runEstimateUsd`; the typical token counts are a guess until the benchmark measures them). The result shows cost, time, calls and failed calls from the `usage` event.
+- `/compare` (`compare-room.tsx`) posts 2 to 4 models to `/api/compare`. `compare-view.ts` demultiplexes the stream into one `deriveView` column per model; once every column has finished or stopped, `agreedNow` marks NOW items present in every model's plan (matched by finding id). Scores are shown once, since code computes them.
+- A 401 shows a "Sign in to run live audits" panel linking to `/sign-in`, a placeholder until an auth provider is chosen. Quota refusals and the code-only spend notices name the limit from `quotaLimits()`.
+
+### Auth and quotas (`src/lib/auth.ts`, `src/lib/guard.ts`)
+
+- `getUser(req): Promise<{ id, email? } | null>`. No provider is chosen yet: it returns null, except `DEV_AUTH_USER` when `NODE_ENV` is `development` or `test` (any other value, `production` included, ignores it). Live audits and comparisons answer 401 with one JSON line `{ "type": "error", "code": "unauthorized", ... }` without a user; the recorded example stays public. To add Clerk, Auth0 or another provider, replace the body of `getUser` only, and gate account creation (invite list, verified email or payment): with free sign-up the per-user caps mean nothing and only `SERVICE_DAILY_USD` binds.
+- `reserve(userId, runs, estimateUsd)` takes, all or nothing and atomically (a Lua script on Upstash, else memory): `runs` audits against `SERVICE_AUDITS_PER_USER_PER_DAY` (default 5; a comparison of N models counts N), and `estimateUsd` against `SERVICE_USER_DAILY_USD` (default 1.00) and the service-wide `SERVICE_DAILY_USD` (default 10.00). Days are UTC; user ids are hashed in storage keys. It refuses with `audits`, `user_spend`, `global_spend` or `store`: a reservation that would spend is refused when a configured Upstash fails, or in production without Upstash, because fresh in-memory counters would hand everyone a new allowance (a free code-only reservation still falls back to memory). `settle(reservation, actualUsd)` replaces the estimate with the amount from the run client's `close()`; the audits stay counted.
+- Both routes read the body through `readBody(request, 4096)`, which stops reading past 4 KB (413) whether or not a `content-length` is sent.
+- `/api/audit` reserves `runEstimateUsd(profile)`. A spend or `store` refusal downgrades the run to code-only (reserving no spend); an audits refusal streams `rate_limited` and the recorded run, as before. A run downgraded by the user's own spend limit is not cached for others.
+- With the default caps, a user's reservations must fit in $1.00 at once: a comparison of all four models reserves $2.77 and is refused until `SERVICE_USER_DAILY_USD` is raised; flash plus v4-pro ($0.33) fits.
+- `budgetExhausted(provider)` and `flagBudgetExhausted(provider)`: a provider that answered "insufficient balance" is skipped for an hour, without stopping the other provider.
+- The result cache key is URL plus model profile.
+
+
+### Model benchmark (`scripts/benchmark.mjs`, `src/lib/bench/`)
+
+`node scripts/benchmark.mjs --dry-run` prints the matrix (default sites gov.uk, smashingmagazine.com, basecamp.com, givedirectly.org, allbirds.com, python.org; all four models; one repeat), its worst-case cost from the price table and the `SERVICE_*` caps the running app needs. A real run drives `POST /api/compare` on the running app (`npm run dev` with `DEV_AUTH_USER`), needs `--max-usd` and stops before any comparison or judge pass whose worst case would pass it. The judge (default `claude-opus-5-5`, `--judge none` to skip, optional `--judge2 deepseek-v4-pro`) runs in the script through `createLlmClient`, so run it as `node --env-file=.env.local scripts/benchmark.mjs ...`. It writes `reports/benchmark-<timestamp>.md`, `.json` and `.events.ndjson`.
+
+- `metrics.ts`: per run, from the compare stream only: rooms that used the model, first-try valid and retry rates from the call records, outcomes (refused, timeout, invalid, ...), fact ids cited but not in the facts, finding evidence not verbatim in any fact, latency per role, tokens, cost, critic rulings, plan NOW ids and their Jaccard overlap between models.
+- `judge.ts`: one blind item per room the models answered, plus the critic and the plan; candidates are shuffled per item from the seed, labelled A to D and stripped of model names; four 1-5 criteria rescaled to 0-100; agreement and self-preference between two judges.
+- `run.ts` (the loop, estimate and budget) and `report.ts` (summary, recommendation rule: the cheapest model within `--within` points of the best quality among models whose answer was used in at least 90% of rooms, markdown).

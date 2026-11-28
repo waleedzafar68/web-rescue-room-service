@@ -325,6 +325,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
 
   // One LLM call: explain the code facts, and judge the screenshot when the model can see it.
   let usedLlm = false;
+  let sawShot = false; // the model that answered was actually sent the screenshot
   let llmDetail: string | null = llm ? null : "No AI explanation; every score and finding here comes from code.";
   const shot = str(v("screenshot"));
   if (llm && !lowCoverage) {
@@ -344,7 +345,8 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
       const summary = r.data.summary.trim();
       if (summary && !/\b(score[sd]?|grade[sd]?|\d+\s*(\/|out of)\s*100)\b|\b(made|built|generated|written|created) (by|with|using) (an? )?(AI|LLM|ChatGPT|language model)\b|\bAI[- ](made|built|generated|written)\b/i.test(summary))
         notes.unshift(summary);
-      if (shot)
+      sawShot = !!shot && r.imageSent === true;
+      if (sawShot)
         for (const t of r.data.screenshot_tells)
           findings.push(
             make({
@@ -361,7 +363,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
           );
     } else llmDetail = `No AI explanation (${r.detail}); every score and finding here comes from code.`;
   }
-  if (!usedLlm && !lowCoverage) notes.push("The screenshot layout check (bento grids, stock 3D shapes) did not run.");
+  if (!lowCoverage && (!usedLlm || (shot && !sawShot))) notes.push("The screenshot layout check (bento grids, stock 3D shapes) did not run.");
 
   if (lowCoverage)
     return {

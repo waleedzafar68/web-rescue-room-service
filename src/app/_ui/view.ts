@@ -15,10 +15,12 @@ import {
   type RoomId,
   type RoomResult,
   type Ruling,
+  type RunUsageSummary,
   type Severity,
   type SiteType,
   type StreamEvent,
 } from "@/lib/contracts";
+import { costUsd, ROLES, runEstimateUsd, type ModelProfile } from "@/lib/models";
 
 export type RoomStatus = "waiting" | "examining" | "done" | "no-opinion" | "timed-out";
 
@@ -41,12 +43,13 @@ export interface RunView {
   plan: ActionPlan | null;
   fatal: Extract<StreamEvent, { type: "error" }> | null;
   notices: string[]; // non-fatal errors worth showing (rate limit, deadline)
+  usage: RunUsageSummary | null; // the run's cost and calls, sent just before done
   done: boolean;
   lastT: number;
 }
 
 export function emptyView(): RunView {
-  return { run: null, rooms: [], facts: new Map(), prepass: null, conflicts: [], rebuttals: [], rulings: [], plan: null, fatal: null, notices: [], done: false, lastT: 0 };
+  return { run: null, rooms: [], facts: new Map(), prepass: null, conflicts: [], rebuttals: [], rulings: [], plan: null, fatal: null, notices: [], usage: null, done: false, lastT: 0 };
 }
 
 export function deriveView(events: StreamEvent[]): RunView {
@@ -97,6 +100,9 @@ export function deriveView(events: StreamEvent[]): RunView {
       case "error":
         if (e.fatal) v.fatal = e;
         else if (e.code === "rate_limited" || e.code === "deadline") v.notices.push(e.message);
+        break;
+      case "usage":
+        v.usage = e.usage;
         break;
       case "done":
         v.done = true;
@@ -178,6 +184,50 @@ export function scoreParts(r: RoomResult): { big: string; small: string } | null
 // Share of the scale, for the small bar under a score; null when the score is not measured.
 export function scoreShare(r: RoomResult): number | null {
   return r.score === null ? null : Math.max(0, Math.min(1, r.score / r.outOf));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cost and usage
+// ---------------------------------------------------------------------------------------------
+
+// shortcut: typical token counts are a guess from measured prompt sizes (1,000 to 3,000 tokens);
+// replace them with the benchmark's measured medians once it has run on real sites.
+const TYPICAL: Record<(typeof ROLES)[number], { calls: number; input: number; output: number }> = {
+  rooms: { calls: 12, input: 2_000, output: 500 },
+  judge: { calls: 2, input: 4_000, output: 2_000 },
+};
+const OFF_PEAK = new Date("2026-11-28T12:00:00Z"); // a Saturday, so DeepSeek's off-peak price
+
+// A rough cost per audit: a typical run at the off-peak price, up to the worst case the service
+// reserves before the run (runEstimateUsd), which no run can exceed.
+export function auditCostRange(profile: ModelProfile): { low: number; high: number } {
+  const low = ROLES.reduce((sum, role) => {
+    const t = TYPICAL[role];
+    return sum + t.calls * costUsd(profile[role], { inputTokens: t.input, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: t.output }, OFF_PEAK);
+  }, 0);
+  return { low, high: runEstimateUsd(profile) };
+}
+
+// Two significant figures is enough for an estimate: $0.011, $0.16, $1.62.
+export function roughUsd(n: number): string {
+  return `$${n < 0.1 ? n.toFixed(3) : n.toFixed(2)}`;
+}
+
+// A billed amount, precise enough to compare cheap models: $0.0072, $0.164, $1.62.
+export function usd(n: number): string {
+  return `$${n === 0 ? "0.00" : n < 0.01 ? n.toFixed(4) : n < 1 ? n.toFixed(3) : n.toFixed(2)}`;
+}
+
+export interface UsageLine {
+  usd: number;
+  calls: number;
+  failed: number; // calls that did not end with a valid answer (retries and refusals included)
+  ms: number;
+}
+
+export function usageLine(v: RunView): UsageLine | null {
+  if (!v.usage) return null;
+  return { usd: v.usage.totalUsd, calls: v.usage.calls, failed: v.usage.records.filter((r) => r.outcome !== "ok").length, ms: v.lastT };
 }
 
 export function isAuditRoom(id: RoomId): id is AuditRoomId {

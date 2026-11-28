@@ -1,12 +1,18 @@
-// The LLM call helper (PLAN "Repeatable scores and structured output without JSON mode"): plain
-// fetch to an OpenAI-compatible LiteLLM gateway, the exact JSON shape stated in the prompt,
-// response_format sent optimistically and dropped per model on a 400, code fences stripped,
-// jsonrepair on a parse failure, zod validation, exactly one retry carrying the validation error,
-// LiteLLM error mapping (budget_exceeded vs throttling), and a typed "unavailable" result when no
-// key is configured. It never throws and never forwards a raw gateway message.
+// The LLM call helper (PLAN "Repeatable scores and structured output without JSON mode"), service
+// edition: each request goes to the model the run's profile names for its role (rooms, or the judge
+// for tier "main"), over that provider's own API with the owner's server-only key: DeepSeek over its
+// OpenAI-format REST API in JSON mode, Claude over the official SDK with structured outputs where
+// the schema allows. The exact JSON shape is stated in the prompt, code fences are stripped,
+// jsonrepair runs on a parse failure, zod validates, and exactly one retry carries the validation
+// error. Insufficient balance, rate limits, timeouts and refusals are classified; a raw provider
+// message is never forwarded or logged. Every HTTP call is recorded with usage, cost, latency, the
+// model that answered and its outcome, and a run never spends past its budget. It never throws.
 
+import Anthropic from "@anthropic-ai/sdk";
+import { transformJSONSchema } from "@anthropic-ai/sdk/lib/transform-json-schema";
+import type { BetaMessage, BetaMessageParam, MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { jsonrepair } from "jsonrepair";
-import { z } from "zod";
+import { z, type ZodType } from "zod";
 import {
   ACTIONS,
   CONFIDENCES,
@@ -17,12 +23,30 @@ import {
   TARGETS,
   TARGET_IDS,
   type Fact,
+  type LlmCallOutcome,
+  type LlmCallRecord,
   type LlmClient,
   type LlmJsonRequest,
   type LlmResult,
+  type RunUsageSummary,
   type Target,
 } from "./contracts";
 import { createLimiter, type Limiter } from "./limit";
+import {
+  costUsd,
+  defaultProfile,
+  MODELS,
+  providersOf,
+  ROLES,
+  runEstimateUsd,
+  worstCallUsd,
+  type ModelProfile,
+  type ModelSpec,
+  type Provider,
+  type Role,
+  type RoleSettings,
+  type Usage,
+} from "./models";
 import { redactSecrets } from "./secrets";
 
 // The five standing prompt rules from the plan, prepended to every room's system text.
@@ -35,24 +59,10 @@ export const STANDING_RULES = `You are one specialist in a website audit. These 
 6. Never repeat anything that looks like a key, token or password.
 Write for a non-technical business owner in plain words. Respond with only the JSON object asked for: no prose, no code fences.`;
 
-export interface LlmConfig {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
-
-// Read at call time so a missing key is a state, not a crash.
-export function llmConfig(): LlmConfig | null {
-  const baseUrl = process.env.LITELLM_BASE_URL?.trim().replace(/\/+$/, "");
-  const apiKey = process.env.LITELLM_API_KEY?.trim();
-  const model = process.env.LITELLM_MODEL?.trim();
-  return baseUrl && apiKey && model ? { baseUrl, apiKey, model } : null;
-}
-
-// Models that answered 400 to response_format; remembered for the life of the instance.
-const noJsonMode = new Set<string>();
-
-const CALL_TIMEOUT_MS = 60_000;
+const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+// Server-side refusal fallback on Claude: a policy decline re-runs on Anthropic's recommended model.
+const CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
+const IMAGE_TOKENS = 1_600; // allowance for the screenshot when estimating a call's worst case
 const MAX_FACT_LINES = 150;
 const MAX_EVIDENCE_CHARS = 15_000;
 
@@ -151,87 +161,247 @@ function formatIssues(error: z.ZodError): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Gateway calls
+// Structured outputs (Claude)
 // ---------------------------------------------------------------------------------------------
 
-type Message = { role: "system" | "user" | "assistant"; content: string | Record<string, unknown>[] };
+// Labels (room or stage) whose schema Claude answered 400 to: sent without a format for the life of
+// the instance. Keyed by label because rooms build a fresh schema object on every call.
+const rejectedSchemas = new Set<string>();
+
+// An object with open keys (z.record, passthrough). Structured outputs force additionalProperties
+// to false, which would make such an object always empty, so those schemas use prompt-and-parse.
+function hasOpenObject(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  const o = node as Record<string, unknown>;
+  if ("patternProperties" in o || "propertyNames" in o || ("additionalProperties" in o && o.additionalProperties !== false)) return true;
+  return Object.values(o).some(hasOpenObject);
+}
+
+// The request schema as a Claude structured-output JSON schema, or undefined when it cannot be
+// expressed (z.preprocess, records): the prompt-and-parse path then runs alone. Zod validates the
+// reply either way, so refinements and transforms still apply.
+export function structuredSchema(schema: ZodType): Record<string, unknown> | undefined {
+  try {
+    const { $schema: _drop, ...json } = z.toJSONSchema(schema, { io: "input" }) as Record<string, unknown>;
+    void _drop;
+    if (json.type !== "object" || hasOpenObject(json)) return undefined;
+    return transformJSONSchema(json); // moves unsupported constraints (maxLength, ...) into descriptions
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Provider transports
+// ---------------------------------------------------------------------------------------------
+
+interface Turn {
+  role: "user" | "assistant";
+  text: string;
+}
+
+interface SendRequest {
+  spec: ModelSpec;
+  role: Role;
+  label: string;
+  system: string;
+  turns: Turn[];
+  image?: string; // attached to the first user turn
+  maxTokens: number;
+  effort?: RoleSettings["effort"]; // overrides the role's effort (the retry after a cut-off reply)
+  schema?: Record<string, unknown>; // Claude structured output
+  signal: AbortSignal;
+}
+
+// One billed attempt. A Claude refusal fallback bills the declined attempt and the fallback model.
+type Billed = { model: string; usage: Usage };
 
 type SendOutcome =
-  | { type: "ok"; content: string }
-  | { type: "json_mode_unsupported" }
+  | { type: "ok"; content: string; truncated: boolean; servedBy: string; billed: Billed[] }
+  | { type: "refusal"; servedBy: string; billed: Billed[] }
+  | { type: "schema_rejected" }
   | { type: "image_rejected" }
   | { type: "budget" }
   | { type: "throttled"; retryAfterMs: number; concurrent: boolean }
   | { type: "timeout" }
-  | { type: "error" };
+  // billed: the provider reported usage. dropped: the request may have reached the provider (the
+  // connection failed or the body was unreadable), so it may be billed without usage reaching us.
+  | { type: "error"; billed?: Billed[]; dropped?: boolean };
 
-interface RunState {
-  calls: number;
-  budgetExceeded: boolean;
-  limiter: Limiter;
-  signal?: AbortSignal;
-  onBudgetExceeded?: () => void | Promise<void>;
+type Transport = (r: SendRequest) => Promise<SendOutcome>;
+
+// The part of the Anthropic SDK client this helper uses; tests inject a fake.
+export interface ClaudeClient {
+  beta: { messages: { create(body: MessageCreateParamsNonStreaming, options?: { signal?: AbortSignal }): PromiseLike<BetaMessage> } };
 }
 
-async function send(cfg: LlmConfig, messages: Message[], maxTokens: number, label: string, state: RunState): Promise<SendOutcome> {
-  const jsonMode = !noJsonMode.has(cfg.model);
-  const hasImage = messages.some((m) => Array.isArray(m.content));
-  const signals = [AbortSignal.timeout(CALL_TIMEOUT_MS), ...(state.signal ? [state.signal] : [])];
-  state.calls++;
+function throttled(retryAfter: string | null | undefined, hint: string): SendOutcome {
+  const s = Number(retryAfter);
+  return { type: "throttled", retryAfterMs: retryAfter && Number.isFinite(s) && s >= 0 ? s * 1000 : 5_000, concurrent: /concurren|parallel/i.test(hint) };
+}
+
+function networkFailure(err: unknown, label: string, provider: Provider): SendOutcome {
+  const name = (err as { name?: string })?.name;
+  console.warn(`[llm] ${label}: ${provider} request failed (${name ?? "error"})`);
+  return name === "TimeoutError" || name === "AbortError" ? { type: "timeout" } : { type: "error", dropped: true };
+}
+
+// DeepSeek: OpenAI-format POST /chat/completions in JSON mode (the prompt says "JSON", as the mode
+// requires). Rooms turn thinking off so their short max_tokens holds only the answer.
+async function sendDeepSeek(r: SendRequest, apiKey: string): Promise<SendOutcome> {
+  const s = r.spec.roles[r.role];
+  const messages = [
+    { role: "system", content: r.system },
+    ...r.turns.map((t, i) =>
+      i === 0 && r.image
+        ? { role: t.role, content: [{ type: "text", text: t.text }, { type: "image_url", image_url: { url: r.image } }] }
+        : { role: t.role, content: t.text },
+    ),
+  ];
   let res: Response;
   try {
-    res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    res = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${cfg.apiKey}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model: cfg.model,
+        model: r.spec.apiModel,
         messages,
-        temperature: 0,
-        max_tokens: maxTokens,
-        ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
+        max_tokens: r.maxTokens,
+        response_format: { type: "json_object" },
+        thinking: { type: s.thinking ? "enabled" : "disabled" },
+        ...(s.thinking ? { reasoning_effort: r.effort ?? s.effort ?? "high" } : { temperature: 0 }),
       }),
-      signal: AbortSignal.any(signals),
+      signal: r.signal,
     });
   } catch (err) {
-    const name = (err as { name?: string })?.name;
-    console.warn(`[llm] ${label}: request failed (${name ?? "error"})`);
-    return name === "TimeoutError" || name === "AbortError" ? { type: "timeout" } : { type: "error" };
+    return networkFailure(err, r.label, "deepseek");
   }
-  const callId = res.headers.get("x-litellm-call-id") ?? "-";
   if (res.ok) {
-    const body = (await res.json().catch(() => null)) as {
-      choices?: { message?: { content?: string | { type?: string; text?: string }[] } }[];
+    // A busy DeepSeek sends the headers at once and keep-alive blank lines until it answers, so the
+    // timeout usually fires here, while the body is read.
+    let body: {
+      model?: string;
+      choices?: { message?: { content?: string | null }; finish_reason?: string }[];
+      usage?: { prompt_tokens?: number; prompt_cache_hit_tokens?: number; prompt_cache_miss_tokens?: number; completion_tokens?: number };
     } | null;
-    const c = body?.choices?.[0]?.message?.content;
-    const content = typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => p.text ?? "").join("") : "";
-    return { type: "ok", content };
-  }
-  // Read the error only to classify it; never forward or log its text (the budget message carries
-  // the key alias, a masked key and spend figures).
-  const text = await res.text().catch(() => "");
-  let errType = "";
-  try {
-    const parsed = JSON.parse(text) as { error?: { type?: string; code?: string | number } };
-    errType = String(parsed?.error?.type ?? parsed?.error?.code ?? "");
-  } catch {
-    /* not JSON */
-  }
-  console.warn(`[llm] ${label}: HTTP ${res.status} type=${errType || "-"} call=${callId}`);
-  if (errType === "budget_exceeded" || /budget/i.test(errType) || ((res.status === 400 || res.status === 429) && /budget/i.test(text)))
-    return { type: "budget" };
-  if (res.status === 429) {
-    const retryAfter = Number(res.headers.get("retry-after"));
-    const limitType = res.headers.get("rate_limit_type") ?? res.headers.get("x-ratelimit-type") ?? "";
-    return {
-      type: "throttled",
-      retryAfterMs: Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : 5_000,
-      concurrent: /concurren|parallel/i.test(limitType + text),
+    try {
+      body = await res.json();
+    } catch (err) {
+      return networkFailure(err, r.label, "deepseek");
+    }
+    const choice = body?.choices?.[0];
+    const u = body?.usage ?? {};
+    const hit = u.prompt_cache_hit_tokens ?? 0;
+    const usage: Usage = {
+      inputTokens: u.prompt_cache_miss_tokens ?? Math.max(0, (u.prompt_tokens ?? 0) - hit),
+      cacheReadTokens: hit,
+      cacheWriteTokens: 0,
+      outputTokens: u.completion_tokens ?? 0, // includes reasoning tokens
     };
+    const servedBy = body?.model ?? r.spec.apiModel;
+    const billed = [{ model: r.spec.id, usage }];
+    const finish = choice?.finish_reason;
+    if (finish === "content_filter") return { type: "refusal", servedBy, billed };
+    // insufficient_system_resource, aborted or no choice: the content may be a cut-off fragment that
+    // jsonrepair would close into a valid-looking object, so it is never parsed.
+    if (finish !== "stop" && finish !== "length") {
+      console.warn(`[llm] ${r.label}: deepseek finish_reason ${finish ?? "-"}`);
+      return { type: "error", billed };
+    }
+    return { type: "ok", content: choice?.message?.content ?? "", truncated: finish === "length", servedBy, billed };
   }
-  if (res.status === 400 && jsonMode && /response_format|json_object|json mode/i.test(text)) return { type: "json_mode_unsupported" };
-  if (res.status === 400 && hasImage) return { type: "image_rejected" };
+  // Read the error only to classify it; never forward or log its text.
+  const text = await res.text().catch(() => "");
+  console.warn(`[llm] ${r.label}: deepseek HTTP ${res.status}`);
+  if (res.status === 402) return { type: "budget" }; // insufficient balance
+  if (res.status === 429) return throttled(res.headers.get("retry-after"), text);
+  if (res.status === 500 || res.status === 503) return throttled(null, ""); // "retry after a brief wait"
+  if ((res.status === 400 || res.status === 422) && r.image) return { type: "image_rejected" };
   return { type: "error" };
 }
+
+function imageBlock(uri: string) {
+  const m = /^data:(image\/(?:jpeg|png|gif|webp));base64,([A-Za-z0-9+/=]+)$/.exec(uri);
+  return m ? ({ type: "image", source: { type: "base64", media_type: m[1] as "image/jpeg", data: m[2] } } as const) : null;
+}
+
+type ClaudeUsageLike = {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+};
+const claudeUsage = (u: ClaudeUsageLike): Usage => ({
+  inputTokens: u.input_tokens ?? 0,
+  cacheReadTokens: u.cache_read_input_tokens ?? 0,
+  cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
+  outputTokens: u.output_tokens ?? 0,
+});
+
+// usage.iterations lists every attempt (a declined one, then the fallback that served); top-level
+// usage covers only the attempt that answered. Each attempt is billed at the model that ran it.
+function claudeBilled(res: BetaMessage, requested: string): Billed[] {
+  const parts = (res.usage.iterations ?? []).flatMap((it) =>
+    it.type === "message" || it.type === "fallback_message" ? [{ model: String(it.model ?? requested), usage: claudeUsage(it) }] : [],
+  );
+  return parts.length ? parts : [{ model: String(res.model ?? requested), usage: claudeUsage(res.usage) }];
+}
+
+// Claude through the official SDK. No temperature, top_p or top_k (a 400 on these models), no
+// thinking field (adaptive; Opus 5.5 cannot disable it) and no prefill. Effort sets how much it
+// thinks; thinking counts against max_tokens, so the role's max_tokens carries the headroom.
+async function sendClaude(r: SendRequest, client: ClaudeClient): Promise<SendOutcome> {
+  const s = r.spec.roles[r.role];
+  const image = r.image ? imageBlock(r.image) : null;
+  const messages: BetaMessageParam[] = r.turns.map((t, i) => ({
+    role: t.role,
+    content: i === 0 && image ? [image, { type: "text", text: t.text }] : t.text,
+  }));
+  try {
+    const res = await client.beta.messages.create(
+      {
+        model: r.spec.apiModel,
+        max_tokens: r.maxTokens,
+        system: r.system,
+        messages,
+        output_config: { ...(r.effort ?? s.effort ? { effort: r.effort ?? s.effort } : {}), ...(r.schema ? { format: { type: "json_schema", schema: r.schema } } : {}) },
+        betas: [CLAUDE_FALLBACK_BETA],
+        fallbacks: "default",
+      },
+      { signal: r.signal },
+    );
+    const servedBy = String(res.model ?? r.spec.apiModel);
+    const billed = claudeBilled(res, r.spec.apiModel);
+    // Check stop_reason before reading content: a refusal's content is empty or partial.
+    if (res.stop_reason === "refusal") return { type: "refusal", servedBy, billed };
+    const content = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+    return { type: "ok", content, truncated: res.stop_reason === "max_tokens", servedBy, billed };
+  } catch (err) {
+    if (err instanceof Anthropic.APIUserAbortError || err instanceof Anthropic.APIConnectionTimeoutError) return networkFailure({ name: "TimeoutError" }, r.label, "anthropic");
+    if (!(err instanceof Anthropic.APIError) || err instanceof Anthropic.APIConnectionError) return networkFailure(err, r.label, "anthropic");
+    // Classify by status and type; a 400's message is read in memory only to tell what it rejected,
+    // and is never logged or forwarded.
+    console.warn(`[llm] ${r.label}: anthropic HTTP ${err.status ?? "-"} type=${err.type ?? "-"} request=${err.requestID ?? "-"}`);
+    const said = err.status === 400 ? (err.apiMessage ?? "") : "";
+    if (err.status === 402 || err.type === "billing_error" || /credit balance/i.test(said)) return { type: "budget" };
+    if (err.status === 429) return throttled(err.headers?.get("retry-after"), "");
+    if (err.status === 500 || err.status === 529) return throttled(null, ""); // retryable per the API docs
+    if (r.image && (err.status === 413 || /image/i.test(said))) return { type: "image_rejected" };
+    if (r.schema && /output_config|json_schema|schema/i.test(said)) return { type: "schema_rejected" };
+    return { type: "error" };
+  }
+}
+
+let sdkClient: { key: string; client: ClaudeClient } | null = null;
+function claudeClient(apiKey: string): ClaudeClient {
+  // maxRetries 0: this helper owns retries (one throttle wait, one validation retry).
+  if (sdkClient?.key !== apiKey) sdkClient = { key: apiKey, client: new Anthropic({ apiKey, maxRetries: 0 }) };
+  return sdkClient.client;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run client
+// ---------------------------------------------------------------------------------------------
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -244,48 +414,115 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 const TEXT = {
-  unconfigured: "The AI gateway is not configured, so this room shows code-only results.",
-  budget: "The AI budget for this demo is used up, so this room shows code-only results.",
-  rateLimited: "The AI gateway is busy, so this room shows code-only results.",
+  unconfigured: "The AI model for this step is not configured, so this room shows code-only results.",
+  budget: "The AI provider's balance is used up, so this room shows code-only results.",
+  runBudget: "This audit reached its AI spending limit, so this room shows code-only results.",
+  rateLimited: "The AI provider is busy, so this room shows code-only results.",
   timeout: "The AI answer took too long, so this room shows code-only results.",
   invalid: "The AI answer did not match the expected format, so this room shows code-only results.",
-  error: "The AI gateway returned an error, so this room shows code-only results.",
+  refused: "The AI model declined to answer, so this room shows code-only results.",
+  error: "The AI provider returned an error, so this room shows code-only results.",
   capped: "This room already used its AI call for this run.",
 };
 
+// Sizes the pre-call spend check only (every call is billed from the provider's usage afterwards):
+// one token per two UTF-8 bytes over-counts English and still covers CJK and emoji page text.
+const tokensOf = (text: string) => Math.ceil(Buffer.byteLength(text, "utf8") / 2);
+
+const ZERO: Usage = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+const addUsage = (a: Usage, b: Usage): Usage => ({
+  inputTokens: a.inputTokens + b.inputTokens,
+  cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+  cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+  outputTokens: a.outputTokens + b.outputTokens,
+});
+
+interface RunState {
+  profile: ModelProfile;
+  transports: Partial<Record<Provider, Transport>>;
+  calls: number;
+  budgetUsd: number;
+  spentUsd: number;
+  pendingUsd: number; // worst case of the calls in flight
+  records: LlmCallRecord[];
+  exhausted: Set<Provider>; // providers that answered "insufficient balance" this run
+  limiter: Limiter;
+  closed: boolean; // after close(): no call starts, retries included
+  now: () => Date;
+  signal?: AbortSignal;
+  onBudgetExceeded?: (provider: Provider) => void | Promise<void>;
+}
+
 async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunState): Promise<LlmResult<T>> {
-  const base = llmConfig();
-  if (!base) return { ok: false, reason: "unavailable", detail: TEXT.unconfigured };
-  // Rooms use the cheaper model when one is set; the critic and chair ask for the main one.
-  const fast = process.env.LITELLM_MODEL_FAST?.trim();
-  const cfg = req.tier === "main" || !fast ? base : { ...base, model: fast };
-  if (state.budgetExceeded) return { ok: false, reason: "budget_exceeded", detail: TEXT.budget };
-  const user = buildUserMessage(req);
-  let messages: Message[] = [
-    { role: "system", content: `${STANDING_RULES}\n\n${req.system}` },
-    {
-      role: "user",
-      content: req.image ? [{ type: "text", text: user }, { type: "image_url", image_url: { url: req.image } }] : user,
-    },
-  ];
-  let usedRetry = false; // the one retry: validation error or image rejected
+  const role: Role = req.tier === "main" ? "judge" : "rooms";
+  const spec = MODELS[state.profile[role]];
+  const send = state.transports[spec.provider];
+  if (!send) return { ok: false, reason: "unavailable", detail: TEXT.unconfigured };
+  if (state.exhausted.has(spec.provider)) return { ok: false, reason: "budget_exceeded", detail: TEXT.budget };
+  const system = `${STANDING_RULES}\n\n${req.system}`;
+  let turns: Turn[] = [{ role: "user", text: buildUserMessage(req) }];
+  // A model without image input, or an image Claude cannot take, goes text-only.
+  let image = spec.images && req.image && (spec.provider !== "anthropic" || imageBlock(req.image)) ? req.image : undefined;
+  let schema = spec.provider === "anthropic" && !rejectedSchemas.has(label) ? structuredSchema(req.schema) : undefined;
+  const maxTokens = Math.max(req.maxTokens ?? 800, spec.roles[role].maxTokens);
+  let effort: RoleSettings["effort"]; // lowered for the retry after a cut-off reply
+  let usedRetry = false; // the one retry: validation error, truncation or image rejected
   let usedThrottleWait = false;
   for (let guard = 0; guard < 6; guard++) {
-    const out = await send(cfg, messages, req.maxTokens ?? 800, label, state);
+    if (state.closed) return { ok: false, reason: "timeout", detail: TEXT.timeout };
+    // Never start a call that could take the run past its budget, counting calls in flight.
+    const worst = worstCallUsd(spec.id, tokensOf(system + turns.map((t) => t.text).join("")) + (image ? IMAGE_TOKENS : 0), maxTokens);
+    if (state.spentUsd + state.pendingUsd + worst > state.budgetUsd) return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
+    state.pendingUsd += worst;
+    state.calls++;
+    const at = state.now();
+    const started = Date.now();
+    let out: SendOutcome;
+    try {
+      const signal = AbortSignal.any([AbortSignal.timeout(spec.roles[role].timeoutMs), ...(state.signal ? [state.signal] : [])]);
+      out = await send({ spec, role, label, system, turns, image, maxTokens, effort, schema, signal });
+    } catch {
+      out = { type: "error" };
+    } finally {
+      state.pendingUsd -= worst;
+    }
+    const record = (outcome: LlmCallOutcome) => {
+      const billed = ("billed" in out && out.billed) || [];
+      // A timed-out or dropped request may still be billed with no usage reported: charge its worst case.
+      const unknown = !billed.length && (out.type === "timeout" || (out.type === "error" && out.dropped));
+      const cost = unknown ? worst : billed.reduce((n, b) => n + costUsd(b.model, b.usage, at), 0);
+      state.spentUsd += cost;
+      state.records.push({
+        label,
+        role,
+        model: spec.id,
+        servedBy: "servedBy" in out ? out.servedBy : spec.apiModel,
+        outcome,
+        at: at.toISOString(),
+        latencyMs: Date.now() - started,
+        usage: billed.reduce((u, b) => addUsage(u, b.usage), ZERO),
+        costUsd: cost,
+      });
+    };
     switch (out.type) {
-      case "json_mode_unsupported":
-        noJsonMode.add(cfg.model);
+      case "schema_rejected":
+        record("schema_rejected");
+        rejectedSchemas.add(label);
+        schema = undefined;
         continue;
       case "image_rejected":
+        record("image_rejected");
         if (usedRetry) return { ok: false, reason: "error", detail: TEXT.error };
         usedRetry = true;
-        messages = messages.map((m) => (Array.isArray(m.content) ? { ...m, content: user } : m));
+        image = undefined;
         continue;
       case "budget":
-        state.budgetExceeded = true;
-        await Promise.resolve(state.onBudgetExceeded?.()).catch(() => undefined);
+        record("budget_exceeded");
+        state.exhausted.add(spec.provider);
+        await Promise.resolve(state.onBudgetExceeded?.(spec.provider)).catch(() => undefined);
         return { ok: false, reason: "budget_exceeded", detail: TEXT.budget };
       case "throttled":
+        record("rate_limited");
         if (out.concurrent) state.limiter.max = Math.max(1, state.limiter.max - 1);
         if (!usedThrottleWait && out.retryAfterMs <= 10_000 && !state.signal?.aborted) {
           usedThrottleWait = true;
@@ -294,20 +531,34 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
         }
         return { ok: false, reason: "rate_limited", detail: TEXT.rateLimited };
       case "timeout":
+        record("timeout");
         return { ok: false, reason: "timeout", detail: TEXT.timeout };
       case "error":
+        record("error");
         return { ok: false, reason: "error", detail: TEXT.error };
+      case "refusal":
+        record("refused");
+        return { ok: false, reason: "refused", detail: TEXT.refused };
       case "ok": {
-        const parsed = parseJsonLoose(out.content);
-        const checked = parsed.ok ? req.schema.safeParse(parsed.value) : null;
-        if (checked?.success) return { ok: true, data: checked.data };
+        let problem = "it was cut off at the length limit, so keep it shorter";
+        if (!out.truncated) {
+          const parsed = parseJsonLoose(out.content);
+          const checked = parsed.ok ? req.schema.safeParse(parsed.value) : null;
+          if (checked?.success) {
+            record("ok");
+            return { ok: true, data: checked.data, ...(image ? { imageSent: true } : {}) };
+          }
+          problem = checked ? formatIssues(checked.error) : parsed.ok ? "invalid reply" : parsed.error;
+        }
+        record(out.truncated ? "truncated" : "invalid_output");
         if (usedRetry) return { ok: false, reason: "invalid_output", detail: TEXT.invalid };
         usedRetry = true;
-        const problem = !parsed.ok ? parsed.error : checked ? formatIssues(checked.error) : "invalid reply";
-        messages = [
-          ...messages,
-          { role: "assistant", content: out.content.slice(0, 4000) || "(empty)" },
-          { role: "user", content: `Your reply could not be used: ${problem}. Reply again with only the corrected JSON object.` },
+        // Thinking counts against max_tokens, so a cut-off reply may be all thinking: think less.
+        if (out.truncated) effort = "low";
+        turns = [
+          ...turns,
+          { role: "assistant", text: out.content.slice(0, 4000) || "(empty)" },
+          { role: "user", text: `Your reply could not be used: ${problem}. Reply again with only the corrected JSON object.` },
         ];
         continue;
       }
@@ -316,29 +567,81 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
   return { ok: false, reason: "error", detail: TEXT.error };
 }
 
-// The per-run client the pipeline creates. available is false when no key is configured; every
-// call then returns { ok: false, reason: "unavailable" } instead of throwing.
+// The per-run client the pipeline creates. available is false when a provider the profile needs
+// has no key; such calls return { ok: false, reason: "unavailable" } instead of throwing.
 export interface LlmRunClient {
   readonly available: boolean;
+  readonly profile: ModelProfile;
   // A client for one room (or stage) that allows maxCalls calls this run.
   forRoom(label: string, maxCalls?: number): LlmClient;
   // HTTP calls made so far this run, retries included.
   calls(): number;
+  // Cost, calls and per-call records so far (the pipeline streams it as the "usage" event).
+  summary(): RunUsageSummary;
+  // End the run: no further call or retry starts. Returns what to settle the quota with: the spend
+  // so far plus the worst case of calls still in flight, which may finish (and bill) later.
+  close(): number;
 }
 
-export function createLlmClient(
-  opts: { signal?: AbortSignal; concurrency?: number; onBudgetExceeded?: () => void | Promise<void> } = {},
-): LlmRunClient {
+export interface LlmClientOptions {
+  profile?: ModelProfile; // default: defaultProfile() from the environment
+  signal?: AbortSignal;
+  concurrency?: number;
+  // The run's spend ceiling. Default runEstimateUsd(profile), the reservation the guard makes.
+  budgetUsd?: number;
+  // A provider answered "insufficient balance".
+  onBudgetExceeded?: (provider: Provider) => void | Promise<void>;
+  // Tests inject a fake SDK client; otherwise one is built from ANTHROPIC_API_KEY.
+  anthropic?: ClaudeClient;
+  now?: () => Date; // prices each call (DeepSeek peak hours); tests pin it
+}
+
+export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
+  const profile = opts.profile ?? defaultProfile();
+  // Keys are read at call time and stay server-side: never a NEXT_PUBLIC_ variable.
+  const deepseekKey = process.env.DEEPSEEK_API_KEY?.trim();
+  const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim();
+  const claude = opts.anthropic ?? (anthropicKey ? claudeClient(anthropicKey) : null);
+  const transports: Partial<Record<Provider, Transport>> = {
+    ...(deepseekKey ? { deepseek: (r: SendRequest) => sendDeepSeek(r, deepseekKey) } : {}),
+    ...(claude ? { anthropic: (r: SendRequest) => sendClaude(r, claude) } : {}),
+  };
   const state: RunState = {
+    profile,
+    transports,
     calls: 0,
-    budgetExceeded: false,
+    budgetUsd: opts.budgetUsd ?? runEstimateUsd(profile),
+    spentUsd: 0,
+    pendingUsd: 0,
+    records: [],
+    exhausted: new Set(),
     limiter: createLimiter(opts.concurrency ?? 3),
+    closed: false,
+    now: opts.now ?? (() => new Date()),
     signal: opts.signal,
     onBudgetExceeded: opts.onBudgetExceeded,
   };
   return {
-    available: llmConfig() !== null,
+    available: providersOf(profile).every((p) => transports[p]),
+    profile,
     calls: () => state.calls,
+    close() {
+      state.closed = true;
+      return state.spentUsd + state.pendingUsd;
+    },
+    summary(): RunUsageSummary {
+      const byRole = Object.fromEntries(
+        ROLES.map((role) => [role, { model: profile[role], calls: 0, costUsd: 0, inputTokens: 0, outputTokens: 0 }]),
+      ) as RunUsageSummary["byRole"];
+      for (const r of state.records) {
+        const b = byRole[r.role];
+        b.calls++;
+        b.costUsd += r.costUsd;
+        b.inputTokens += r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens;
+        b.outputTokens += r.usage.outputTokens;
+      }
+      return { profile, budgetUsd: state.budgetUsd, totalUsd: state.spentUsd, calls: state.records.length, byRole, records: [...state.records] };
+    },
     forRoom(label: string, maxCalls = 1): LlmClient {
       let used = 0;
       return {

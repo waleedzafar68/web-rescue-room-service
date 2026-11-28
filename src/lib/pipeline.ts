@@ -155,7 +155,11 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
   let ended = false; // nothing is sent after done, e.g. by a room still running past its cut-off
   const send = (e: StreamEventInput) => {
     if (ended) return;
-    if (e.type === "done") ended = true;
+    if (e.type === "done") {
+      // The run's cost and calls, just before done (zero calls in code-only mode).
+      if (opts.llm) opts.emit({ type: "usage", usage: opts.llm.summary(), t: elapsed() });
+      ended = true;
+    }
     opts.emit({ ...e, t: elapsed() } as StreamEvent);
   };
   const deadline = new AbortController();
@@ -165,7 +169,7 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
   const llm = opts.mode === "live" && opts.llm?.available ? opts.llm : null;
   const forStage = (label: string) => (llm ? llm.forRoom(label) : undefined);
   const present = new Set<string>([...d.rooms.map((r) => r.id), "critic", "chair"]);
-  const notice = opts.notice ?? (opts.mode === "live" && !llm ? "The AI gateway is not configured, so this is a code-only audit." : undefined);
+  const notice = opts.notice ?? (opts.mode === "live" && !llm ? "No AI provider is configured for this model, so this is a code-only audit." : undefined);
 
   send({
     type: "run",

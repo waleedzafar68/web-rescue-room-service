@@ -1,23 +1,19 @@
-// The guard chain before any spend (PLAN "Rate limits and the spend cap"): URL normalisation,
-// the per-URL result cache, the per-IP daily limit on live runs, the global daily cap on AI runs,
-// the budget-exhausted flag, and RECORDED_ONLY mode.
+// The guard chain before any spend (PLAN "Rate limits and the spend cap", service edition): URL
+// normalisation, the per-URL result cache keyed by URL and model profile, per-user daily quotas
+// (audits, and AI spend reserved before a run and settled with its real cost afterwards), a global
+// daily AI spend cap, the per-provider "balance used up" flag, and RECORDED_ONLY mode.
 //
 // Storage: Upstash Redis when UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are set.
-// Otherwise an in-memory fallback. shortcut: the fallback is per warm serverless instance and
-// resets on cold start, so it is not a real daily cap; configure Upstash before unattended judging.
+// Otherwise an in-memory fallback, which is per instance and resets on restart, so it is not a real
+// daily cap: in production, and whenever a configured Upstash fails, a reservation that would spend
+// is refused ("store") and the run goes code-only. Free (code-only) runs still count in memory.
 
 import { createHash } from "node:crypto";
-import { isIP } from "node:net";
-import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 import type { RunMode, StreamEvent } from "./contracts";
+import type { ModelProfile, Provider } from "./models";
 import { assertFetchableUrl, SafeFetchError } from "./safeFetch";
 
-// Live runs (with or without AI) one visitor may start per day.
-export const LIVE_RUNS_PER_IP_PER_DAY = 3;
-// shortcut: AI runs per day across all visitors, the plan's "weekly budget / 7 / cost per run";
-// sized for an unknown gateway budget. Re-size once the gateway's budget is known, then redeploy.
-export const AI_RUNS_PER_DAY = 40;
 const CACHE_TTL_LIVE_S = 24 * 3600;
 const CACHE_TTL_CODE_ONLY_S = 3600;
 const BUDGET_FLAG_TTL_S = 3600;
@@ -63,18 +59,6 @@ export function sameSite(a: string | URL, b: string | URL): boolean {
   }
 }
 
-// The visitor's IP as Vercel reports it. One IPv6 subscriber usually holds a whole /64, so an
-// IPv6 visitor is counted by its /64; otherwise rotating addresses would bypass the per-IP limit.
-export function clientIp(req: Request): string {
-  const ip = req.headers.get("x-real-ip") ?? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-  if (isIP(ip) !== 6 || ip.includes(".")) return ip;
-  const [head, tail] = ip.toLowerCase().split("::");
-  const h = head ? head.split(":") : [];
-  const t = tail ? tail.split(":") : [];
-  const full = tail === undefined ? h : [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t];
-  return `${full.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
-}
-
 export function recordedOnly(): boolean {
   return /^(1|true|yes)$/i.test(process.env.RECORDED_ONLY?.trim() ?? "");
 }
@@ -93,105 +77,181 @@ function getRedis(): Redis | null {
   return redis;
 }
 
-const memCounters = new Map<string, { n: number; resetAt: number }>();
 const memCache = new Map<string, { expires: number; value: string }>();
-let memBudgetFlagUntil = 0;
 
-function memTake(key: string, limit: number): boolean {
-  const now = Date.now();
-  const c = memCounters.get(key);
-  if (!c || c.resetAt <= now) {
-    memCounters.set(key, { n: 1, resetAt: now + 86_400_000 });
-    return true;
-  }
-  if (c.n >= limit) return false;
-  c.n++;
-  return true;
+// ---------------------------------------------------------------------------------------------
+// Per-user daily quotas and the global daily spend cap
+// ---------------------------------------------------------------------------------------------
+
+function envNumber(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  const n = Number(raw);
+  return raw && Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-let limiters: { ip: Ratelimit; ai: Ratelimit } | null = null;
-function getLimiters(r: Redis) {
-  limiters ??= {
-    ip: new Ratelimit({ redis: r, limiter: Ratelimit.fixedWindow(LIVE_RUNS_PER_IP_PER_DAY, "1 d"), prefix: "wrr:ip" }),
-    ai: new Ratelimit({ redis: r, limiter: Ratelimit.fixedWindow(AI_RUNS_PER_DAY, "1 d"), prefix: "wrr:ai" }),
+// Read at call time so a redeploy with new values takes effect without code changes.
+export function quotaLimits() {
+  return {
+    auditsPerUser: envNumber("SERVICE_AUDITS_PER_USER_PER_DAY", 5), // a comparison of N models counts N
+    userUsd: envNumber("SERVICE_USER_DAILY_USD", 1),
+    globalUsd: envNumber("SERVICE_DAILY_USD", 10),
   };
-  return limiters;
 }
 
-// Consume one of this visitor's live runs for today. False when used up.
-export async function takeLiveRun(ip: string): Promise<boolean> {
+export type QuotaRefusal = "audits" | "user_spend" | "global_spend" | "store";
+// What a reservation took, so settle can give back the difference to the same day and store.
+export interface Reservation {
+  day: string; // UTC date
+  user: string; // hashed user id
+  micros: number; // reserved spend in millionths of a dollar
+  store: "redis" | "memory";
+}
+
+const QUOTA_TTL_S = 2 * 86_400;
+const micros = (usd: number) => Math.ceil(Math.max(0, usd) * 1_000_000);
+// Hashed so a user id never appears in a storage key.
+const userKey = (userId: string) => createHash("sha256").update(userId).digest("hex").slice(0, 32);
+const quotaKeys = (day: string, user: string) => [`wrr:q:${day}:audits:${user}`, `wrr:q:${day}:usd:${user}`, `wrr:q:${day}:usd:global`];
+
+// Check all three limits and take all three in one atomic step; 0 = taken, 1/2/3 = which refused.
+const RESERVE_LUA = `
+local a = tonumber(redis.call('GET', KEYS[1]) or '0')
+local u = tonumber(redis.call('GET', KEYS[2]) or '0')
+local g = tonumber(redis.call('GET', KEYS[3]) or '0')
+local n = tonumber(ARGV[1])
+local usd = tonumber(ARGV[2])
+if a + n > tonumber(ARGV[3]) then return 1 end
+if u + usd > tonumber(ARGV[4]) then return 2 end
+if g + usd > tonumber(ARGV[5]) then return 3 end
+redis.call('INCRBY', KEYS[1], n)
+redis.call('INCRBY', KEYS[2], usd)
+redis.call('INCRBY', KEYS[3], usd)
+for i = 1, 3 do redis.call('EXPIRE', KEYS[i], ARGV[6]) end
+return 0`;
+
+let memDay = "";
+const memQuota = new Map<string, number>();
+function memReserve(keys: string[], args: number[], day: string): number {
+  if (memDay !== day) {
+    memQuota.clear(); // a new UTC day starts every counter at zero
+    memDay = day;
+  }
+  const [a, u, g] = keys.map((k) => memQuota.get(k) ?? 0);
+  const [n, usd, maxA, maxU, maxG] = args;
+  if (a + n > maxA) return 1;
+  if (u + usd > maxU) return 2;
+  if (g + usd > maxG) return 3;
+  memQuota.set(keys[0], a + n);
+  memQuota.set(keys[1], u + usd);
+  memQuota.set(keys[2], g + usd);
+  return 0;
+}
+
+const REFUSALS: Record<number, QuotaRefusal> = { 1: "audits", 2: "user_spend", 3: "global_spend" };
+
+// Reserve `runs` audits and `estimateUsd` of AI spend for today (UTC), all or nothing. The estimate
+// is the runs' worst case (runEstimateUsd), which the run client never exceeds.
+export async function reserve(
+  userId: string,
+  runs: number,
+  estimateUsd: number,
+  at = new Date(),
+): Promise<{ ok: true; reservation: Reservation } | { ok: false; reason: QuotaRefusal }> {
+  const day = at.toISOString().slice(0, 10);
+  const user = userKey(userId);
+  const keys = quotaKeys(day, user);
+  const lim = quotaLimits();
+  const args = [runs, micros(estimateUsd), lim.auditsPerUser, micros(lim.userUsd), micros(lim.globalUsd)];
+  let code: number | null = null;
+  let store: Reservation["store"] = "redis";
   const r = getRedis();
   if (r) {
     try {
-      return (await getLimiters(r).ip.limit(ip)).success;
+      code = Number(await r.eval(RESERVE_LUA, keys, [...args, QUOTA_TTL_S]));
     } catch (err) {
-      console.warn(`[guard] rate limit store failed (${(err as Error).name}); using memory`);
+      console.warn(`[guard] quota store failed (${(err as Error).name})`);
     }
   }
-  return memTake(`ip:${ip}`, LIVE_RUNS_PER_IP_PER_DAY);
+  // Fresh memory counters would hand every user a new allowance: never spend against them in
+  // production or when Upstash is configured but failing.
+  if (code === null && args[1] > 0 && (r || process.env.NODE_ENV === "production")) return { ok: false, reason: "store" };
+  if (code === null) {
+    store = "memory";
+    code = memReserve(keys, args, day);
+  }
+  return code === 0 ? { ok: true, reservation: { day, user, micros: args[1], store } } : { ok: false, reason: REFUSALS[code] ?? "global_spend" };
 }
 
-// Consume one AI run from today's global cap. False when the cap is reached.
-export async function takeAiRun(): Promise<boolean> {
+// Replace a reservation's estimate with the real cost (from the run summary). Audits stay counted.
+export async function settle(res: Reservation, actualUsd: number): Promise<void> {
+  const delta = micros(actualUsd) - res.micros;
+  if (delta === 0) return;
+  const [, userUsd, globalUsd] = quotaKeys(res.day, res.user);
+  if (res.store === "memory") {
+    if (memDay !== res.day) return; // that day's counters are already gone
+    for (const k of [userUsd, globalUsd]) memQuota.set(k, Math.max(0, (memQuota.get(k) ?? 0) + delta));
+    return;
+  }
   const r = getRedis();
-  if (r) {
-    try {
-      return (await getLimiters(r).ai.limit("global")).success;
-    } catch (err) {
-      console.warn(`[guard] AI cap store failed (${(err as Error).name}); using memory`);
-    }
-  }
-  return memTake("ai:global", AI_RUNS_PER_DAY);
+  await Promise.all([r?.incrby(userUsd, delta), r?.incrby(globalUsd, delta)]).catch((err) =>
+    console.warn(`[guard] quota settle failed (${(err as Error).name})`),
+  );
 }
 
-const BUDGET_KEY = "wrr:flag:budget";
-
-// Stop the AI path this many dollars before the gateway's hard cap, so no run is cut off midway.
-const SPEND_RESERVE_USD = 1;
-const SPEND_CHECK_TTL_MS = 5 * 60_000;
-let spendCheck: { at: number; low: boolean } | null = null;
-
-// Reads live spend from LiteLLM's /key/info. Unknown spend (no key, gateway down) does not block.
-async function spendNearCap(): Promise<boolean> {
-  if (spendCheck && Date.now() - spendCheck.at < SPEND_CHECK_TTL_MS) return spendCheck.low;
-  const base = process.env.LITELLM_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
-  const key = process.env.LITELLM_API_KEY?.trim();
-  if (!base || !key) return false;
-  let low = false;
+// The request body as text, or null when it is over maxBytes. Stops reading at the limit, so a huge
+// body (with or without a content-length) never sits in memory. An unreadable body reads as "".
+export async function readBody(req: Request, maxBytes: number): Promise<string | null> {
+  if (Number(req.headers.get("content-length")) > maxBytes) return null;
+  const reader = req.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
   try {
-    const res = await fetch(`${base}/key/info`, { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) });
-    const j = (await res.json()) as { info?: { spend?: number; max_budget?: number | null } };
-    const { spend, max_budget } = j.info ?? {};
-    low = typeof spend === "number" && typeof max_budget === "number" && spend >= max_budget - SPEND_RESERVE_USD;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
   } catch {
-    /* unknown spend: the gateway's own budget_exceeded flag still applies */
+    return "";
   }
-  spendCheck = { at: Date.now(), low };
-  return low;
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-export async function budgetExhausted(): Promise<boolean> {
-  if (await spendNearCap()) return true;
+// ---------------------------------------------------------------------------------------------
+// Provider balance flag
+// ---------------------------------------------------------------------------------------------
+
+const memBudgetFlagUntil = new Map<Provider, number>();
+const budgetKey = (provider: Provider) => `wrr:flag:budget:${provider}`;
+
+// True while a provider recently answered "insufficient balance": its models run code-only.
+export async function budgetExhausted(provider: Provider): Promise<boolean> {
   const r = getRedis();
   if (r) {
     try {
-      return (await r.get(BUDGET_KEY)) !== null;
+      return (await r.get(budgetKey(provider))) !== null;
     } catch {
       /* fall through */
     }
   }
-  return memBudgetFlagUntil > Date.now();
+  return (memBudgetFlagUntil.get(provider) ?? 0) > Date.now();
 }
 
-// Set when the gateway says budget_exceeded, so later visitors skip the AI path for an hour.
-export async function flagBudgetExhausted(): Promise<void> {
-  memBudgetFlagUntil = Date.now() + BUDGET_FLAG_TTL_S * 1000;
+// Set when a provider says its balance is used up, so later runs skip it for an hour.
+export async function flagBudgetExhausted(provider: Provider): Promise<void> {
+  memBudgetFlagUntil.set(provider, Date.now() + BUDGET_FLAG_TTL_S * 1000);
   const r = getRedis();
-  if (r) await r.set(BUDGET_KEY, "1", { ex: BUDGET_FLAG_TTL_S }).catch(() => undefined);
+  if (r) await r.set(budgetKey(provider), "1", { ex: BUDGET_FLAG_TTL_S }).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------------------------
-// Per-URL result cache: the same URL shows the same result for the cache lifetime
+// Per-URL result cache: the same URL and model profile show the same result for the cache lifetime
 // ---------------------------------------------------------------------------------------------
 
 export interface CachedRun {
@@ -200,12 +260,12 @@ export interface CachedRun {
   events: StreamEvent[];
 }
 
-function cacheKey(url: string): string {
-  return `wrr:run:v1:${createHash("sha256").update(url).digest("hex")}`;
+function cacheKey(url: string, profile: ModelProfile): string {
+  return `wrr:run:v2:${createHash("sha256").update(`${url}\n${profile.rooms}\n${profile.judge}`).digest("hex")}`;
 }
 
-export async function readCache(url: string): Promise<CachedRun | null> {
-  const key = cacheKey(url);
+export async function readCache(url: string, profile: ModelProfile): Promise<CachedRun | null> {
+  const key = cacheKey(url, profile);
   const r = getRedis();
   if (r) {
     try {
@@ -223,11 +283,11 @@ export async function readCache(url: string): Promise<CachedRun | null> {
 
 // Cache a finished run: a day for live runs, an hour for code-only ones so a later AI run can
 // replace them. Runs over the size limit are not cached.
-export async function writeCache(url: string, run: CachedRun): Promise<void> {
+export async function writeCache(url: string, profile: ModelProfile, run: CachedRun): Promise<void> {
   const value = JSON.stringify(run);
   if (value.length > MAX_CACHED_BYTES) return;
   const ttl = run.mode === "live" ? CACHE_TTL_LIVE_S : CACHE_TTL_CODE_ONLY_S;
-  const key = cacheKey(url);
+  const key = cacheKey(url, profile);
   const r = getRedis();
   if (r) {
     try {

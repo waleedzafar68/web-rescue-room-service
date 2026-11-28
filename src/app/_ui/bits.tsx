@@ -1,7 +1,8 @@
 // Small shared pieces of the report: severity marks, quotes, fact lines and score working.
 
+import Link from "next/link";
 import { EFFORT_LABELS, type Fact, type FactValue, type Finding, type ScoreWorking } from "@/lib/contracts";
-import { SEVERITY_NAMES } from "./view";
+import { SEVERITY_NAMES, usd, type UsageLine } from "./view";
 
 export function Sev({ s }: { s: Finding["severity"] }) {
   return <span className={`sev sev-${s} text-sm font-bold whitespace-nowrap`}>{SEVERITY_NAMES[s]}</span>;
@@ -153,6 +154,46 @@ export function Notes({ notes }: { notes: string[] }) {
         <li key={i}>{n}</li>
       ))}
     </ul>
+  );
+}
+
+// Shown when the API answers 401. shortcut: /sign-in is a placeholder until an auth provider is chosen.
+export function SignInPanel({ what }: { what: string }) {
+  return (
+    <section role="alert" aria-labelledby="signin-h" className="rounded-[4px] border-2 border-ink bg-sheet p-5">
+      <h2 id="signin-h" className="sign text-3xl">
+        Sign in to run live audits
+      </h2>
+      <p className="mt-2">{what} calls paid AI models, so it needs an account. The recorded example stays open to everyone.</p>
+      <Link href="/sign-in" prefetch={false} className="btn btn-ink mt-4">
+        Sign in
+      </Link>
+    </section>
+  );
+}
+
+function clockText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+}
+
+// What the run cost, from the usage event: money, time, calls and failed calls.
+export function UsageStrip({ u, compact = false }: { u: UsageLine; compact?: boolean }) {
+  const cells: [string, string][] = [
+    ["Cost", usd(u.usd)],
+    ["Time", clockText(u.ms)],
+    ["AI calls", String(u.calls)],
+    ["Failed calls", String(u.failed)],
+  ];
+  return (
+    <dl className={`grid grid-cols-2 gap-px border-2 border-ink bg-ink ${compact ? "" : "sm:grid-cols-4"}`}>
+      {cells.map(([k, v]) => (
+        <div key={k} className="bg-sheet px-3 py-2">
+          <dt className="text-sm font-bold text-ink-soft">{k}</dt>
+          <dd className="figures text-2xl">{v}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 

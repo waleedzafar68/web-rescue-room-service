@@ -37,6 +37,7 @@ const EVENT_TYPES = new Set<StreamEventType>([
   "plan",
   "error",
   "heartbeat",
+  "usage",
   "done",
 ]);
 
