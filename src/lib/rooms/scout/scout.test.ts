@@ -131,6 +131,8 @@ describe("scout LLM second opinion", () => {
     expect(result.siteType).toMatchObject({ type: "education-edtech", subtype: "platform", confidence: "medium", runnerUp: "portfolio-agency" });
     expect(result.siteType!.signals).toContain('Page says "learn pottery in our studio"');
     expect(result.usedLlm).toBe(true);
+    // The quote cites the fact it came from: body text, so the excerpt.
+    expect(result.findings.find((f) => f.id === "scout.site_type")?.factIds).toContain("scout.excerpt");
   });
 
   it("ignores an answer whose quotes are not on the page", async () => {

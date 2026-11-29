@@ -147,16 +147,19 @@ const Phrased = z.object({
 type PhrasedItem = z.infer<typeof Phrased>["items"][number];
 
 const SYSTEM = `You are the Benchmark coach in a website audit for small business owners. Code has already chosen each item, measured what the site does and picked the exemplar quotes; you only re-phrase. For each item write what the site does now ("you"), one concrete change ("change"), and optionally a short line the owner could paste ("wording").
-Rules: describe the site only from the evidence given for that item, and copy any quote from it exactly. Do not add numbers: use [square brackets] for any number, name or claim only the owner knows. Say what the leading sites do; never say "you must". Do not comment on, praise or rank the exemplar brands. Plain words, no marketing language.`;
+Rules: describe the site only from the evidence given for that item, and copy any quote from it exactly. Numbers that appear in an item's evidence are measurements: write them as they are. Add no other numbers. Square brackets are only for words the owner must fill in, and hold a description, never a digit: [client name], [town]. "wording" is a line for this site: build it from words in the item's evidence, never reuse an exemplar's line, and leave it empty when it would be mostly brackets. Say what the leading sites do; never say "you must". Do not comment on, praise or rank the exemplar brands. Plain words, no marketing language.`;
 
 const quotedSpans = (s: string) => [...s.matchAll(/["“]([^"”]{3,})["”]/g)].map((m) => m[1]);
 const digitRuns = (s: string) => s.replace(/\[[^\]]*\]/g, "").match(/\d+/g) ?? [];
 
 // known: the exemplar quotes and template wording supplied for the item. A quote in "change" must
 // come from the page or from that set, so the model cannot invent what an exemplar says.
-export function phraseIsValid(p: PhrasedItem, pageText: string, allowedDigits: Set<string>, known = ""): boolean {
+// exemplars: the exemplar quotes alone; a line to paste must never be another firm's own line.
+export function phraseIsValid(p: PhrasedItem, pageText: string, allowedDigits: Set<string>, known = "", exemplars = ""): boolean {
   const all = `${p.you} ${p.change} ${p.wording}`;
   if (!p.change.trim()) return false;
+  if (/\[\s*\d/.test(all)) return false; // a bracketed digit hides an invented number
+  if (p.wording.trim() && exemplars && isVerbatim(p.wording, exemplars)) return false;
   if (STOCK.some((w) => all.toLowerCase().includes(w))) return false;
   // Step 8's check B list over the suggested wording (search() ignores the lists' g flag state).
   if ([...STOCK_PHRASES, ...ERA_VOCABULARY].some((s) => all.search(s.re) >= 0)) return false;
@@ -174,7 +177,8 @@ async function phrase(items: Item[], facts: Fact[], pb: Playbook | undefined, ll
     task: `Category: ${pb ? pb.label : "no category playbook"}. Items (what each site does now, and the default wording, are in the page evidence under the item id):
 ${lines.join("\n")}
 Answer with {"items":[{"id":"<item id>","you":"<what the site does now>","change":"<the change>","wording":"<optional line to paste, or empty>"}]}, one entry per item, same ids.
-Example: {"items":[{"id":"saas.risk_reducer","you":"Your 'Get started' button has nothing beside it about cost.","change":"If it is true for you, add a short line under the button that removes the fear of paying.","wording":"Free plan, no card needed"}]}`,
+Examples show the shape and tone only. Example 1: {"items":[{"id":"saas.risk_reducer","you":"Your 'Get started' button has nothing beside it about cost.","change":"If it is true for you, add a short line under the button that removes the fear of paying.","wording":"Free plan, no card needed"}]}
+Example 2: {"items":[{"id":"agency.named_clients","you":"Your page names no client.","change":"Name two or three clients you have permission to mention, with one line on what you did for each.","wording":""}]}`,
     // Measured counts only: page text (headline, links, alt text) never goes in the <facts> block.
     facts: facts.filter((f) => f.id.startsWith("coach.") && (f.source !== "html" || typeof f.value === "number")),
     evidence,
@@ -215,8 +219,9 @@ async function interpret({ facts, siteType }: { facts: Fact[]; siteType: SiteTyp
   const pageText = `${String(f.get("coach.page_text") ?? "")}\n${String(f.get("coach.hero_text") ?? "")}`;
   const findings: Finding[] = top.map((item) => {
     const p = phrased?.ok ? phrased.byId.get(item.ev.check.id) : undefined;
-    const known = [...liveQuotes(pb, item.ev.check, today, siteType?.subtype).map((q) => q.text), item.ev.check.template, item.change].join("\n");
-    if (p && phrased?.ok && phraseIsValid(p, pageText, phrased.allowed, known)) {
+    const exemplars = liveQuotes(pb, item.ev.check, today, siteType?.subtype).map((q) => q.text).join("\n");
+    const known = [exemplars, item.ev.check.template, item.change].join("\n");
+    if (p && phrased?.ok && phraseIsValid(p, pageText, phrased.allowed, known, exemplars)) {
       usedLlm = true;
       return toFinding(item, p.you, p.change, p.wording);
     }
@@ -245,6 +250,9 @@ async function interpret({ facts, siteType }: { facts: Fact[]; siteType: SiteTyp
   }
   if (owned.length) notes.push(`${owned.length} more patterns from this playbook (such as alt text and search snippets) are reported by the rooms that measure them, not repeated here.`);
   if (unknown.length) notes.push(`${unknown.length} check(s) could not be run on the server HTML and are left out of the count.`);
+  // A score from fewer checks than were left out is thin: flag it, so "2 of 2" is not read as a clean bill.
+  if (measured && unknown.length > measured)
+    degraded ??= { reason: "low_coverage", detail: `${unknown.length} of ${measured + unknown.length} checks could not run on this page's server HTML, so the count rests on ${measured}.` };
   if (passed.length > MAX_STRENGTHS) notes.push(`You already do this: ${passed.slice(MAX_STRENGTHS).map((e) => e.check.title.toLowerCase()).join("; ")}.`);
 
   if (!measured) {

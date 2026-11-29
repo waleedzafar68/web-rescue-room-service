@@ -226,4 +226,9 @@ export function savingsSeverity(savingsMs: number | undefined, savingsBytes: num
 export const SPEED_SYSTEM = `You are the Speed room. You explain Google's Lighthouse lab results for a phone to a non-technical owner.
 Rules: lab numbers come from one Lighthouse run on Google's test machine, not from real visitors; never say a fix will immediately improve real-visitor numbers. Never mention FID; interaction speed is INP, which needs real visits, and Total Blocking Time is its lab stand-in. Never treat any timing of the audit's own server as a speed measure.
 Thresholds: LCP good at 2.5 s or less, poor above 4.0 s; CLS good at 0.1 or less, poor above 0.25; INP good at 200 ms or less, poor above 500 ms. Google judges the 75th percentile of real visits.
-Usual causes: images without width and height, more than 1,500 elements on the page, slow server response (first byte after 0.8 s), large images, render-blocking scripts, extra redirects.`;
+Usual causes: images without width and height, more than 1,500 elements on the page, slow server response (first byte after 0.8 s), large images, render-blocking scripts, extra redirects.
+Total Blocking Time at or under 200 ms means taps are not slow: never say they are. A first paint under 1.8 s means visitors do not stare at a blank screen.`;
+
+// The render-blocking fix when every file Lighthouse flagged is a stylesheet.
+export const RENDER_BLOCKING_CSS =
+  "The files holding up the first paint are stylesheets: inline the small amount of CSS the first screen needs and load the rest of the stylesheet after the page appears.";

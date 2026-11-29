@@ -309,8 +309,11 @@ describe("design-slop room", () => {
     expect(llm.calls[0].image).toMatch(/^data:image\/jpeg;base64,/);
     expect(llm.calls[0].facts?.some((x) => x.id === "dslop.screenshot")).toBe(false);
     expect(result.usedLlm).toBe(true);
-    expect(result.notes[0]).toMatch(/looks like a default/);
+    expect(result.notes[0]).toMatch(/looks like a default/); // no fact cited: it stays a note
     expect(result.findings.find((x) => x.id === "design-slop.screenshot_bento_grid")).toMatchObject({ kind: "advisory", confidence: "hypothesis" });
+    const cited = fakeLlm(() => ({ summary: "The page keeps a builder's default title, so it looks like a default.", summary_fact_ids: ["dslop.screenshot_status", "made.up"], screenshot_tells: [] }));
+    const withFact = await room.interpret({ facts, siteType: OTHER_SITE }, cited);
+    expect(withFact.findings.find((x) => x.id === "design-slop.overall")).toMatchObject({ kind: "advisory", severity: "info", factIds: ["dslop.screenshot_status"], recommendation: expect.stringMatching(/looks like a default/) });
     expect(result.score).toBe(70);
     expect(result.degraded).toBeUndefined();
     expectCitedFacts(facts, result);

@@ -20,9 +20,11 @@ import type {
   Target,
   LlmClient,
 } from "@/lib/contracts";
+import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
-import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, TBT_MS, savingsSeverity } from "./rules";
+import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, RENDER_BLOCKING_CSS, SPEED_SYSTEM, TBT_MS, savingsSeverity } from "./rules";
 
+const SCRIPT_SIZE_AUDITS = new Set(["unused-javascript", "legacy-javascript", "legacy-javascript-insight", "duplicated-javascript", "duplicated-javascript-insight", "unminified-javascript"]);
 const SKIP_MODES = new Set(["notApplicable", "manual", "informative", "error", "unknown"]);
 const LABEL = "Google Lighthouse performance score (lab data, mobile)";
 
@@ -155,6 +157,11 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     const value: { [k: string]: FactValue } = { score: a.score };
     if (a.savingsMs !== undefined) value.savingsMs = Math.round(a.savingsMs);
     if (a.savingsBytes !== undefined) value.savingsBytes = Math.round(a.savingsBytes);
+    // What Lighthouse itself flagged as blocking the first paint, so the fix can name the cause.
+    if (AUDIT_RULES[id].target === "render_blocking") {
+      const urls = (a.items ?? []).map((r) => r.url).filter((u): u is string => typeof u === "string" && !!u);
+      if (urls.length) value.urls = urls.slice(0, 10).map((u) => clip(u, 200));
+    }
     const ev = a.displayValue || firstSnippet(a) || String(Object.values(a.items?.[0] ?? {}).find((v) => typeof v === "string") ?? "");
     facts.push({ id: `psi.audit_${snake(id)}`, value, source: "psi", label: a.title, ...(ev ? { evidence: clip(ev, 300) } : {}) });
   }
@@ -186,6 +193,20 @@ function draft(target: Target, severity: Severity, factIds: string[], over: Part
 const num = (v: FactValue | undefined) => (typeof v === "number" ? v : null);
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
+// Lighthouse 13 insight audits carry their estimate only in the display text, such as
+// "Est savings of 1,100 ms" or "Est savings of 16 KiB" (the space may be a no-break space).
+// shortcut: English display text only; a localised or reworded string falls back to the table's severity.
+export function parseSavings(text: string | undefined): { savingsMs?: number; savingsBytes?: number } {
+  const m = /savings of\s*([\d.,]+)\s*(ms|s|KiB|MiB|kB|KB|MB)\b/i.exec(text ?? "");
+  if (!m) return {};
+  const n = Number(m[1].replace(/,/g, ""));
+  if (!Number.isFinite(n)) return {};
+  const unit = m[2].toLowerCase();
+  if (unit === "ms") return { savingsMs: n };
+  if (unit === "s") return { savingsMs: n * 1000 };
+  return { savingsBytes: n * (unit === "kib" ? 1024 : unit === "kb" ? 1000 : unit === "mib" ? 1_048_576 : 1_000_000) };
+}
+
 // Code-only findings and score working from the facts. Exported for tests.
 export function analyse(facts: Fact[]): { findings: Finding[]; score: number | null; working: RoomResult["working"]; notes: string[]; psiOk: boolean; psiDetail: string } {
   const F = Object.fromEntries(facts.map((f) => [f.id, f]));
@@ -196,7 +217,7 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
     if (!prev) return void byTarget.set(d.target, d);
     prev.factIds = [...new Set([...prev.factIds, ...d.factIds])];
     prev.evidence = [...new Set([...(prev.evidence ?? []), ...(d.evidence ?? [])])].slice(0, 3);
-    if (severityRank(d.severity) < severityRank(prev.severity)) prev.severity = d.severity;
+    if (severityRank(d.severity) < severityRank(prev.severity)) Object.assign(prev, { severity: d.severity, impact: d.impact });
   };
   const notes: string[] = [];
 
@@ -226,10 +247,19 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
     for (const [id, rule] of Object.entries(AUDIT_RULES)) {
       const f = F[`psi.audit_${snake(id)}`];
       if (!f) continue;
-      const v = (f.value ?? {}) as { savingsMs?: number; savingsBytes?: number };
+      const raw = (f.value ?? {}) as { savingsMs?: number; savingsBytes?: number; urls?: string[] };
+      const v = raw.savingsMs === undefined && raw.savingsBytes === undefined ? parseSavings(f.evidence) : raw;
+      const banded = v.savingsMs !== undefined || v.savingsBytes !== undefined;
+      const severity = savingsSeverity(v.savingsMs, v.savingsBytes, rule.severity);
       add(
-        draft(rule.target, savingsSeverity(v.savingsMs, v.savingsBytes, rule.severity), [f.id], {
+        draft(rule.target, severity, [f.id], {
           evidence: [clip(`${f.label}${f.evidence ? `: ${f.evidence}` : ""}`, 200)],
+          // A measured saving sets the impact too, so a small saving never sorts as high impact.
+          ...(banded && severity !== "high" ? { impact: severity === "medium" ? "medium" : "low" } : {}),
+          // Every file Lighthouse flagged as blocking is a stylesheet: the stylesheets are the cause.
+          ...(rule.target === "render_blocking" && raw.urls?.length && raw.urls.every((u) => /\.css(?:$|[?#])/i.test(u)) ? { recommendation: RENDER_BLOCKING_CSS } : {}),
+          // Script size audits on a quiet main thread (lab Total Blocking Time at or under 200 ms).
+          ...(SCRIPT_SIZE_AUDITS.has(id) && tbt !== null && tbt <= TBT_MS.good ? { title: "Scripts are larger than they need to be (Google's lab test measured little blocking)" } : {}),
         }),
       );
     }
@@ -307,7 +337,7 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
 
   const findings: Finding[] = [...byTarget.values()]
     .map(({ evidence, ...d }) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `speed.${d.target}`, room: "speed" as const }))
-    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+    .sort(byKindAndSeverity());
 
   const score = psiOk ? num(F["psi.performance_score"]?.value) : null;
   let working: RoomResult["working"] = null;
@@ -382,10 +412,17 @@ export const room: Room = {
     if (llm && issues.length) {
       const r = await llm.json({
         system: SPEED_SYSTEM,
-        task: `Pick the three findings below that would help a visitor on a phone most, most useful first, and say in one plain sentence why each matters (no new numbers).
-Findings: ${issues.map((f) => `${f.id}: ${f.title}`).join("; ")}
-Answer with {"top":[{"findingId":"speed.hero_image","why":"..."}]}. Example: {"top":[{"findingId":"speed.render_blocking","why":"Visitors see a blank screen until these files arrive."}]}`,
+        task: `Pick up to three of the findings below that would help a visitor on a phone most, most useful first, and say in one plain sentence why each matters (no new numbers). Your order is used only between findings of the same severity.
+In "why", first say what was measured, using the time, size or count given for that finding in its row or its evidence, then who it affects. State an effect (a blank screen, slow taps, content jumping) only when a fact measures it.
+Findings (id | severity | title | fix):
+${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n")}
+Answer with {"top":[{"findingId":"<id from the list>","why":"..."}]}. Examples show the shape and tone only; take every detail from this page's findings. Example 1: {"top":[{"findingId":"speed.example_one","why":"Google's test measured about 2 seconds of waiting on these files, which visitors on slower phones feel most."}]}. Example 2: {"top":[{"findingId":"speed.example_two","why":"The photos could be about 300 KB lighter, which saves data for visitors on mobile plans."}]}`,
         facts: promptFacts(facts),
+        // Lighthouse's own wording per finding (audit titles, savings, element snippets) is evidence.
+        evidence: issues
+          .filter((f) => f.evidence?.length)
+          .map((f) => `${f.id}: ${f.evidence!.map((q) => `"${q}"`).join(" | ")}`)
+          .join("\n"),
         schema: RankSchema,
         maxTokens: 500,
       });
@@ -397,12 +434,8 @@ Answer with {"top":[{"findingId":"speed.hero_image","why":"..."}]}. Example: {"t
           const why = new Map(top.map((t) => [t.findingId, t.why.trim()]));
           const order = top.map((t) => t.findingId);
           findings = findings
-            .map((f) => (why.has(f.id) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clip(why.get(f.id)!, 240)}` } : f))
-            .sort((x, y) => {
-              const ix = order.indexOf(x.id);
-              const iy = order.indexOf(y.id);
-              return (ix < 0 ? 9 : ix) - (iy < 0 ? 9 : iy);
-            });
+            .map((f) => (why.has(f.id) && sentenceFits(why.get(f.id)!, f, facts) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clipSentence(why.get(f.id)!, 240)}` } : f))
+            .sort(byKindAndSeverity(order));
         }
       } else llmFailure = r.detail;
     }

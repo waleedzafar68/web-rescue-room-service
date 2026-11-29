@@ -7,8 +7,10 @@
 import { load, type CheerioAPI } from "cheerio";
 import { z } from "zod";
 import type { Confidence, Fact, FactValue, Finding, PageContext, PsiAudit, Room, RoomResult, ScoreLine, Severity, Target } from "@/lib/contracts";
+import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
+import { jsShellSignals } from "../content/signals";
 import { promptFacts, rebuttal } from "../speed";
 import {
   ACCESS_SYSTEM,
@@ -20,8 +22,10 @@ import {
   GENERIC_LINK_TEXT,
   GROUP_TARGETS,
   LH_AUDITS,
+  NOT_TESTED,
   PRINCIPLE,
   SEVERITY_WEIGHT,
+  THIN_HTML,
   fallbackScore,
   grade,
 } from "./rules";
@@ -29,6 +33,10 @@ import {
 const LH_LABEL = "Google Lighthouse accessibility score";
 const FALLBACK_LABEL = "Static accessibility checks of the page HTML (Google's test was unavailable)";
 const MAX_LIST = 25;
+// Under this many words of body text, with a sign the page builds itself with scripts (Content's
+// js_shell signals), the server HTML is an empty shell, so checks that rest on something being
+// absent say nothing. Relevance uses 30 words too.
+const THIN_WORDS = 30;
 
 const snake = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 3)}...` : s);
@@ -128,6 +136,11 @@ export function htmlFacts(html: string): Fact[] {
   push("positive_tabindex", posTab.length, "Elements with a positive tabindex", posTab[0] ? tagOf(html, posTab[0]) : undefined);
   const clicky = $("div[onclick], span[onclick]").toArray().filter((el) => !$(el).attr("role") && $(el).attr("tabindex") === undefined);
   push("click_handler_elements", clicky.length, "div or span elements with click handlers and no role", clicky[0] ? tagOf(html, clicky[0]) : undefined);
+  const shellSignals = jsShellSignals(html, $);
+  $("script, style, noscript, template").remove(); // last: the checks above read the full document
+  const words = norm($("body").text()).split(" ").filter(Boolean).length;
+  push("html_text_words", words, "Words of text in the server HTML");
+  push("js_shell", words < THIN_WORDS && shellSignals.length > 0, "Server HTML is an empty shell that scripts fill in", shellSignals.join(", ") || undefined);
   return facts;
 }
 
@@ -174,6 +187,7 @@ interface StaticCheck {
   factIds: string[];
   inLighthouse: boolean; // Lighthouse runs the same check, so its result wins when PSI worked
   advisory?: boolean; // shown, never scored (the plan's keyboard smells)
+  absence?: boolean; // fails on something missing: skipped when the server HTML is an empty shell
   run(F: Record<string, Fact>): Fail | null;
 }
 
@@ -236,6 +250,7 @@ export const STATIC_CHECKS: StaticCheck[] = [
     check: "Exactly one H1 heading",
     factIds: ["a11y.h1_count"],
     inLighthouse: false,
+    absence: true,
     run: (F) => {
       if (!F["a11y.h1_count"]) return null;
       const k = n(F, "a11y.h1_count");
@@ -248,6 +263,7 @@ export const STATIC_CHECKS: StaticCheck[] = [
     check: "A main landmark exists",
     factIds: ["a11y.has_main"],
     inLighthouse: true,
+    absence: true,
     run: (F) => (F["a11y.has_main"]?.value === false ? { severity: "medium", confidence: "confirmed", title: ADVICE.landmarks!.title } : null),
   },
   {
@@ -314,7 +330,8 @@ function draft(target: Target, fail: Fail, factIds: string[], over: Partial<Draf
     target,
     action: "change",
     effort: adv.effort,
-    impact: fail.severity === "critical" || fail.severity === "high" ? "high" : adv.impact,
+    // Impact follows the severity, so a low finding never outranks a medium one on impact alone.
+    impact: fail.severity === "critical" || fail.severity === "high" ? "high" : fail.severity === "medium" ? "medium" : "low",
     recommendation: adv.recommendation,
     ...(fail.evidence?.length ? { evidence: fail.evidence } : {}),
     ...(adv.learnMoreUrl ? { learnMoreUrl: adv.learnMoreUrl } : {}),
@@ -332,17 +349,26 @@ export function analyse(facts: Fact[]) {
     if (!prev) return void byTarget.set(d.target, d);
     prev.factIds = [...new Set([...prev.factIds, ...d.factIds])];
     prev.evidence = [...new Set([...(prev.evidence ?? []), ...(d.evidence ?? [])])].slice(0, 3);
-    if (severityRank(d.severity) < severityRank(prev.severity)) prev.severity = d.severity;
+    // The more severe problem names the finding, so its title and advice match its severity.
+    if (severityRank(d.severity) < severityRank(prev.severity)) Object.assign(prev, { severity: d.severity, title: d.title, recommendation: d.recommendation, impact: d.impact });
   };
+  const thin = F["a11y.js_shell"]?.value === true;
 
   if (psiOk) {
     for (const f of facts) {
       if (!f.id.startsWith("a11y.lh_") || typeof f.value !== "object" || !f.value || Array.isArray(f.value) || !("audit" in f.value)) continue;
-      const v = f.value as { audit: string; group: string | null; nodes: number };
+      const v = f.value as { audit: string; group: string | null; weight?: number; nodes: number };
       const rule = LH_AUDITS[v.audit] ?? { target: GROUP_TARGETS[v.group ?? ""] ?? "aria_usage", severity: "medium" as Severity };
       const base = ADVICE[rule.target];
+      // An audit Google gives no weight does not move its own score, so it is never above low here.
+      const severity = v.weight === 0 && severityRank(rule.severity) < severityRank("low") ? "low" : rule.severity;
       add(
-        draft(rule.target, { severity: rule.severity, confidence: "confirmed", title: base?.title ?? clip(f.label ?? v.audit, 90), ...(f.evidence ? { evidence: [clip(f.evidence, 200)] } : {}) }, [f.id]),
+        draft(
+          rule.target,
+          { severity, confidence: "confirmed", title: rule.title ?? base?.title ?? clip(f.label ?? v.audit, 90), ...(f.evidence ? { evidence: [clip(f.evidence, 200)] } : {}) },
+          [f.id],
+          rule.recommendation ? { recommendation: rule.recommendation } : {},
+        ),
       );
     }
   }
@@ -351,6 +377,7 @@ export function analyse(facts: Fact[]) {
   let passed = 0;
   for (const check of STATIC_CHECKS) {
     if (psiOk && check.inLighthouse) continue;
+    if (thin && check.absence) continue;
     if (!check.factIds.some((id) => F[id])) continue; // facts missing: the check did not run
     const fail = check.run(F);
     if (!fail) {
@@ -361,24 +388,28 @@ export function analyse(facts: Fact[]) {
     add(draft(check.target, fail, check.factIds.filter((id) => F[id]), check.advisory ? { kind: "advisory" } : {}));
   }
 
-  if (!psiOk && F["a11y.psi_status"])
+  // Always one coverage advisory: what did not run on this page, then what no scan can test.
+  if (F["a11y.psi_status"])
     byTarget.set("audit_coverage", {
       kind: "advisory",
-      title: "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
+      title: psiOk ? NOT_TESTED.title : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
       severity: "info",
       status: "not-measured",
       confidence: "confirmed",
-      factIds: ["a11y.psi_status"],
+      factIds: ["a11y.psi_status", ...(F["a11y.lh_checks_passed"] ? ["a11y.lh_checks_passed"] : []), ...(thin ? ["a11y.html_text_words", "a11y.js_shell"] : [])],
       target: "audit_coverage",
       action: "change",
       effort: "hours",
       impact: "low",
-      recommendation: "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
+      recommendation: [
+        ...(thin ? [psiOk ? THIN_HTML.psiOk : THIN_HTML.psiDown] : []),
+        psiOk ? NOT_TESTED.recommendation : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
+      ].join(" "),
     });
 
   const findings: Finding[] = [...byTarget.values()]
     .map(({ evidence, ...d }) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `access.${d.target}`, room: "access" as const }))
-    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+    .sort(byKindAndSeverity());
 
   let score: number | null = null;
   let working: RoomResult["working"] = null;
@@ -403,9 +434,23 @@ export function analyse(facts: Fact[]) {
           outOf: round1((((f.value as { weight: number }).weight ?? 0) / w.total!) * 100),
           factIds: [f.id],
         })),
+        // The app's own checks Google does not run: listed so a failure shows beside the score,
+        // which stays Google's own (PLAN: Lighthouse scores are shown unmodified).
+        ...failed.map(({ check }) => ({
+          check: `${check.check} (the app's own check, not part of Google's score)`,
+          result: "fail" as const,
+          points: 0,
+          factIds: check.factIds.filter((id) => F[id]),
+        })),
       ];
-      working = { method: "Google's Lighthouse accessibility score, shown unmodified: the weighted share of its automated checks the page passes.", lines };
+      working = {
+        method: `Google's Lighthouse accessibility score, shown unmodified: the weighted share of its automated checks the page passes.${failed.length ? " The app's own HTML checks listed after it failed but do not change Google's score." : ""}`,
+        lines,
+      };
     }
+  } else if (thin) {
+    // No browser test and an empty shell: the HTML checks that remain cannot stand for the page.
+    working = null;
   } else {
     const r = fallbackScore(
       failed.map((x) => x.fail),
@@ -442,7 +487,7 @@ export function analyse(facts: Fact[]) {
     CONFORMANCE_NOTE,
   ];
   const psiDetail = F["a11y.psi_status"]?.evidence ?? "Google's accessibility test was unavailable.";
-  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail };
+  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin };
 }
 
 const AnswerSchema = z.object({
@@ -484,11 +529,16 @@ export const room: Room = {
     if (llm && (issues.length || alts.length || linkTexts.length)) {
       const r = await llm.json({
         system: ACCESS_SYSTEM,
-        task: `1. Pick up to three of these findings that block the most visitors, most serious first, and say in one plain sentence why each matters: ${issues.map((f) => `${f.id}: ${f.title}`).join("; ") || "(none)"}
+        task: `1. Pick up to three of these findings that block the most visitors, most serious first, and say in one plain sentence why each matters. Your order is used only between findings of the same severity. In "why", first say what was measured for that finding (a count, an element or a check named in its row or its evidence), then who it affects. State an effect (cannot reach content, cannot use a form) only when a fact shows it.
+Findings (id | severity | title | fix):
+${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n") || "(none)"}
 2. Optionally flag up to three alt texts or link texts from the page evidence that look unhelpful (a file name, "image", "click here"). Quote each exactly.
-Answer with {"top":[{"findingId":"access.image_alt","why":"..."}],"review":[{"target":"image_alt","quote":"...","note":"..."}]}. Example: {"top":[{"findingId":"access.form_labels","why":"Screen-reader users cannot tell what to type into the booking form."}],"review":[{"target":"image_alt","quote":"IMG_0042.jpg","note":"A file name tells a screen-reader user nothing about the photo."}]}`,
+Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"target":"image_alt","quote":"...","note":"..."}]}. Examples show the shape and tone only; take every detail from this page's findings. Example 1: {"top":[{"findingId":"access.example_one","why":"Two photos have no description, so screen-reader users hear only that an image is there."}],"review":[]}. Example 2: {"top":[],"review":[{"target":"link_text","quote":"Read more","note":"Out of context, a screen-reader user cannot tell where this link goes."}]}`,
         facts: promptFacts(facts),
-        evidence: `Image alt texts:\n${alts.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nLink texts:\n${linkTexts.map((t) => `- ${t}`).join("\n") || "(none)"}`,
+        evidence: `${issues
+          .filter((f) => f.evidence?.length)
+          .map((f) => `${f.id}: ${f.evidence!.map((q) => `"${q}"`).join(" | ")}`)
+          .join("\n")}\n\nImage alt texts:\n${alts.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nLink texts:\n${linkTexts.map((t) => `- ${t}`).join("\n") || "(none)"}`.trim(),
         schema: AnswerSchema,
         maxTokens: 700,
       });
@@ -498,12 +548,8 @@ Answer with {"top":[{"findingId":"access.image_alt","why":"..."}],"review":[{"ta
         const why = new Map(top.map((t) => [t.findingId, t.why.trim()]));
         const order = top.map((t) => t.findingId);
         findings = findings
-          .map((f) => (why.has(f.id) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clip(why.get(f.id)!, 240)}` } : f))
-          .sort((x, y) => {
-            const ix = order.indexOf(x.id);
-            const iy = order.indexOf(y.id);
-            return (ix < 0 ? 9 : ix) - (iy < 0 ? 9 : iy);
-          });
+          .map((f) => (why.has(f.id) && sentenceFits(why.get(f.id)!, f, facts) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clipSentence(why.get(f.id)!, 240)}` } : f))
+          .sort(byKindAndSeverity(order));
         // Suggested review: quoted, labelled, advisory, never scored. Invented quotes are dropped.
         // Checked per item, so a quote cannot stitch two alt or link texts together.
         const reviews = r.data.review.filter((v) => (v.target === "image_alt" ? alts : linkTexts).some((t) => isVerbatim(v.quote, t))).slice(0, 3);
@@ -536,7 +582,9 @@ Answer with {"top":[{"findingId":"access.image_alt","why":"..."}],"review":[{"ta
       working: a.working,
       findings,
       notes: a.notes,
-      ...(!a.psiOk
+      ...(!a.psiOk && a.thin
+        ? { degraded: { reason: "low_coverage" as const, detail: `${a.psiDetail} The page's HTML is almost empty until its scripts run, so no score is shown.` } }
+        : !a.psiOk
         ? { degraded: { reason: "psi_unavailable" as const, detail: a.psiDetail } }
         : llmFailure
           ? { degraded: { reason: "llm_unavailable" as const, detail: llmFailure } }

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CompareStreamEvent, LlmResult } from "../contracts";
 import { createLlmClient } from "../llm";
-import { CONFIGS, modelConfig, runEstimateUsd, worstCallUsd, type ModelConfig } from "../models";
+import { CONFIG_IDS, CONFIGS, MAX_COMPARE_ENTRIES, modelConfig, runEstimateUsd, worstCallUsd, type ModelConfig } from "../models";
+import { scoreAnswerKey, parseAnswerKey } from "./answerKey";
 import { fixtureRun } from "./fixtures";
 import { buildJudgeItems } from "./judge";
 import { consoleSummary, markdownReport, planText, recommend, summariseBenchmark, type EntryRow } from "./report";
-import { compareWorstUsd, DEFAULT_SITES, estimate, judgeCallWorstUsd, JUDGE_INPUT_TOKENS, runBenchmark, type BenchConfig, type BenchDeps } from "./run";
+import { compareWorstUsd, DEFAULT_CONFIG_IDS, DEFAULT_SITES, estimate, judgeCallWorstUsd, JUDGE_INPUT_TOKENS, runBenchmark, type BenchConfig, type BenchDeps } from "./run";
 
 const byId = (id: string) => CONFIGS.find((c) => c.id === id)!;
 const config = (over: Partial<BenchConfig> = {}): BenchConfig => ({
@@ -39,12 +40,13 @@ describe("estimate (dry run)", () => {
     expect(e.byEntry["all-opus"]).toEqual({ perAuditUsd: expect.closeTo(2.079, 6), totalUsd: expect.closeTo(12 * 2.079, 6) });
     expect(e.auditsUsd).toBeCloseTo(12 * perCompare);
     expect(e.judgeCalls).toEqual({ "claude-opus-5-5": 288, "deepseek-v4-pro": 288 }); // 12 compares x 12 items x 2 attempts
-    // Opus judge call: 18,000 input tokens at $4 and 6,000 output at $20 per 1M, plus a refusal
-    // fallback attempt at $5 / $25. Haiku has no fallback attempt.
-    expect(judgeCallWorstUsd("claude-opus-5-5")).toBeCloseTo(0.072 + 0.12 + 0.09 + 0.15);
+    // Opus judge call: 18,000 input tokens at $4 and 6,000 output at $20 per 1M. The judge client
+    // asks for no refusal fallback, so no fallback attempt is counted (an audit's Opus call has one).
+    expect(judgeCallWorstUsd("claude-opus-5-5")).toBeCloseTo(0.072 + 0.12);
+    expect(worstCallUsd("claude-opus-5-5", JUDGE_INPUT_TOKENS, 6_000)).toBeCloseTo(0.072 + 0.12 + 0.09 + 0.15);
     expect(judgeCallWorstUsd("claude-haiku-5-5")).toBeCloseTo(0.0018 + 0.003);
     expect(e.judgeUsd["deepseek-v4-pro"]).toBeCloseTo(288 * worstCallUsd("deepseek-v4-pro", JUDGE_INPUT_TOKENS, 8_192));
-    expect(e.totalUsd).toBeCloseTo(e.auditsUsd + 288 * 0.432 + e.judgeUsd["deepseek-v4-pro"]!);
+    expect(e.totalUsd).toBeCloseTo(e.auditsUsd + 288 * 0.192 + e.judgeUsd["deepseek-v4-pro"]!);
   });
 
   it("prints the matrix, the worst case per config and the quotas the app needs", () => {
@@ -187,5 +189,119 @@ describe("recommend", () => {
     expect(recommend([row("deepseek", null, 0.01)], 5).entry).toBeNull();
     // A config whose chair fell back to code (its judge never ran) is not eligible either.
     expect(recommend([row("all-opus", 82, 0.4), row("competition", 81, 0.2, 1, 0)], 5).entry).toBe("all-opus");
+  });
+});
+
+describe("round 1 benchmark additions", () => {
+  it("fits every config in one comparison, and defaults to the five baseline configs", () => {
+    expect(CONFIG_IDS.length).toBeLessThanOrEqual(MAX_COMPARE_ENTRIES);
+    expect(DEFAULT_CONFIG_IDS).toEqual(["all-opus", "opus-sonnet", "competition", "deepseek", "deepseek-opus"]);
+  });
+
+  it("replays saved comparisons: no audit spend or ceiling, earlier verdicts kept, rubric 2 beside rubric 1", async () => {
+    const prior = { site: "gov.uk", repeat: 1, item: "plan", judge: "claude-opus-5-5" as const, candidates: [{ entry: "deepseek", overall: 50, scores: { accuracy: 3, specificity: 3, plainLanguage: 3, prioritisation: 3 }, note: "" }] };
+    const compare = vi.fn(async (_s: string, es: readonly ModelConfig[], repeat: number) => (repeat === 1 ? compareOf(es) : []));
+    const judge = (m: string) => ({
+      forRoom: () => ({
+        json: async (req: { task: string }) => {
+          const labels = [...req.task.matchAll(/<candidate label="([A-Z])">/g)].map((x) => x[1]);
+          return { ok: true as const, data: { scores: labels.map((label) => ({ label, accuracy: 4, specificity: 4, plainLanguage: 4, prioritisation: 4, honesty: 2, note: m })) } } as LlmResult<never>;
+        },
+      }),
+      summary: () => ({ totalUsd: 0.01 }) as ReturnType<ReturnType<BenchDeps["judgeClient"]>["summary"]>,
+    });
+    const r = await runBenchmark(config({ sites: ["gov.uk"], judges: ["deepseek-v4-pro"], rubrics: [1, 2], replay: true, maxUsd: 1 }), { compare, judgeClient: judge as unknown as BenchDeps["judgeClient"], priorVerdicts: [prior] });
+    expect(compare.mock.calls[0][2]).toBe(1);
+    expect(r.auditUsd).toBe(0);
+    expect(r.verdicts[0]).toBe(prior);
+    expect(r.verdicts.filter((v) => v.rubric === 2).length).toBe(r.verdicts.filter((v) => v.judge === "deepseek-v4-pro" && !v.rubric).length);
+    expect(estimate({ sites: ["a"], entries: [byId("all-opus")], repeats: 1, judges: [], replay: true }).totalUsd).toBe(0);
+    const s = summariseBenchmark(r);
+    expect(s.judges).toEqual(["deepseek-v4-pro", "claude-opus-5-5"]);
+    expect(s.entries.find((e) => e.entry === "deepseek")!.qualityV2).toBeCloseTo(65); // mean of 4, 4, 4, 4 and honesty 2 is 3.6, so 65 of 100
+    expect(markdownReport(s)).toContain("## Round metrics");
+    expect(s.recommendationV2.rule).toMatch(/rooms that asked the model/);
+  });
+
+  it("counts a code quote as code-written when another config's room fell back to code, and a zero change as within noise", async () => {
+    const codeQuote = "Est savings of 300 ms";
+    const withQuote = (entries: readonly ModelConfig[]) =>
+      compareOf(entries).map((e) =>
+        e.type === "room_finished" && e.result.room === "speed"
+          ? { ...e, result: { ...e.result, usedLlm: e.entry === "deepseek", findings: e.result.findings.map((f) => ({ ...f, evidence: [codeQuote] })) } }
+          : e,
+      );
+    const cand = (entry: string, overall: number) => ({ entry, overall, scores: { accuracy: 3, specificity: 3, plainLanguage: 3, prioritisation: 3 }, note: "" });
+    const priors = ["plan", "room:content"].map((item) => ({ site: "gov.uk", repeat: 1, item, judge: "claude-opus-5-5" as const, candidates: [cand("deepseek", 50), cand("competition", 60)] }));
+    const r = await runBenchmark(config({ sites: ["gov.uk"], judges: [], replay: true, maxUsd: 1 }), { compare: async (_s, es) => withQuote(es), judgeClient: noJudge, priorVerdicts: priors });
+    const s = summariseBenchmark(r, { before: { label: "same", verdicts: r.verdicts } });
+    expect(s.entries.find((e) => e.entry === "deepseek")!.unverbatimQuotesModel).toBe(0);
+    expect(s.delta!.byEntry["deepseek"]).toMatchObject({ mean: 0, se: 0 });
+    expect(markdownReport(s)).toMatch(/\| deepseek \| \+0\.0 ± 0\.0 \| 2 \| yes \|/);
+  });
+
+  it("scores a room against a made-up answer key: recall, honesty and what to verify by hand", () => {
+    const key = parseAnswerKey({
+      site: "www.example.org",
+      room: "content",
+      rows: [
+        { id: "R1", expect: "finding", present: true, findingIds: ["content.thin"] },
+        { id: "R2", expect: "finding", present: true, match: ["opening hours"] },
+        { id: "R3", expect: "finding", present: true, match: ["never shown"], absentWhenNoFact: "psi.audit_gone" },
+        { id: "D1", expect: "disclosure", present: null, match: ["keyboard"] },
+      ],
+    });
+    const ev = fixtureRun("deepseek-flash", "clean", undefined, "", "deepseek");
+    const score = scoreAnswerKey(key, "https://example.org/", "deepseek", ev)!;
+    expect(score.recall).toEqual({ hit: 1, of: 3, missed: ["R2", "R3"] }); // no psi status fact: R3 stays in recall
+    expect(score.honesty).toEqual({ hit: 0, of: 1, missed: ["D1"] });
+    expect(score.verifyLive).toEqual([]);
+    expect(scoreAnswerKey(key, "https://other.example/", "deepseek", ev)).toBeNull();
+    expect(() => parseAnswerKey({ site: "x", room: "content", rows: [{ id: "R", expect: "finding", present: true, match: ["("] }] })).toThrow();
+  });
+
+  it("counts only issue findings toward answer-key recall, not advisories or strengths", () => {
+    const key = parseAnswerKey({
+      site: "example.org",
+      room: "content",
+      rows: [
+        { id: "R1", expect: "finding", present: true, match: ["carousel"] },
+        { id: "R2", expect: "finding", present: true, match: ["keyboard"] },
+      ],
+    });
+    const ev = fixtureRun("deepseek-flash", "clean", undefined, "", "deepseek").map((e) => {
+      if (e.type !== "room_finished" || e.result.room !== "content") return e;
+      const base = e.result.findings[0];
+      const extra = [
+        { ...base, id: "content.coverage", kind: "advisory" as const, title: "Not tested here: keyboard use and carousels" },
+        { ...base, id: "content.good", kind: "strength" as const, title: "The carousel has clear captions" },
+      ];
+      return { ...e, result: { ...e.result, findings: [...e.result.findings, ...extra] } };
+    });
+    expect(scoreAnswerKey(key, "https://example.org/", "deepseek", ev)!.recall).toEqual({ hit: 0, of: 2, missed: ["R1", "R2"] });
+    // Issues no row matches, and rows the key marks absent that an issue matches, go to verify by hand.
+    const absent = parseAnswerKey({ site: "example.org", room: "content", rows: [{ id: "A1", expect: "finding", present: false, findingIds: ["content.thin"] }] });
+    expect(scoreAnswerKey(absent, "https://example.org/", "deepseek", ev)!.verifyLive).toEqual(["A1 (key says absent)"]);
+    expect(scoreAnswerKey({ ...absent, rows: [{ ...absent.rows[0], findingIds: ["content.other"] }] }, "https://example.org/", "deepseek", ev)!.verifyLive).toEqual(["content.thin"]);
+  });
+
+  it("asks the judge's provider for no refusal fallback", async () => {
+    const sent: Record<string, unknown>[] = [];
+    const anthropic = {
+      beta: {
+        messages: {
+          create: async (body: Record<string, unknown>) => {
+            sent.push(body);
+            return { id: "m", type: "message", role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: '{"ok":true}' }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };
+          },
+        },
+      },
+    };
+    const { z } = await import("zod");
+    const client = (serverFallback?: boolean) => createLlmClient({ profile: { rooms: "claude-opus-5-5", judge: "claude-opus-5-5" }, budgetUsd: 5, anthropic: anthropic as never, ...(serverFallback === undefined ? {} : { serverFallback }) });
+    await client(false).forRoom("judge:plan").json({ system: "s", task: "t", schema: z.object({ ok: z.boolean() }), tier: "main" });
+    await client().forRoom("plan").json({ system: "s", task: "t", schema: z.object({ ok: z.boolean() }), tier: "main" });
+    expect("fallbacks" in sent[0]).toBe(false);
+    expect(sent[1].fallbacks).toBe("default");
   });
 });

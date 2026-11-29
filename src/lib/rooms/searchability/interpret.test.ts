@@ -208,8 +208,11 @@ describe("LLM enrichment", () => {
     expect(llm.calls[0].facts?.some((f) => f.id === "seo.title" || f.id === "seo.text_excerpt")).toBe(false);
     expect(r.usedLlm).toBe(true);
     expect(r.score).toBe(code.score);
-    expect(r.findings[0].id).toBe("searchability.title_length");
-    expect(r.findings[0].recommendation).toContain('"Family Dentistry in Leeds | Smile Studio"');
+    const title = r.findings.find((f) => f.id === "searchability.title_length")!;
+    // The model's order applies within a severity only.
+    expect(r.findings.filter((f) => f.kind === "issue" && f.severity === title.severity)[0].id).toBe("searchability.title_length");
+    expect(r.findings.findIndex((f) => f.kind === "issue" && f.severity === title.severity)).toBe(r.findings.filter((f) => f.kind === "issue" && ["critical", "high", "medium", "low"].indexOf(f.severity) < ["critical", "high", "medium", "low"].indexOf(title.severity)).length);
+    expect(title.recommendation).toContain('"Family Dentistry in Leeds | Smile Studio"');
     expect(r.findings.find((f) => f.id === "searchability.description_missing")!.recommendation).toContain("A starting point");
   });
 

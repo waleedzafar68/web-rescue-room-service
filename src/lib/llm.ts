@@ -459,11 +459,12 @@ interface RunState {
   now: () => Date;
   signal?: AbortSignal;
   onBudgetExceeded?: (provider: Provider) => void | Promise<void>;
+  serverFallback: boolean; // false: Claude requests ask for no server-side refusal fallback
 }
 
 async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunState): Promise<LlmResult<T>> {
   const role: Role = req.tier === "main" ? "judge" : "rooms";
-  const spec = MODELS[state.profile[role]];
+  const spec = state.serverFallback ? MODELS[state.profile[role]] : { ...MODELS[state.profile[role]], serverFallback: false };
   const send = state.transports[spec.provider];
   if (!send) return { ok: false, reason: "unavailable", detail: TEXT.unconfigured };
   if (state.exhausted.has(spec.provider)) return { ok: false, reason: "budget_exceeded", detail: TEXT.budget };
@@ -479,7 +480,7 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
   for (let guard = 0; guard < 6; guard++) {
     if (state.closed) return { ok: false, reason: "timeout", detail: TEXT.timeout };
     // Never start a call that could take the run past its budget, counting calls in flight.
-    const worst = worstCallUsd(spec.id, tokensOf(system + turns.map((t) => t.text).join("")) + (image ? IMAGE_TOKENS : 0), maxTokens);
+    const worst = worstCallUsd(spec.id, tokensOf(system + turns.map((t) => t.text).join("")) + (image ? IMAGE_TOKENS : 0), maxTokens, spec.serverFallback);
     if (state.spentUsd + state.pendingUsd + worst > state.budgetUsd) return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
     const share = state.budgetByModel?.[spec.id];
     const spentOnModel = state.records.reduce((n, r) => (r.model === spec.id ? n + r.costUsd : n), 0);
@@ -612,6 +613,9 @@ export interface LlmClientOptions {
   // Tests inject a fake SDK client; otherwise one is built from ANTHROPIC_API_KEY.
   anthropic?: ClaudeClient;
   now?: () => Date; // prices each call (DeepSeek peak hours); tests pin it
+  // false: no Claude server-side refusal fallback, so a refusal is final and every answer comes
+  // from the requested model (the benchmark judge: a fallback model's verdict would mix judges).
+  serverFallback?: boolean;
 }
 
 // Whether the server has the provider's key: without it a run with that provider is code-only.
@@ -643,6 +647,7 @@ export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
     now: opts.now ?? (() => new Date()),
     signal: opts.signal,
     onBudgetExceeded: opts.onBudgetExceeded,
+    serverFallback: opts.serverFallback ?? true,
   };
   return {
     available: providersOf(profile).every((p) => transports[p]),

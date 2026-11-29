@@ -214,6 +214,7 @@ async function interpret({ facts }: { facts: Fact[] }, llm?: LlmClient): Promise
   const notes: string[] = [];
   const excerpt = String(facts.find((f) => f.id === "scout.excerpt")?.value ?? "");
   const words = Number(facts.find((f) => f.id === "scout.word_count")?.value ?? 0);
+  let accepted: string[] = [];
 
   if (llm && rules.confidence !== "high") {
     const candidates = scores.slice(0, 3).map(([t, s]) => `${t} (rule score ${s})`).join(", ") || "none";
@@ -231,6 +232,7 @@ Example: {"type":"local-services","subtype":"clinic","confidence":"medium","quot
     });
     if (r.ok) {
       const quotes = r.data.quotes.filter((q) => q.length <= 160 && isVerbatim(q, excerpt)).slice(0, 3);
+      accepted = quotes;
       const quoted = quotes.map((q) => `Page says "${q}"`);
       if (r.data.type === rules.type) {
         usedLlm = true;
@@ -269,7 +271,15 @@ Example: {"type":"local-services","subtype":"clinic","confidence":"medium","quot
     severity: "info",
     status: "measured",
     confidence: guess.confidence === "high" ? "confirmed" : guess.confidence === "medium" ? "likely" : "hypothesis",
-    factIds: ["scout.signal_hits", "scout.schema_types", "scout.title"].filter((id) => facts.some((f) => f.id === id)),
+    // Each quote the guess uses cites the fact it was found in, so its source can be checked.
+    factIds: [
+      ...new Set([
+        "scout.signal_hits",
+        "scout.schema_types",
+        "scout.title",
+        ...(guess.signals.some((g) => g.startsWith("Page says")) ? accepted.map((q) => quoteSource(facts, q)) : []),
+      ]),
+    ].filter((id) => facts.some((f) => f.id === id)),
     target: "site_type",
     action: "keep",
     effort: "hours",
@@ -292,6 +302,16 @@ Example: {"type":"local-services","subtype":"clinic","confidence":"medium","quot
     siteType: guess,
     usedLlm,
   };
+}
+
+// The most specific page-text fact holding the quote; the excerpt holds every accepted quote.
+function quoteSource(facts: Fact[], quote: string): string {
+  for (const id of ["scout.title", "scout.meta_description", "scout.h1", "scout.nav_labels"]) {
+    const v = facts.find((f) => f.id === id)?.value;
+    const text = typeof v === "string" ? v : Array.isArray(v) ? v.join(" | ") : "";
+    if (text && isVerbatim(quote, text)) return id;
+  }
+  return "scout.excerpt";
 }
 
 export const room: Room = {

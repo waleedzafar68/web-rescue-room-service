@@ -134,4 +134,30 @@ describe("critic, with the LLM", () => {
     const [r] = await critic.rule(input([csp, inline]), fakeLlm(() => undefined));
     expect(r.by).toBe("code");
   });
+
+  it("sends long cited facts in full as page evidence and cuts long text at a sentence end", async () => {
+    const long = "A".repeat(10) + " " + "Every paragraph here is long. ".repeat(20);
+    const withLong = [...facts.filter((f) => f.id !== "tslop.stock_phrase_count"), { id: "tslop.stock_phrase_count", value: long, source: "html" as const }];
+    const reason = "The page text names a town and a price. ".repeat(14);
+    const llm = fakeLlm(() => ({
+      rulings: [
+        {
+          conflictId: "conflict.1",
+          positions: [
+            { side: "a", verdict: "partial", evidence: "seo.word_count is 220", factIds: ["seo.word_count"] },
+            { side: "b", verdict: "confirmed", evidence: "tslop.stock_phrase_count is long", factIds: ["tslop.stock_phrase_count"] },
+          ],
+          outcome: "b",
+          ruling: "Rewrite the copy.",
+          reason,
+          tradeoff: "t",
+          severity: "medium",
+        },
+      ],
+    }));
+    const [r] = await critic.rule({ conflicts: detectConflicts([words, slop]), rebuttals: [], facts: withLong, siteType: OTHER_SITE }, llm);
+    expect(llm.calls[0].evidence).toContain(`tslop.stock_phrase_count (full value): ${long}`);
+    expect(r.reason.length).toBeLessThanOrEqual(400);
+    expect(r.reason.endsWith("price.")).toBe(true);
+  });
 });

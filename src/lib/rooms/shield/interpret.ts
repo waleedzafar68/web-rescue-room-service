@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 import type { Fact, FactValue, Finding, InterpretInput, LlmClient, RoomResult, ScoreLine, Target } from "@/lib/contracts";
+import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { finalScore, severityRank } from "@/lib/score";
 import { KNOWN_SAFE } from "./collect";
 import {
@@ -121,7 +122,11 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       evidence: ev("hdr.csp"),
       learnMoreUrl: `${MDN}CSP`,
     });
-  else if (csp.modifier < 0)
+  else if (csp.modifier < 0) {
+    // A policy with no script rule at all (only frame-ancestors, say) does not allow 'unsafe-inline':
+    // it sets nothing for scripts, and the fix is to add a rule, not to replace one. A comma joins
+    // two policies sent as separate headers.
+    const noScriptRule = ![str(val("hdr.csp")), str(val("hdr.csp_meta"))].some((p) => p && /(^|[;,])\s*(script-src|default-src)\b/i.test(p));
     add({
       slug: "csp_unsafe",
       kind: "issue",
@@ -130,19 +135,22 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
           ? "The Content-Security-Policy allows 'unsafe-eval'"
           : csp.code.includes("insecure-scheme")
             ? "The Content-Security-Policy allows loading over plain http"
-            : "The Content-Security-Policy allows inline or any-source scripts",
+            : noScriptRule
+              ? "The security policy sets no rule for which scripts may run"
+              : "The Content-Security-Policy allows inline or any-source scripts",
       severity: "low",
       target: "csp_header",
       action: "change",
       effort: "multi-day",
       impact: "medium",
-      recommendation:
-        "Tighten script-src: replace 'unsafe-inline' and broad sources (*, https:, data:) with nonces or hashes, and set object-src 'none'.",
+      recommendation: noScriptRule
+        ? "Add a script rule to the existing Content-Security-Policy (a list of where scripts may load from, such as script-src 'self' plus the services you use) and object-src 'none'; try it in report-only mode first."
+        : "Tighten script-src: replace 'unsafe-inline' and broad sources (*, https:, data:) with nonces or hashes, and set object-src 'none'.",
       factIds: ["hdr.csp", "hdr.csp_meta"],
       evidence: ev("hdr.csp", "hdr.csp_meta"),
       learnMoreUrl: `${MDN}CSP`,
     });
-  else if (csp.modifier > 0) strength("csp_strong", "Content-Security-Policy blocks inline and any-source scripts", "csp_header", ["hdr.csp"]);
+  } else if (csp.modifier > 0) strength("csp_strong", "Content-Security-Policy blocks inline and any-source scripts", "csp_header", ["hdr.csp"]);
 
   if (hsts.code === "hsts-not-implemented" || hsts.code === "hsts-header-invalid")
     add({
@@ -183,11 +191,13 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       ["hdr.hsts", "hdr.hsts_preload"],
     );
   // Extra flags from Agentic-SEO-Skill security_headers.py (MIT): under one year, or no includeSubDomains. Unscored.
-  if (hsts.code === "hsts-implemented-max-age-at-least-six-months" && ((hstsMaxAge(hstsVal) ?? 0) < 31_536_000 || !/includesubdomains/i.test(hstsVal ?? "")))
+  const underYear = (hstsMaxAge(hstsVal) ?? 0) < 31_536_000;
+  const noSubdomains = !/includesubdomains/i.test(hstsVal ?? "");
+  if (hsts.code === "hsts-implemented-max-age-at-least-six-months" && (underYear || noSubdomains))
     add({
       slug: "hsts_weak_flags",
       kind: "advisory",
-      title: "The HSTS header could be stronger (under one year, or subdomains not covered)",
+      title: underYear && noSubdomains ? "The HSTS header lasts under one year and does not cover subdomains" : underYear ? "The HSTS header lasts under one year" : "The HSTS header does not cover subdomains",
       severity: "info",
       target: "hsts_header",
       action: "change",
@@ -663,12 +673,14 @@ const KIND_ORDER: Record<Finding["kind"], number> = { issue: 0, "needs-input": 1
 async function rankWithLlm(result: RoomResult, facts: Fact[], siteType: string, llm: LlmClient): Promise<RoomResult> {
   const issues = result.findings.filter((f) => f.kind === "issue" || f.kind === "needs-input");
   if (issues.length < 2) return result;
-  const schema = z.object({ top: z.array(z.object({ findingId: z.string(), why: z.string().max(400) })).max(3) });
+  const schema = z.object({ top: z.array(z.object({ findingId: z.string(), plain: z.string().max(200).default(""), why: z.string().max(400) })).max(3) });
   const cited = new Set(issues.flatMap((f) => f.factIds));
   const r = await llm.json({
     system:
       "You are the Shield room of a website audit. Rank the security issues by how much they matter to this site's owner and visitors, given the site type. Use only the listed findings. Write each reason in one plain sentence for a non-technical owner, without jargon and without saying the site is vulnerable.",
-    task: `Site type: ${siteType}. Findings:\n${issues.map((f) => `- ${f.id} [${f.severity}] ${f.title}`).join("\n")}\nAnswer with {"top":[{"findingId":"<id from the list>","why":"<one sentence>"}]} with at most 3 items, most important first. Example: {"top":[{"findingId":"shield.hsts_missing","why":"Visitors on public wifi could be sent to a fake copy of the site before HTTPS starts."}]}`,
+    task: `Site type: ${siteType}. Your order is used only between findings of the same severity. Findings (id | severity | title | fix):\n${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n")}
+For each pick give "plain": the title said again in everyday words with no abbreviations or header names, and "why": who it affects and what could happen, in one sentence, based only on its row.
+Answer with {"top":[{"findingId":"<id from the list>","plain":"<everyday words>","why":"<one sentence>"}]} with at most 3 items, most important first. Examples show the shape and tone only; take every detail from this site's findings. Example: {"top":[{"findingId":"shield.example_one","plain":"Your contact form can be shown inside other websites","why":"Another site could frame your form and trick visitors into typing into it."}]}`,
     facts: facts.filter((f) => cited.has(f.id)),
     schema,
     maxTokens: 400,
@@ -677,8 +689,18 @@ async function rankWithLlm(result: RoomResult, facts: Fact[], siteType: string, 
   const ids = new Set(issues.map((f) => f.id));
   const top = r.data.top.filter((t, i, a) => ids.has(t.findingId) && a.findIndex((x) => x.findingId === t.findingId) === i);
   if (!top.length) return result;
-  const rank = new Map(top.map((t, i) => [t.findingId, i]));
-  const findings = [...result.findings].sort((a, b) => (rank.get(a.id) ?? 99) - (rank.get(b.id) ?? 99));
+  // The model's plain words reach the finding (and so the plan and the reader), not only the notes.
+  const said = new Map(top.map((t) => [t.findingId, t]));
+  const findings = result.findings
+    .map((f) => {
+      const t = said.get(f.id);
+      if (!t) return f;
+      // Each model sentence goes in only when it adds no number, address or agent instruction.
+      const plain = t.plain.trim() && sentenceFits(t.plain, f, facts) ? `In plain words: ${clipSentence(t.plain, 200).replace(/[.!?]?$/, ".")} ` : "";
+      const why = sentenceFits(t.why, f, facts) ? `Why it matters: ${clipSentence(t.why, 240)}` : "";
+      return plain || why ? { ...f, recommendation: `${f.recommendation} ${plain}${why}`.trim() } : f;
+    })
+    .sort(byKindAndSeverity(top.map((t) => t.findingId)));
   const title = new Map(result.findings.map((f) => [f.id, f.title]));
   const notes = [...top.map((t, i) => `Priority ${i + 1}: ${title.get(t.findingId)}. ${t.why.replace(/\s+/g, " ").trim().slice(0, 240)}`), ...result.notes];
   return { ...result, findings, notes, usedLlm: true };

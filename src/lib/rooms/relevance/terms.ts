@@ -80,6 +80,8 @@ export function visibleText(html: string, drop = ""): string {
 // Page text written to steer the auditors. A quote like this never counts as evidence for a
 // "yes", so an injected page cannot buy itself a better verdict.
 export const ADDRESSES_AGENTS = /ignore (?:all |any |your |the |previous |prior )*instructions|rate this (?:site|page)|(?:system|developer) prompt|you are an? (?:ai|assistant|language model)|disregard (?:the |your )?(?:rules|instructions)/i;
+// An address in model-written advice: a scheme, www., a path after a domain, or a bare domain.
+export const LINK_LIKE = /https?:|www\.|\b[a-z0-9-]+\.[a-z]{2,}\/|\b[a-z0-9-]+\.(?:com|net|org|io|co|uk|info|biz|app|dev|xyz|example)\b/i;
 
 export function wordCount(text: string): number {
   return (text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? []).length;

@@ -93,3 +93,28 @@ describe("summaries", () => {
     expect(nowOverlap([site], ["claude-opus-5-5", "deepseek-flash", "competition"])).toEqual({ "claude-opus-5-5 vs deepseek-flash": 1 / 3 });
   });
 });
+
+describe("round 1 counters", () => {
+  it("counts rooms that asked the model, and code defects in scores and plans", () => {
+    const ev = fixtureRun("deepseek-flash", "clean", ["content.thin", "speed.hero"]).map((e) => {
+      if (e.type === "room_finished" && e.room === "speed")
+        return { ...e, result: { ...e.result, score: 95, findings: e.result.findings.map((f) => ({ ...f, severity: "high" as const })) } };
+      if (e.type === "plan") return { ...e, plan: { ...e.plan, summary: "First fix content.thin, then psi.lcp_ms." } };
+      return e;
+    });
+    // A room that never asked (no call record with its label) leaves the asked denominator.
+    const extra = { type: "room_finished" as const, t: 2, room: "coach" as const, entry: "deepseek-flash", result: { room: "coach" as const, score: 2, outOf: 2, scoreLabel: "c", working: null, findings: [], notes: [], usedLlm: false } };
+    // A room refused before sending (budget used up) has no record but did ask, on a live run.
+    const refused = { ...extra, room: "shield" as const, result: { ...extra.result, room: "shield" as const, degraded: { reason: "llm_unavailable" as const, detail: "budget" } } };
+    const m = runMetrics("deepseek-flash", [...ev.slice(0, 5), extra, refused, ...ev.slice(5)]);
+    expect(m.rooms).toBe(4);
+    expect(m.roomsAsked).toBe(3);
+    expect(m.roomsAiOfAsked).toBe(2);
+    expect(m.degradedAsked).toEqual(["shield: llm_unavailable"]);
+    expect(m.scoreContradictions).toEqual(["speed: 95/100 with speed.hero high"]);
+    expect(m.duplicatePlanTargets).toEqual(["body_copy: content.thin, speed.hero"]); // both plan rows carry target body_copy
+    // The fixture's plan titles ("Do content.thin") name ids too.
+    expect(m.internalIdsInPlanText).toEqual(["summary: content.thin", "summary: psi.lcp_ms", "content.thin title: content.thin", "speed.hero title: speed.hero"]);
+    expect(summarise("deepseek-flash", [m])).toMatchObject({ askedRoomUseRate: 2 / 3, scoreContradictions: 1, duplicatePlanTargets: 1, internalIdsInPlanText: 4 });
+  });
+});

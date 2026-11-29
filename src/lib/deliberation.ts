@@ -88,8 +88,10 @@ export function codePlan(findings: Finding[], rulings: Ruling[], results: RoomRe
   const worst = candidates[0]?.severity;
   const verdict = worst === "critical" ? "critical-issues" : worst === "high" ? "needs-work" : "strong-foundation";
   const strengths = findings.filter((f) => f.kind === "strength").map((f) => f.title);
-  const scored = results.filter((r) => r.score !== null && r.outOf === 100 && (r.score ?? 0) >= 90);
-  const working = [...strengths, ...scored.map((r) => `${ROOM_TITLES[r.room]} scored ${r.score} of 100.`)].slice(0, 5);
+  // Not beside an open medium-or-worse issue from the same room, and only for the checks that ran.
+  const open = new Set(candidates.filter((f) => severityRank(f.severity) <= 2).flatMap((f) => f.mergedFrom ?? [f.room]));
+  const scored = results.filter((r) => r.score !== null && r.outOf === 100 && (r.score ?? 0) >= 90 && !open.has(r.room));
+  const working = [...strengths, ...scored.map((r) => `${ROOM_TITLES[r.room]} scored ${r.score} of 100 on the checks that ran.`)].slice(0, 5);
   const top = now.map((f) => f.title);
   return {
     now: now.map((f) => toItem(f, findings)),

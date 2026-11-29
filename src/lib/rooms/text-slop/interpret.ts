@@ -6,7 +6,9 @@
 import { z } from "zod";
 import type { Finding, InterpretInput, LlmClient, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
 import { isVerbatim } from "@/lib/llm";
+import { byKindAndSeverity } from "@/lib/findings";
 import { finalScore } from "@/lib/score";
+import { REPEAT_MIN_PAGES } from "./lists";
 
 type Quote = { label: string; quote: string };
 type Claim = { quote: string; sourced: boolean };
@@ -59,7 +61,7 @@ export function businessNoun(s: SiteTypeGuess | null): string {
 
 const LlmAnswer = z.object({
   paragraphs: z
-    .array(z.object({ id: z.string(), fitsAny: z.enum(["yes", "no"]), quote: z.string(), missing: z.string().optional() }))
+    .array(z.object({ id: z.string(), fitsAny: z.enum(["yes", "no"]), quote: z.string(), missing: z.string().optional(), specifics: z.array(z.string()).default([]) }))
     .default([]),
   claims: z.array(z.object({ id: z.string(), supported: z.enum(["yes", "no", "unknown"]), quote: z.string() })).default([]),
 });
@@ -287,6 +289,7 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
   const testimonials = val<Testimonial[]>("testimonials", []);
   let answer: LlmAnswer | null = null;
   let llmDetail: string | null = llm ? null : "No AI gateway is configured, so the swap test used a code check for missing specifics.";
+  const codeGeneric = val<number[]>("paragraphs_without_specifics", []);
   if (llm && bMeasured && (sample.length >= 2 || claims.length)) {
     const r = await llm.json({
       system:
@@ -296,8 +299,10 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
         `Claim check: a claim is "supported" only if the text gives what it measures and a source, date or named person; otherwise "no", or "unknown" if you cannot tell.`,
       task:
         `For each paragraph p1..p${sample.length} and each claim c1..c${claims.length} in <page_evidence>, answer once. ` +
-        `Quote 3 to 20 words copied exactly from that item. Shape: {"paragraphs":[{"id":"p1","fitsAny":"yes","quote":"exact words","missing":"no place, price or name"}],"claims":[{"id":"c1","supported":"no","quote":"exact words"}]}. ` +
-        `Example: {"paragraphs":[{"id":"p1","fitsAny":"yes","quote":"committed to providing exceptional care","missing":"no names or prices"}],"claims":[]}`,
+        `Quote 3 to 20 words copied exactly from that item. For each paragraph, "specifics" lists up to three exact words from it that name a person, place, number, product or price. fitsAny "no" needs at least one entry in specifics; with none, answer "yes". ` +
+        (codeGeneric.length ? `Code found no number, place or name in ${codeGeneric.map((i) => `p${i + 1}`).join(", ")}; if you disagree, your specifics must show it. ` : "") +
+        `Shape: {"paragraphs":[{"id":"p1","fitsAny":"yes","quote":"exact words","missing":"no place, price or name","specifics":[]}],"claims":[{"id":"c1","supported":"no","quote":"exact words"}]}. ` +
+        `Example (shape only): {"paragraphs":[{"id":"p1","fitsAny":"yes","quote":"committed to providing exceptional care","missing":"no names or prices","specifics":[]},{"id":"p2","fitsAny":"no","quote":"repairs in Hove since 2009","specifics":["Hove","2009"]}],"claims":[]}`,
       // Page text goes only in <page_evidence>; <facts> is the trusted, code-established block.
       facts: facts.filter((f) => f.id === "tslop.word_count"),
       evidence: [...sample.map((p, i) => `p${i + 1}: ${p}`), ...claims.map((c, i) => `c${i + 1}: ${c.quote}`)].join("\n\n"),
@@ -309,14 +314,19 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
   }
 
   // D: swap test. Medium, weight 3. LLM verdicts when valid, else the code proxy.
-  const verdicts = new Map<number, { fitsAny: boolean; quote: string; missing?: string }>();
+  const verdicts = new Map<number, { fitsAny: boolean; quote: string; missing?: string; specifics: string[] }>();
   for (const p of answer?.paragraphs ?? []) {
     const i = Number(p.id.replace(/^p/i, "")) - 1;
-    if (Number.isInteger(i) && sample[i] && !verdicts.has(i) && isVerbatim(p.quote, sample[i])) verdicts.set(i, { fitsAny: p.fitsAny === "yes", quote: p.quote, missing: p.missing });
+    if (!Number.isInteger(i) || !sample[i] || verdicts.has(i) || !isVerbatim(p.quote, sample[i])) continue;
+    // "Specific" must be shown: a "no" with no specific copied from that paragraph is set aside, so
+    // the code proxy (or the under-three fallback) decides rather than a flipped verdict.
+    const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i])).slice(0, 3);
+    if (p.fitsAny === "no" && !specifics.length) continue;
+    verdicts.set(i, { fitsAny: p.fitsAny === "yes", quote: p.quote, missing: p.missing, specifics });
   }
   // Three verdicts are the minimum D needs; fewer falls back to the code proxy instead of "not measured".
   const useLlmD = verdicts.size >= 3;
-  const generic = useLlmD ? [...verdicts.entries()].filter(([, v]) => v.fitsAny).map(([i]) => i) : val<number[]>("paragraphs_without_specifics", []);
+  const generic = useLlmD ? [...verdicts.entries()].filter(([, v]) => v.fitsAny).map(([i]) => i) : codeGeneric;
   const judged = useLlmD ? verdicts.size : sample.length;
   const dMeasured = bMeasured && judged >= 3;
   if (dMeasured) {
@@ -355,14 +365,15 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
         ...base,
         id: "text-slop.specific_copy",
         kind: "strength",
-        title: `${judged - generic.length} of ${judged} sampled paragraphs are specific to this ${noun}`,
+        title: `${judged - generic.length} of ${judged} sampled paragraphs name something specific`,
         severity: "info",
         confidence: "likely",
-        factIds: ids("sample_paragraphs"),
+        factIds: ids("sample_paragraphs", "paragraphs_without_specifics"),
         target: "body_copy",
         action: "keep",
         impact: "medium",
         recommendation: "Keep writing with names, places and numbers; it is what sets the copy apart from competitors.",
+        evidence: [...new Set([...verdicts.values()].flatMap((v) => (v.fitsAny ? [] : v.specifics)))].slice(0, 3).map((q) => q.slice(0, 200)),
       });
     }
   } else {
@@ -512,22 +523,26 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
     });
     if (fail || repeated) {
       const top = close[0]?.similarity ?? pairs[0].similarity;
+      // Collect's own threshold: the paragraph is on at least this many of the sampled pages.
+      const onPages = Math.min(REPEAT_MIN_PAGES, sampled.length);
       findings.push({
         ...base,
         id: "text-slop.near_duplicate_pages",
         kind: "issue",
         title: fail
           ? `${involved.size} sampled pages are ${top}% identical apart from their names`
-          : `The same long paragraph repeats word for word across ${plural(sampled.length, "page")}`,
-        severity: fail ? "high" : "medium",
+          : `The same long paragraph repeats word for word on ${onPages} or more of the pages sampled`,
+        // One shared block (a call to action, a footer blurb) with no close page pair is minor.
+        severity: fail ? "high" : "low",
         confidence: "confirmed",
         factIds: ids("page_similarity", "max_page_similarity", "pages_sampled", "repeated_paragraphs"),
         target: "location_pages",
         action: "change",
-        effort: "multi-day",
-        impact: "high",
-        recommendation:
-          "Give each page something true about that place or service (local staff, prices, projects, directions), or merge pages that have nothing different to say.",
+        effort: fail ? "multi-day" : "hours",
+        impact: fail ? "high" : "low",
+        recommendation: fail
+          ? "Give each page something true about that place or service (local staff, prices, projects, directions), or merge pages that have nothing different to say."
+          : "A shared block such as a call to action is fine on every page; make sure the rest of each page says something only that page can say.",
         evidence: fail ? [...involved].slice(0, 3) : byId.get("tslop.repeated_paragraphs")?.evidence ? [byId.get("tslop.repeated_paragraphs")!.evidence!] : undefined,
         learnMoreUrl: SCALED,
       });
@@ -577,6 +592,7 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
   const possible = scored.reduce((a, l) => a + (l.outOf ?? 0), 0);
   const earned = scored.reduce((a, l) => a + l.points, 0);
   const { score, cap } = finalScore(possible ? (100 * earned) / possible : 100, findings);
+  findings.sort(byKindAndSeverity());
   return {
     room: "text-slop",
     score,

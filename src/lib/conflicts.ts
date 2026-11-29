@@ -127,6 +127,13 @@ function isMergePair(x: Finding, y: Finding): boolean {
   );
 }
 
+// Targets where "add" and "change" name the same repair (one room adds the missing H1 or alt
+// text, another changes the headings or alt text): one plan row. On broad targets such as
+// body_copy or headline they are different repairs, so they stay apart.
+const ADD_IS_CHANGE = new Set<Target>(["headings", "image_alt"]);
+const sameAction = (x: Finding, y: Finding) =>
+  x.action === y.action || (ADD_IS_CHANGE.has(x.target) && [x.action, y.action].every((a) => a === "add" || a === "change"));
+
 const CONF_UP: Record<Confidence, Confidence> = { hypothesis: "likely", likely: "confirmed", confirmed: "confirmed" };
 
 export interface PrepassResult {
@@ -136,7 +143,8 @@ export interface PrepassResult {
 }
 
 // Drop findings with no evidence the audit recorded, strip unknown fact ids, and merge findings
-// from different rooms that share a target and action (or are a known merge pair): the merged
+// from different rooms that share a target and action (add and change count as one on
+// ADD_IS_CHANGE targets) or are a known merge pair: the merged
 // item keeps the stronger severity, the union of rooms, facts and quotes, and raised confidence.
 export function prepass(findings: Finding[], factIds: Set<string>): PrepassResult {
   const dropped: DroppedFinding[] = [];
@@ -155,7 +163,7 @@ export function prepass(findings: Finding[], factIds: Set<string>): PrepassResul
         g.status === f.status &&
         (g.kind === "advisory") === (f.kind === "advisory") &&
         !(g.mergedFrom ?? [g.room]).includes(f.room) &&
-        (g.action === f.action || isMergePair(g, f)) &&
+        (sameAction(g, f) || isMergePair(g, f)) &&
         !tableEntry(g, f),
     );
     if (twinIndex < 0) {

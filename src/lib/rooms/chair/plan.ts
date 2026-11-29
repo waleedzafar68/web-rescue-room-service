@@ -39,6 +39,7 @@ export interface Scheduled {
   urgency: number; // the most urgent rank among this item and everything waiting on it
   deps: string[]; // finding ids to do first
   notes: string[];
+  doubt?: string; // the critic's refutation of a code-confirmed finding: always shown in its why
 }
 
 export interface Schedule {
@@ -67,9 +68,13 @@ function whatsWorking({ findings, results }: ChairInput): string[] {
   const strengths = findings.filter((f) => f.kind === "strength");
   const firstPerRoom = strengths.filter((f, i) => strengths.findIndex((g) => g.room === f.room) === i);
   const lines = [...firstPerRoom, ...strengths.filter((f) => !firstPerRoom.includes(f))].map((f) => f.title);
+  // A high score beside an open medium-or-worse issue from the same room is not "working", and a
+  // score only ever covers the checks that ran (a Lighthouse 100 is not "accessible").
+  const openIssue = (room: string) =>
+    findings.some((f) => f.kind === "issue" && f.status === "measured" && severityRank(f.severity) <= 2 && (f.mergedFrom ?? [f.room]).includes(room as Finding["room"]));
   for (const r of results)
-    if (typeof r.score === "number" && r.outOf > 0 && !r.degraded && r.score / r.outOf >= 0.9)
-      lines.push(`${ROOM_TITLES[r.room]} scored ${r.score} of ${r.outOf}.`);
+    if (typeof r.score === "number" && r.outOf > 0 && !r.degraded && r.score / r.outOf >= 0.9 && !openIssue(r.room))
+      lines.push(`${ROOM_TITLES[r.room]} scored ${r.score} of ${r.outOf} on the checks that ran.`);
   return [...new Set(lines)].slice(0, 6);
 }
 
@@ -83,13 +88,25 @@ export function schedule(input: ChairInput): Schedule {
   const notes = new Map<string, string[]>();
   const note = (id: string, text: string) => notes.set(id, [...(notes.get(id) ?? []), text]);
 
-  for (const r of rulings) for (const p of r.positions) if (p.verdict === "refuted") dropped.add(p.findingId);
+  // A refuted finding leaves the plan, unless code measured it directly (confidence confirmed): one
+  // model verdict cannot delete a measured fact, so it stays one step lower with the critic's doubt.
+  const doubted = new Map<string, string>();
+  for (const r of rulings)
+    for (const p of r.positions)
+      if (p.verdict === "refuted") {
+        if (byId.get(p.findingId)?.confidence !== "confirmed") dropped.add(p.findingId);
+        else if (!doubted.has(p.findingId)) {
+          // The position's evidence is the critic's reason; the ruling is an instruction for the winner.
+          doubted.set(p.findingId, `The critic doubted this: ${p.evidence.trim().replace(/[.\s]*$/, ".")}`);
+          demoted.add(p.findingId);
+        }
+      }
   for (const r of rulings) {
     const a = r.positions.find((p) => p.side === "a")?.findingId;
     const b = r.positions.find((p) => p.side === "b")?.findingId;
     const fa = a ? byId.get(a) : undefined;
     const fb = b ? byId.get(b) : undefined;
-    if (!fa || !fb || dropped.has(fa.id) || dropped.has(fb.id)) continue;
+    if (!fa || !fb || dropped.has(fa.id) || dropped.has(fb.id) || doubted.has(fa.id) || doubted.has(fb.id)) continue;
     if (r.outcome === "compromise") {
       // One plan item carries the agreed change; the other side folds into it.
       const [keep, fold] = severityRank(fb.severity) < severityRank(fa.severity) ? [fb, fa] : [fa, fb];
@@ -115,7 +132,7 @@ export function schedule(input: ChairInput): Schedule {
       ...(renderRoot && RENDER_DEPENDENT.has(f.target) ? [renderRoot.id] : []),
     ].filter((id) => id !== f.id && inPool.has(id));
     const rank = Math.min(4, Math.max(severityRank(f.severity), ruled.get(f.id) ?? 0) + (demoted.has(f.id) ? 1 : 0));
-    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [] };
+    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [], ...(doubted.has(f.id) ? { doubt: doubted.get(f.id) } : {}) };
   });
   const item = new Map(items.map((s) => [s.f.id, s]));
 
@@ -186,13 +203,14 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
     ...(f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${rec}`] : []),
     ...((f.mergedFrom?.length ?? 0) > 1 ? [`Raised by ${names(f.mergedFrom!)}.`] : []),
     ...s.notes,
+    ...(s.doubt ? [s.doubt] : []),
   ];
   return {
     findingId: f.id,
     room: f.room,
     target: f.target,
     title,
-    why: text?.why || [lead, ...extra].join(" "),
+    why: text?.why ? [text.why, ...(s.doubt ? [s.doubt] : [])].join(" ") : [lead, ...extra].join(" "),
     checkIt: text?.checkIt || a.check,
     severity: SEVERITIES[s.rank],
     effort: f.effort,

@@ -134,5 +134,37 @@ describe("relevance room", () => {
     expect(result.score).toBeNull();
     expect(result.working).toBeNull();
     expect(result.notes.join(" ")).toMatch(/too little text/);
+    // Too little text is the page's limit, not a missing model.
+    expect(result.degraded).toMatchObject({ reason: "low_coverage", detail: expect.stringMatching(/too little text for a fair AI reading/) });
+  });
+
+  it("raises no intent issue on a page whose title promises nothing, or without the promise quoted", async () => {
+    const brand = page(
+      "<title>Acme Studio</title>",
+      `<h1>Acme Studio</h1><p>${"Acme Studio designs gardens, patios and planting plans for homes across the county, from first sketch to the last plant. ".repeat(3)}</p>`,
+    );
+    const none = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Acme Studio designs gardens" }, intent: { verdict: "none-promised", promise: "", quote: "" } }));
+    expect((await run(brand, none)).result.findings.find((x) => x.id === "relevance.intent_unmet")).toBeUndefined();
+    const unquoted = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Acme Studio designs gardens" }, intent: { verdict: "no", promise: "the best gardens", quote: "", fix: "Answer the question." } }));
+    expect((await run(brand, unquoted)).result.findings.find((x) => x.id === "relevance.intent_unmet")).toBeUndefined();
+    // The brand name, which is the whole title, is not a promise.
+    const brandPromise = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Acme Studio designs gardens" }, intent: { verdict: "no", promise: "Acme Studio", quote: "" } }));
+    expect((await run(brand, brandPromise)).result.findings.find((x) => x.id === "relevance.intent_unmet")).toBeUndefined();
+  });
+
+  it("gives each Relevance finding its own fix sentence and drops one carrying an address", async () => {
+    const studio = page(
+      "<title>Garden design in Leeds | Acme Studio</title>",
+      `<h1>Acme Studio</h1><p>${"Acme Studio designs gardens, patios and planting plans for homes across the county, from first sketch to the last plant. ".repeat(3)}</p>`,
+    );
+    const llm = fakeLlm(() => ({
+      purpose: { verdict: "partly", quote: "Acme Studio designs gardens", fix: "Add one line under the headline saying which towns you work in." },
+      intent: { verdict: "no", promise: "Garden design in Leeds", quote: "", fix: "See acme-deals.example/offer for prices." },
+    }));
+    const r = (await run(studio, llm)).result;
+    const intent = r.findings.find((x) => x.id === "relevance.intent_unmet")!;
+    expect(r.findings.find((x) => x.id === "relevance.purpose_mismatch")?.recommendation).toBe("Add one line under the headline saying which towns you work in.");
+    expect(intent.recommendation).not.toMatch(/acme-deals|towns/);
+    expect(r.findings.filter((x) => x.recommendation === intent.recommendation)).toHaveLength(1);
   });
 });

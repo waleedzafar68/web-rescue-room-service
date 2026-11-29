@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
 import { isVerbatim } from "@/lib/llm";
 import { extractMain } from "../content/signals";
-import { ADDRESSES_AGENTS, firstWords, shareIn, sharedTerms, terms, topTerms, wordCount } from "./terms";
+import { ADDRESSES_AGENTS, LINK_LIKE, firstWords, shareIn, sharedTerms, terms, topTerms, wordCount } from "./terms";
 
 type Answer = "yes" | "partly" | "no";
 type Intent = "pricing" | "transactional" | "commercial" | "navigational" | "informational";
@@ -230,12 +230,17 @@ export const room: Room = {
     let purpose: Answer | null = null;
     let intentQuote = "";
     let purposeQuote = "";
-    let mismatch = "";
+    let intentFix = "";
+    let purposeFix = "";
     let usedLlm = false;
-    let llmDetail = "No AI model was available, so purpose fit was not judged and intent fit is a code check.";
+    // A near-empty server page (often client-rendered) gives the model nothing fair to judge; that is
+    // the page's limit, reported as low coverage, not a missing model.
+    const thin = !!llm && Number(val("rel.body_word_count") ?? 0) < 30;
+    let llmDetail = thin
+      ? "The page has too little text for a fair AI reading, so purpose fit was not judged and intent fit is a code check."
+      : "No AI model was available, so purpose fit was not judged and intent fit is a code check.";
 
-    // A near-empty server page (often client-rendered) gives the model nothing fair to judge.
-    if (llm && Number(val("rel.body_word_count") ?? 0) >= 30) {
+    if (llm && !thin) {
       const r = await askLlm(llm, facts, pageText, siteType);
       if (r.ok) {
         const okQuote = (a: { verdict: Answer; quote: string }) =>
@@ -244,14 +249,24 @@ export const room: Room = {
           purpose = r.data.purpose.verdict;
           purposeQuote = r.data.purpose.quote;
         }
-        // Overriding a code-measured intent answer needs a quoted span.
-        if (okQuote(r.data.intent) && (intent === null || r.data.intent.quote)) {
-          intent = r.data.intent.verdict;
-          intentQuote = r.data.intent.quote;
+        // Overriding a code-measured intent answer needs a quoted span. "none-promised" (a brand name
+        // or slogan title) leaves intent unmeasured; partly or no needs the promise quoted from the
+        // title or headline, so a "no" cannot rest on a promise the page never made.
+        const ia = r.data.intent;
+        // A promise that is the whole title, where code found no promise word, is a brand name or slogan.
+        const whole = (t: unknown) => typeof t === "string" && t.trim().toLowerCase() === ia.promise.trim().toLowerCase();
+        const promiseOk =
+          !!ia.promise.trim() &&
+          [val("rel.title"), val("rel.h1")].some((t) => typeof t === "string" && isVerbatim(ia.promise, t)) &&
+          !(val("rel.title_intent") == null && whole(val("rel.title")));
+        if (ia.verdict !== "none-promised" && (ia.verdict === "yes" || promiseOk) && okQuote({ verdict: ia.verdict, quote: ia.quote }) && (intent === null || ia.quote)) {
+          intent = ia.verdict;
+          intentQuote = ia.quote;
           intentBy = "llm";
         }
-        const m = r.data.mismatch.trim();
-        mismatch = ADDRESSES_AGENTS.test(m) || /https?:|www\./i.test(m) ? "" : m;
+        const clean = (m: string) => (ADDRESSES_AGENTS.test(m.trim()) || LINK_LIKE.test(m) || m.trim().length > 200 ? "" : m.trim());
+        intentFix = clean(ia.fix);
+        purposeFix = clean(r.data.purpose.fix);
         usedLlm = purpose !== null || intentBy === "llm";
         if (!usedLlm) llmDetail = "The AI answer quoted text that is not on the page, so it was set aside.";
       } else llmDetail = r.detail;
@@ -271,8 +286,8 @@ export const room: Room = {
         action: "add",
         effort: "half-day",
         impact: "medium",
-        recommendation: INTENT_FIX[(promised as Intent | null) ?? "informational"],
-        evidence: quotes(intentQuote, mismatch && isVerbatim(mismatch, pageText) ? mismatch : ""),
+        recommendation: promised ? INTENT_FIX[promised as Intent] : intentFix || INTENT_FIX.informational,
+        evidence: quotes(intentQuote),
       });
     }
     if (purpose === "no" || purpose === "partly")
@@ -287,7 +302,7 @@ export const room: Room = {
         action: "change",
         effort: "half-day",
         impact: "high",
-        recommendation: `Say in the headline and first paragraph what the site offers and who it is for${mismatch ? ` (${cut(mismatch, 160)})` : ""}.`,
+        recommendation: purposeFix || "Say in the headline and first paragraph what the site offers and who it is for.",
         evidence: quotes(purposeQuote),
       });
     else if (purpose === "yes")
@@ -338,7 +353,7 @@ export const room: Room = {
           },
       findings: findings.filter((f) => f.factIds.length),
       notes,
-      degraded: usedLlm ? undefined : { reason: "llm_unavailable", detail: llmDetail },
+      degraded: usedLlm ? undefined : { reason: thin ? "low_coverage" : "llm_unavailable", detail: llmDetail },
       usedLlm,
     };
   },
@@ -369,8 +384,11 @@ function listTerms(v: FactValue | undefined): string {
   return t.length ? t.join(", ") : "its main topic";
 }
 
-const zAnswer = z.object({ verdict: z.enum(["yes", "partly", "no"]), quote: z.string().default("") });
-const RelevanceAnswer = z.object({ purpose: zAnswer, intent: zAnswer, mismatch: z.string().default("") });
+// One fix per verdict, so the two findings never share one sentence.
+const RelevanceAnswer = z.object({
+  purpose: z.object({ verdict: z.enum(["yes", "partly", "no"]), quote: z.string().default(""), fix: z.string().default("") }),
+  intent: z.object({ verdict: z.enum(["yes", "partly", "no", "none-promised"]), promise: z.string().default(""), quote: z.string().default(""), fix: z.string().default("") }),
+});
 
 function askLlm(llm: LlmClient, facts: Fact[], pageText: string, siteType: SiteTypeGuess | null) {
   const st = siteType ?? { type: "other", confidence: "low", signals: [] };
@@ -379,10 +397,11 @@ function askLlm(llm: LlmClient, facts: Fact[], pageText: string, siteType: SiteT
   return llm.json({
     system: `You are the Relevance room. Judge two things about one web page, using a fixed scale: yes, partly or no.
 purpose: does the page fit what this kind of site is for, and say so plainly to a first-time visitor? The site type from the classifier is "${st.type}"${st.subtype ? ` (${st.subtype})` : ""}, confidence ${st.confidence}${signals.length ? `, signals: ${signals.join("; ")}` : ""}.
-intent: does the page deliver what its title and headline promise (a "pricing" title shows prices, a "book" title has a way to book, a "how to" title answers the question)?
-When the evidence is thin or ambiguous, choose the lower answer. Quote the exact words from the page that show the fit or the mismatch.`,
-    task: `Answer with {"purpose":{"verdict":"yes|partly|no","quote":"exact words from the page"},"intent":{"verdict":"yes|partly|no","quote":"exact words from the page"},"mismatch":"one short sentence naming the specific mismatch, or empty"}.
-Example: {"purpose":{"verdict":"partly","quote":"Innovative solutions for tomorrow"},"intent":{"verdict":"no","quote":"See our pricing"},"mismatch":"The title promises prices but the page only says to call."}`,
+intent: does the page deliver what its title and headline promise (a "pricing" title shows prices, a "book" title has a way to book, a "how to" title answers the question)? If the title and headline make no specific promise (a brand name, "Home", a slogan), answer "none-promised". Answer partly or no only when you can copy the promise exactly from the title or headline into "promise" and the page lacks it.
+For purpose, when the evidence is thin or ambiguous, choose the lower answer. Quote the exact words from the page that show the fit or the mismatch.
+Each "fix" is for the owner: one sentence telling them what to add or change for that verdict alone, starting with a verb, or empty when it is yes. It is not your reasoning.`,
+    task: `Answer with {"purpose":{"verdict":"yes|partly|no","quote":"exact words from the page","fix":"one sentence starting with a verb, or empty"},"intent":{"verdict":"yes|partly|no|none-promised","promise":"exact words from the title or headline, or empty","quote":"exact words from the page","fix":"one sentence starting with a verb, or empty"}}.
+Examples show the shape only; take every detail from this page. Example: {"purpose":{"verdict":"partly","quote":"Innovative solutions for tomorrow","fix":"Say in the headline what you make and who buys it."},"intent":{"verdict":"no","promise":"Prices","quote":"Call us for a quote","fix":"Show a starting price for each service, or take the word prices out of the title."}}`,
     facts: facts.filter((f) => f.id !== "rel.page_excerpt"),
     evidence: pageText,
     schema: RelevanceAnswer,

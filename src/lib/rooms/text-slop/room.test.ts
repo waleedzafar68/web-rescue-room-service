@@ -250,8 +250,8 @@ describe("text-slop room, LLM path", () => {
           { id: "p2", fitsAny: "yes", quote: "a healthy smile is the foundation of confidence" },
           { id: "p3", fitsAny: "yes", quote: "modern techniques with a personal approach" },
           { id: "p4", fitsAny: "yes", quote: "achieve the smile you have always wanted" },
-          { id: "p5", fitsAny: "no", quote: "Dr Amira Patel opened Northgate Dental" },
-          { id: "p6", fitsAny: "no", quote: "costs £45" },
+          { id: "p5", fitsAny: "no", quote: "Dr Amira Patel opened Northgate Dental", specifics: ["Dr Amira Patel", "Northgate Dental"] },
+          { id: "p6", fitsAny: "no", quote: "costs £45", specifics: ["£45"] },
         ],
         claims: [{ id: "c1", supported: "no", quote: "Trusted by 10,000+ happy patients" }],
         score: 12, // ignored: the model never sets the score
@@ -266,6 +266,37 @@ describe("text-slop room, LLM path", () => {
     expect(finding(result, "unsupported_claims")).toMatchObject({ kind: "issue", severity: "high" });
     const d = result.working!.lines.find((l) => l.check.includes("(D)"))!;
     expect(d.points).toBe(1);
+  });
+
+  it("counts a 'specific' verdict only when its specifics are copied from the paragraph", async () => {
+    const llm = fakeLlm(() => ({
+      paragraphs: [
+        { id: "p1", fitsAny: "no", quote: "committed to providing exceptional care", specifics: [] },
+        { id: "p2", fitsAny: "no", quote: "a healthy smile is the foundation of confidence", specifics: ["Leeds"] },
+        { id: "p3", fitsAny: "no", quote: "modern techniques with a personal approach" },
+        { id: "p4", fitsAny: "no", quote: "Dr Amira Patel opened Northgate Dental", specifics: ["Dr Amira Patel"] },
+      ],
+      claims: [],
+    }));
+    const { result } = await run(page(paras([GENERIC[0], GENERIC[1], GENERIC[2], SPECIFIC[0]])), { llm });
+    // Three unshown "no" verdicts are set aside, not flipped: one verdict left, so the code proxy decides.
+    expect(finding(result, "swap_test")).toMatchObject({ title: "3 of 4 sampled paragraphs name no number, place or name", confidence: "hypothesis" });
+    // The code fact's positions reach the model as positions only, never as page text in the task.
+    expect(llm.calls[0].task).toMatch(/Code found no number, place or name in p1/);
+  });
+
+  it("keeps 'specific' verdicts that list more than three specifics", async () => {
+    const llm = fakeLlm(() => ({
+      paragraphs: SPECIFIC.slice(0, 4).map((p, i) => {
+        const words = p.split(" ");
+        return { id: `p${i + 1}`, fitsAny: "no", quote: words.slice(0, 5).join(" "), specifics: words.slice(0, 4) };
+      }),
+      claims: [],
+    }));
+    const { result } = await run(page(paras(SPECIFIC.slice(0, 4))), { llm });
+    expect(result.usedLlm).toBe(true);
+    expect(finding(result, "swap_test")).toBeUndefined();
+    expect(finding(result, "specific_copy")?.title).toBe("4 of 4 sampled paragraphs name something specific");
   });
 
   it("drops invented quotes and falls back to the code proxy", async () => {
@@ -368,6 +399,22 @@ describe("text-slop room, fetched evidence", () => {
     expect(x).toMatchObject({ severity: "high", target: "location_pages", action: "change" });
     expect(x.title).toMatch(/^3 sampled pages are \d+% identical apart from their names$/);
     expect(result.score).toBeLessThanOrEqual(79);
+  });
+
+  it("rates one shared call-to-action paragraph on otherwise different pages as minor", async () => {
+    const CTA = "Ready to start your project with us? Call the office on weekdays between nine and five, or send us a message through the contact page, and one of our team will come back to you within a working day with a clear plan and price.";
+    const topic = (body: string) => page(`<h1>Page</h1>` + paras([body, CTA]));
+    const files: Record<string, FakeFile> = {
+      "https://northgate.example/sitemap.xml": { body: `<urlset>${["roofs", "gutters", "chimneys"].map((t) => `<url><loc>https://northgate.example/services/${t}</loc></url>`).join("")}</urlset>` },
+      "https://northgate.example/services/roofs": { headers: { "content-type": "text/html" }, body: topic("Slate and tile roofs repaired after storms, with scaffolding booked the same week and photos of every finished job sent to you before we invoice anything at all.") },
+      "https://northgate.example/services/gutters": { headers: { "content-type": "text/html" }, body: topic("Gutters cleared with a vacuum pole from the ground, downpipes flushed and cracked joints resealed, so rainwater stops running down the front wall of the house.") },
+      "https://northgate.example/services/chimneys": { headers: { "content-type": "text/html" }, body: topic("Chimney stacks repointed, flashing replaced in lead and pots capped when the fireplace below is no longer used, all checked from a cherry picker first.") },
+    };
+    const { f, result } = await run(page(paras(SPECIFIC)), { files });
+    expect(f["tslop.repeated_paragraphs"].value).toBe(1);
+    const x = finding(result, "near_duplicate_pages")!;
+    expect(x).toMatchObject({ severity: "low", impact: "low", effort: "hours" });
+    expect(x.title).toBe("The same long paragraph repeats word for word on 3 or more of the pages sampled");
   });
 
   it("skips job listings, legal terms and numeric-id pages when sampling the sitemap", async () => {

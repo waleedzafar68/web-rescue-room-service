@@ -3,9 +3,10 @@
 // Pure: scripts/benchmark.mjs writes the files.
 
 import { MODELS, type ModelId, type ModelProfile } from "../models";
-import { judgeAgreement, qualityByEntry, type JudgeAgreement } from "./judge";
+import { scoreAnswerKey, type AnswerKey, type AnswerKeyScore } from "./answerKey";
+import { CRITERIA_V2, judgeAgreement, pairedDiff, qualityBreakdown, qualityByEntry, rubricOf, runDelta, stat, type JudgeAgreement, type JudgeVerdict, type Stat } from "./judge";
 import { jaccard, nowOverlap, runMetrics, splitByEntry, summarise, type EntrySummary, type RunMetrics } from "./metrics";
-import { estimate, type BenchConfig, type BenchResult } from "./run";
+import { estimate, rubricsOf, type BenchConfig, type BenchResult } from "./run";
 
 // An entry the owner could ship: its models' answer was used in most rooms, and its chair (the judge
 // model) wrote most plans. Below either it is not recommended whatever it scores.
@@ -17,6 +18,12 @@ export interface EntryRow extends EntrySummary {
   profile: ModelProfile;
   quality: number | null; // 0-100, mean over every judge
   qualityByJudge: Partial<Record<ModelId, number>>;
+  // Round 1 additions; quality above is unchanged (rubric 1 only).
+  qualitySe: number | null; // standard error of quality over its candidate scores
+  qualityV2: number | null; // rubric 2, when it ran
+  qualityByItem: Record<string, Stat>; // rubric 1, per judged item
+  qualityByCriterion: Record<string, Stat>; // rubric 1, per criterion, 0-100
+  unverbatimQuotesModel: number | null; // unverbatim quotes not shared by every other entry of the comparison
 }
 
 export interface Recommendation {
@@ -25,11 +32,14 @@ export interface Recommendation {
   reason: string;
 }
 
-// Cheapest eligible entry within withinPoints of the best eligible quality score.
-export function recommend(rows: readonly EntryRow[], withinPoints: number): Recommendation {
-  const rule = `the cheapest configuration per audit whose quality is within ${withinPoints} points of the best, among those whose answer was used in at least ${MIN_AI_ROOM_RATE * 100}% of rooms and whose chair wrote at least ${MIN_CHAIR_PLAN_RATE * 100}% of plans`;
+// Cheapest eligible entry within withinPoints of the best eligible quality score. asked: judge AI
+// use over the rooms that asked the model (recommendationV2), so a site whose pages give some rooms
+// nothing to ask about does not disqualify every configuration.
+export function recommend(rows: readonly EntryRow[], withinPoints: number, asked = false): Recommendation {
+  const rate = (r: EntryRow) => (asked ? r.askedRoomUseRate : r.aiRoomRate);
+  const rule = `the cheapest configuration per audit whose quality is within ${withinPoints} points of the best, among those whose answer was used in at least ${MIN_AI_ROOM_RATE * 100}% of ${asked ? "the rooms that asked the model" : "rooms"} and whose chair wrote at least ${MIN_CHAIR_PLAN_RATE * 100}% of plans`;
   const eligible = rows.filter(
-    (r) => r.quality !== null && r.costPerAudit !== null && (r.aiRoomRate ?? 0) >= MIN_AI_ROOM_RATE && (r.chairPlanRate ?? 0) >= MIN_CHAIR_PLAN_RATE,
+    (r) => r.quality !== null && r.costPerAudit !== null && (rate(r) ?? 0) >= MIN_AI_ROOM_RATE && (r.chairPlanRate ?? 0) >= MIN_CHAIR_PLAN_RATE,
   );
   if (!eligible.length) return { entry: null, rule, reason: "No configuration has a quality score, enough rooms answered by AI and enough plans written by its chair." };
   const best = Math.max(...eligible.map((r) => r.quality!));
@@ -42,6 +52,7 @@ export function recommend(rows: readonly EntryRow[], withinPoints: number): Reco
 }
 
 export interface SiteEntryNote {
+  defects?: string[]; // round 1: score contradictions, duplicate plan targets, ids in plan text
   completed: boolean;
   roomsAi: number;
   rooms: number;
@@ -72,20 +83,43 @@ export interface BenchSummary {
   nowOverlap: Record<string, number | null>; // "a vs b": mean Jaccard of NOW ids, how far two entries agree
   agreement: JudgeAgreement | null; // between the two judges
   recommendation: Recommendation;
+  recommendationV2: Recommendation; // eligibility on rooms that asked the model
+  judges: ModelId[]; // judges with verdicts in this summary (a replay may keep an earlier run's)
+  rubrics: number[];
+  delta: { against: string; byEntry: Record<string, Stat> } | null; // --compare-to
+  answerKeys: AnswerKeyScore[]; // --answer-key
   sites: SiteNote[];
   runs: { site: string; repeat: number; metrics: RunMetrics[] }[];
   verdicts: BenchResult["verdicts"];
   judgeFailures: BenchResult["judgeFailures"];
 }
 
-export function summariseBenchmark(r: BenchResult): BenchSummary {
+export interface SummaryExtras {
+  before?: { label: string; verdicts: JudgeVerdict[] }; // --compare-to: an earlier run's verdicts
+  answerKeys?: AnswerKey[];
+}
+
+export function summariseBenchmark(r: BenchResult, extras: SummaryExtras = {}): BenchSummary {
   const { config } = r;
   const ids = config.entries.map((e) => e.id);
   const perRun = r.siteRuns.map((s) => {
     const by = splitByEntry(s.events);
     return { site: s.site, repeat: s.repeat, error: s.error, metrics: ids.filter((id) => by[id]?.length).map((id) => runMetrics(id, by[id])) };
   });
+  const judges = [...new Set([...config.judges, ...r.verdicts.map((v) => v.judge)])];
+  const v1 = r.verdicts.filter((v) => rubricOf(v) === 1);
   const quality = qualityByEntry(r.verdicts);
+  const qualityV2 = qualityByEntry(r.verdicts, undefined, 2);
+  // Quotes every entry of a comparison shares are code-written; the rest a model introduced. The
+  // others' lists include rooms that fell back to code, which write the same code quotes.
+  const modelQuotes = (id: string) =>
+    ids.length < 2
+      ? null
+      : perRun.reduce((n, p) => {
+          const mine = p.metrics.find((x) => x.entry === id);
+          const others = p.metrics.filter((x) => x.entry !== id);
+          return n + (mine && others.length ? mine.unverbatimQuotes.filter((q) => !others.every((o) => (o.unverbatimQuotesAnyRoom ?? o.unverbatimQuotes).includes(q))).length : 0);
+        }, 0);
   const entries: EntryRow[] = config.entries.map((e) => ({
     ...summarise(
       e.id,
@@ -94,7 +128,12 @@ export function summariseBenchmark(r: BenchResult): BenchSummary {
     label: e.label,
     profile: e.profile,
     quality: quality[e.id] ?? null,
-    qualityByJudge: Object.fromEntries(config.judges.map((j) => [j, qualityByEntry(r.verdicts, j)[e.id]]).filter(([, q]) => q !== undefined)),
+    qualityByJudge: Object.fromEntries(judges.map((j) => [j, qualityByEntry(r.verdicts, j)[e.id]]).filter(([, q]) => q !== undefined)),
+    qualitySe: stat(v1.flatMap((v) => v.candidates.filter((c) => c.entry === e.id).map((c) => c.overall)))?.se ?? null,
+    qualityV2: qualityV2[e.id] ?? null,
+    qualityByItem: qualityBreakdown(r.verdicts, e.id, "item"),
+    qualityByCriterion: qualityBreakdown(r.verdicts, e.id, "criterion"),
+    unverbatimQuotesModel: modelQuotes(e.id),
   }));
   const keyed = perRun.map((p) => Object.fromEntries(p.metrics.map((x) => [x.entry, x])));
   const sites: SiteNote[] = perRun.map((p) => {
@@ -117,6 +156,7 @@ export function summariseBenchmark(r: BenchResult): BenchSummary {
         nowIds: x.nowIds,
         quality: q[x.entry] ?? null,
         problems,
+        defects: [...x.scoreContradictions.map((d) => `score beside a severe issue (${d})`), ...x.duplicatePlanTargets.map((d) => `two plan rows for one target (${d})`), ...x.internalIdsInPlanText.map((d) => `id in plan text (${d})`)],
       };
     }
     const nowJaccard: Record<string, number | null> = {};
@@ -125,6 +165,20 @@ export function summariseBenchmark(r: BenchResult): BenchSummary {
   });
   const judgeTotal = Object.values(r.judgeUsd).reduce((n, x) => n + (x ?? 0), 0);
   const profiles = Object.fromEntries(config.entries.map((e) => [e.id, e.profile]));
+  const withNoise = (rec: Recommendation, asked: boolean): Recommendation => {
+    if (!rec.entry) return rec;
+    const eligible = entries.filter((x) => x.quality !== null && (asked ? x.askedRoomUseRate : x.aiRoomRate)! >= MIN_AI_ROOM_RATE && (x.chairPlanRate ?? 0) >= MIN_CHAIR_PLAN_RATE);
+    const best = [...eligible].sort((a, b) => b.quality! - a.quality!)[0];
+    const d = best && best.entry !== rec.entry ? pairedDiff(r.verdicts, best.entry, rec.entry) : null;
+    if (!d || d.se === null || Math.abs(d.mean) > 2 * d.se) return rec;
+    return { ...rec, reason: `${rec.reason} The best (${best.entry}) is ${d.mean.toFixed(1)} ± ${d.se.toFixed(1)} points ahead over ${d.n} paired scores: within two standard errors.` };
+  };
+  const answerKeys = (extras.answerKeys ?? []).flatMap((key) =>
+    r.siteRuns.flatMap((s) => {
+      const by = splitByEntry(s.events);
+      return ids.flatMap((id) => (by[id]?.length ? [scoreAnswerKey(key, s.site, id, by[id])] : [])).filter((x): x is AnswerKeyScore => x !== null);
+    }),
+  );
   return {
     config,
     startedAt: r.startedAt,
@@ -133,8 +187,13 @@ export function summariseBenchmark(r: BenchResult): BenchSummary {
     stoppedForBudget: r.stoppedForBudget,
     entries,
     nowOverlap: nowOverlap(keyed, ids),
-    agreement: config.judges.length === 2 ? judgeAgreement(r.verdicts, config.judges[0], config.judges[1], profiles) : null,
-    recommendation: recommend(entries, config.withinPoints),
+    agreement: judges.length === 2 ? judgeAgreement(v1, judges[0], judges[1], profiles) : null,
+    recommendation: withNoise(recommend(entries, config.withinPoints), false),
+    recommendationV2: withNoise(recommend(entries, config.withinPoints, true), true),
+    judges,
+    rubrics: [...new Set([...rubricsOf(config), ...r.verdicts.map(rubricOf)])].sort(),
+    delta: extras.before ? { against: extras.before.label, byEntry: runDelta(extras.before.verdicts, r.verdicts) } : null,
+    answerKeys,
     sites,
     runs: perRun.map((p) => ({ site: p.site, repeat: p.repeat, metrics: p.metrics })),
     verdicts: r.verdicts,
@@ -157,7 +216,7 @@ export function planText(config: BenchConfig): string {
     `Benchmark plan against ${config.base}/api/compare`,
     `Configurations (${config.entries.length}): ${config.entries.map((x) => `${x.id} (${x.label})`).join(", ")}`,
     `Sites (${config.sites.length}): ${config.sites.join(", ")}`,
-    `Repeats: ${config.repeats}; judges: ${config.judges.join(", ") || "none"}; seed ${config.seed}`,
+    `Repeats: ${config.repeats}; judges: ${config.judges.join(", ") || "none"}; rubrics: ${rubricsOf(config).join(", ")}; seed ${config.seed}${config.replay ? "; replaying saved comparisons (no audits run)" : ""}`,
     "",
     "Worst case from the price table (every allowed token used, peak price; real runs cost far less):",
     row(["config", "judge", "rooms", "per audit", `total (${e.compares} audits)`]),
@@ -166,13 +225,17 @@ export function planText(config: BenchConfig): string {
     ...config.judges.map((j) => `  judge ${j}: up to ${e.judgeCalls[j]} calls = ${usd(e.judgeUsd[j])}`),
     `  total worst case ${usd(e.totalUsd)}; ceiling ${ceiling(config.maxUsd)}`,
     ...(Number.isFinite(config.maxUsd) && e.totalUsd > config.maxUsd ? [`  The worst case is over the ceiling, so a real run would refuse to start.`] : []),
-    "",
-    "The running app must allow (a database, and the benchmark user's limits in the admin dashboard):",
-    `  DEV_AUTH_USER set (next dev) or a signed-in user, and DATABASE_URL set`,
-    `  compare_max_models (comparison size) >= ${config.entries.length}`,
-    `  audits per user per day >= ${e.audits}`,
-    `  USD per user per day >= ${e.perCompareUsd.toFixed(2)} per comparison reservation (and the day's real spend), and the month to match`,
-    `  every model used enabled (${models.join(", ")}), and the group's and the service's USD per day above the day's real spend`,
+    ...(config.replay
+      ? ["", "A replay calls no app: it judges the saved comparisons again."]
+      : [
+          "",
+          "The running app must allow (a database, and the benchmark user's limits in the admin dashboard):",
+          `  DEV_AUTH_USER set (next dev) or a signed-in user, and DATABASE_URL set`,
+          `  compare_max_models (comparison size) >= ${config.entries.length}`,
+          `  audits per user per day >= ${e.audits}`,
+          `  USD per user per day >= ${e.perCompareUsd.toFixed(2)} per comparison reservation (and the day's real spend), and the month to match`,
+          `  every model used enabled (${models.join(", ")}), and the group's and the service's USD per day above the day's real spend`,
+        ]),
     ...(config.judges.length ? [`The judge runs in this script: it needs ${[...new Set(config.judges.map((j) => (MODELS[j].provider === "anthropic" ? "ANTHROPIC_API_KEY" : "DEEPSEEK_API_KEY")))].join(" and ")} in this process.`] : []),
   ];
   return lines.join("\n");
@@ -196,7 +259,7 @@ export function consoleSummary(s: BenchSummary): string {
 }
 
 export function markdownReport(s: BenchSummary): string {
-  const judges = s.config.judges;
+  const judges = s.judges;
   const ids = s.entries.map((r) => r.entry);
   const out: string[] = [
     `# Configuration benchmark, ${s.startedAt.slice(0, 16).replace("T", " ")} UTC`,
@@ -217,6 +280,45 @@ export function markdownReport(s: BenchSummary): string {
     "",
     `Latency p50: ${s.entries.map((m) => `${m.entry} rooms ${sec(m.latency.rooms.p50)}, judge ${sec(m.latency.judge.p50)}`).join("; ")}. Tokens per audit (in / out): ${s.entries.map((m) => `${m.entry} ${num(m.inputTokensPerAudit, 0)} / ${num(m.outputTokensPerAudit, 0)}`).join("; ")}.`,
     "",
+    "## Round metrics (added in round 1; the table above is computed as before)",
+    "",
+    "| Configuration | Quality ± SE | Quality v2 | AI used, rooms that asked | Degraded rooms that asked | Model-only unverbatim quotes | Score beside severe issue | Duplicate plan targets | Ids in plan text |",
+    "|---|---|---|---|---|---|---|---|---|",
+    ...s.entries.map(
+      (m) =>
+        `| ${m.entry} | ${num(m.quality)}${m.qualitySe === null ? "" : ` ± ${num(m.qualitySe)}`} | ${num(m.qualityV2)} | ${pct(m.askedRoomUseRate)} | ${m.degradedAskedRooms} | ${m.unverbatimQuotesModel ?? "-"} | ${m.scoreContradictions} | ${m.duplicatePlanTargets} | ${m.internalIdsInPlanText} |`,
+    ),
+    "",
+    ...breakdownTable("Quality by judged item (rubric 1, mean and number of scores)", s.entries, (m) => m.qualityByItem),
+    ...breakdownTable("Quality by criterion (rubric 1, 0-100)", s.entries, (m) => m.qualityByCriterion, [...CRITERIA_V2]),
+    ...(s.delta
+      ? [
+          `## Change against ${s.delta.against}`,
+          "",
+          "Matched candidate scores (same site, repeat, item, judge and configuration), this run minus that one. Within noise: at most two standard errors.",
+          "",
+          "| Configuration | Change | Paired scores | Within noise |",
+          "|---|---|---|---|",
+          ...ids.map((id) => {
+            const d = s.delta!.byEntry[id];
+            return d ? `| ${id} | ${d.mean >= 0 ? "+" : ""}${d.mean.toFixed(1)}${d.se === null ? "" : ` ± ${d.se.toFixed(1)}`} | ${d.n} | ${d.se !== null && Math.abs(d.mean) <= 2 * d.se ? "yes" : "no"} |` : `| ${id} | - | 0 | - |`;
+          }),
+          "",
+        ]
+      : []),
+    ...(s.answerKeys.length
+      ? [
+          "## Answer key (scored in code; row ids only)",
+          "",
+          "| Site | Room | Configuration | Recall | Honesty | Missed rows | Verify live |",
+          "|---|---|---|---|---|---|---|",
+          ...s.answerKeys.map(
+            (k) =>
+              `| ${k.site} | ${k.room} | ${k.entry} | ${k.recall.hit}/${k.recall.of} | ${k.honesty.hit}/${k.honesty.of} | ${[...k.recall.missed, ...k.honesty.missed].join(", ") || "-"} | ${k.verifyLive.join(", ") || "-"} |`,
+          ),
+          "",
+        ]
+      : []),
     "## Cost per site",
     "",
     `| Site |${ids.map((id) => ` ${id} |`).join("")}`,
@@ -228,6 +330,8 @@ export function markdownReport(s: BenchSummary): string {
     s.recommendation.entry ? `**${s.recommendation.entry}**. ${s.recommendation.reason}` : s.recommendation.reason,
     "",
     `Rule: ${s.recommendation.rule}.`,
+    "",
+    `On the rooms that asked the model (new): ${s.recommendationV2.entry ? `**${s.recommendationV2.entry}**. ${s.recommendationV2.reason}` : s.recommendationV2.reason}`,
     "",
     "## Agreement between configurations",
     "",
@@ -247,6 +351,7 @@ export function markdownReport(s: BenchSummary): string {
     if (site.error) out.push(`Comparison failed: ${site.error}`, "");
     for (const [id, n] of Object.entries(site.entries)) {
       const rooms = [...n.degraded, ...n.timedOut.map((r) => `${r}: timeout`)];
+      if (n.defects?.length) out.push(`- ${id} defects: ${n.defects.slice(0, 8).join("; ")}${n.defects.length > 8 ? `; and ${n.defects.length - 8} more` : ""}.`);
       out.push(
         `- ${id}: ${n.completed ? "completed" : "incomplete"} in ${sec(n.durationMs)}, AI used in ${n.roomsAi}/${n.rooms} rooms, ${usd(n.costUsd)}, quality ${num(n.quality)}, NOW ${n.nowIds.join(", ") || "(none)"}${rooms.length ? `. Rooms left on code: ${rooms.join(", ")}` : ""}${n.problems.length ? `. Problems: ${n.problems.slice(0, 8).join("; ")}${n.problems.length > 8 ? `; and ${n.problems.length - 8} more` : ""}` : ""}.`,
       );
@@ -260,12 +365,27 @@ export function markdownReport(s: BenchSummary): string {
   out.push(
     "## Method",
     "",
-    "- Every configuration interpreted identical facts (one shared fetch, PSI and collect per site), so scores are the same and only the models' answers differ.",
+    "- Every configuration interpreted identical facts (one shared fetch, PSI and collect per site). Code-only scores are identical; scores built from model verdicts (content, relevance, text slop) can differ.",
     "- Quality is the mean of four 1-5 rubric scores (accuracy to the facts, specificity and actionability, plain language for a non-technical owner, prioritisation), rescaled to 0-100 and averaged over every judge. The judge sees anonymous, shuffled candidates and the shared facts only, never which configuration wrote them.",
     "- Degraded rooms fell back to code because the AI answer was unusable (refused, invalid, an error); timed-out rooms did not finish before the time limit. Site-side gaps (no lab data, low coverage) are the same for every configuration and not counted.",
     "- First-try valid, retry and invalid counts come from the run's call records: invalid means the answer failed JSON parsing or schema validation (the records do not separate the two). Latency is per HTTP call; duration is each configuration's whole run.",
     "- Bad fact ids are cited ids missing from the run's facts. Unverbatim quotes are finding evidence (in rooms that used the model) not found in any fact value; code-written evidence is counted too, so compare configurations rather than read it as an absolute.",
     "- Cost is what the provider usage reports, priced by the model that answered.",
+    "- Round 1 additions, computed beside the columns above: quality ± its standard error over candidate scores; quality v2 (rubric 2: the four criteria plus honesty, with long facts in full and each room's score, notes and gaps shown to the judge), never mixed into quality; AI use over the rooms that sent the model a request; unverbatim quotes not shared by every configuration of the comparison; score beside a severe issue (a room at 90% or more of its scale with its own high or critical measured issue); duplicate plan targets (two NOW or NEXT rows on one target); ids in plan text (a finding or fact id in the summary, a title, why or check line).",
+    "- Benchmark judges ask for no server-side refusal fallback, so every verdict comes from the named judge model.",
   );
   return `${out.join("\n")}\n`;
+}
+
+function breakdownTable(title: string, rows: readonly EntryRow[], pick: (m: EntryRow) => Record<string, Stat>, order?: string[]): string[] {
+  const keys = order ? order.filter((k) => rows.some((m) => pick(m)[k])) : [...new Set(rows.flatMap((m) => Object.keys(pick(m))))].sort();
+  if (!keys.length) return [];
+  return [
+    `## ${title}`,
+    "",
+    `| Item |${rows.map((m) => ` ${m.entry} |`).join("")}`,
+    `|---|${rows.map(() => "---|").join("")}`,
+    ...keys.map((k) => `| ${k} |${rows.map((m) => ` ${pick(m)[k] ? `${pick(m)[k].mean.toFixed(1)} (${pick(m)[k].n})` : "-"} |`).join("")}`),
+    "",
+  ];
 }

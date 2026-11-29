@@ -27,6 +27,7 @@ const joinAnd = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0,
 const LlmAnswer = (facts: Fact[]) =>
   z.object({
     summary: z.string().max(500),
+    summary_fact_ids: z.array(z.string()).default([]),
     screenshot_tells: z
       .array(
         z.object({
@@ -333,7 +334,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
     const r = await llm.json({
       system:
         "You are the Design slop detector. Explain, for a non-technical owner, what the code-found design facts mean together: whether the site looks like an unedited template or kit default, and what to customise first. Say 'looks like a default' or 'looks like many sites on the same kit'. Never say or suggest who or what made the site. Style tells are weak alone; only the cluster matters. If an image of the first screen is attached, list at most three of these tells you can actually see, naming the visible region: bento_grid, 3d_blob, generic_illustration, any_product_hero. If no image is attached, or none of them is visible, return an empty list.",
-      task: 'Answer with {"summary":"<= 3 plain sentences","screenshot_tells":[{"tell":"bento_grid|3d_blob|generic_illustration|any_product_hero","region":"where on the screen","note":"one plain sentence","factIds":["dslop.screenshot_status"]}]}. Example: {"summary":"The site keeps its builder\'s default share image and kit colours, so it looks like many others. Start with the share image and an accent from the logo.","screenshot_tells":[]}',
+      task: 'Answer with {"summary":"<= 3 plain sentences: what the facts mean together, then the first thing to customise, named from the facts","summary_fact_ids":["<ids of the facts the summary rests on>"],"screenshot_tells":[{"tell":"bento_grid|3d_blob|generic_illustration|any_product_hero","region":"where on the screen","note":"one plain sentence","factIds":["dslop.screenshot_status"]}]}. The example shows the shape and tone only; take every detail from these facts. Example: {"summary":"The site keeps its builder\'s default share image and kit colours, so it looks like many others. Start with the share image and an accent from the logo.","summary_fact_ids":["dslop.example_share_image"],"screenshot_tells":[]}',
       facts: promptFacts,
       schema: LlmAnswer(promptFacts),
       maxTokens: 600,
@@ -343,8 +344,26 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
       usedLlm = true;
       // The model may explain, never score or name an author; a summary that does either is dropped.
       const summary = r.data.summary.trim();
-      if (summary && !/\b(score[sd]?|grade[sd]?|\d+\s*(\/|out of)\s*100)\b|\b(made|built|generated|written|created) (by|with|using) (an? )?(AI|LLM|ChatGPT|language model)\b|\bAI[- ](made|built|generated|written)\b/i.test(summary))
-        notes.unshift(summary);
+      const cites = [...new Set(r.data.summary_fact_ids.filter((id) => promptFacts.some((f) => f.id === id)))];
+      if (summary && !/\b(score[sd]?|grade[sd]?|\d+\s*(\/|out of)\s*100)\b|\b(made|built|generated|written|created) (by|with|using) (an? )?(AI|LLM|ChatGPT|language model)\b|\bAI[- ](made|built|generated|written)\b/i.test(summary)) {
+        // As an advisory finding the reader and the plan's judge see it; it is never scored and
+        // never in a conflict. Without a fact to cite it stays a note.
+        if (cites.length)
+          findings.push(
+            make({
+              slug: "overall",
+              kind: "advisory",
+              title: "What the design checks add up to, and what to customise first",
+              severity: "info",
+              confidence: "likely",
+              factIds: cites,
+              target: "builder_defaults",
+              action: "change",
+              recommendation: summary,
+            }),
+          );
+        else notes.unshift(summary);
+      }
       sawShot = !!shot && r.imageSent === true;
       if (sawShot)
         for (const t of r.data.screenshot_tells)

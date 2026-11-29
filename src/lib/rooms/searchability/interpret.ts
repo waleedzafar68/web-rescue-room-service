@@ -16,6 +16,7 @@ import type {
   ScoreLine,
   SiteTypeGuess,
 } from "@/lib/contracts";
+import { byKindAndSeverity } from "@/lib/findings";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
 
@@ -620,7 +621,7 @@ export async function enrichWithLlm(result: RoomResult, facts: Fact[], siteType:
   const page = [`Title: ${get("seo.title") ?? "(none)"}`, `Meta description: ${get("seo.meta_description") ?? "(none)"}`, `H1: ${(get("seo.h1_texts") as string[] | undefined)?.join(" | ") ?? "(none)"}`, `Opening text: ${excerpt}`].join("\n");
   const r = await llm.json({
     system: SYSTEM,
-    task: `Findings (id: title):\n${issues.map((f) => `${f.id}: ${f.title}`).join("\n")}\nSite type: ${siteType?.type ?? "unknown"}.
+    task: `Findings (id | severity | title):\n${issues.map((f) => `${f.id} | ${f.severity} | ${f.title}`).join("\n")}\nSite type: ${siteType?.type ?? "unknown"}. Your order is used only between findings of the same severity.
 Answer with {"top":["<finding id>", ...up to 3, most important first],"title_suggestion":"30-60 characters or null","description_suggestion":"120-160 characters or null"}.
 Example: {"top":["searchability.description_missing","searchability.h1_missing"],"title_suggestion":"Family Dental Care in Leeds | Smile Studio","description_suggestion":"Gentle family dentistry in central Leeds: check-ups, hygiene and emergency appointments, with evening slots on weekdays. Book online in two minutes."}`,
     // Page text goes only in <page_evidence>, never in the <facts> block the model treats as established.
@@ -642,9 +643,7 @@ Example: {"top":["searchability.description_missing","searchability.h1_missing"]
       return { ...f, recommendation: `${f.recommendation} A starting point: "${d}".` };
     return f;
   };
-  const rank = (f: Finding) => (top.includes(f.id) ? top.indexOf(f.id) : top.length);
-  const findings = result.findings.map(patch);
-  const ranked = [...findings.filter((f) => top.includes(f.id)).sort((a, b) => rank(a) - rank(b)), ...findings.filter((f) => !top.includes(f.id))];
+  const ranked = result.findings.map(patch).sort(byKindAndSeverity(top));
   return { ...result, findings: ranked, usedLlm: true, notes: top.length ? [...result.notes, "The top three were chosen with AI help; the score is computed in code."] : result.notes };
 }
 

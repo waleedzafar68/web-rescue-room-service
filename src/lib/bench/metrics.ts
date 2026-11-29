@@ -27,6 +27,7 @@ export interface RunMetrics {
   outcomes: Partial<Record<LlmCallOutcome, number>>; // per HTTP call
   badFactIds: string[]; // "<finding or conflict id>: <fact id>" for cited ids not in the run's facts
   unverbatimQuotes: string[]; // "<finding id>: <quote>" for evidence not found in any fact
+  unverbatimQuotesAnyRoom?: string[]; // the same over every room, model-using or not (round 1)
   latencyMs: Record<Role, number[]>; // per HTTP call
   inputTokens: number;
   outputTokens: number;
@@ -36,6 +37,16 @@ export interface RunMetrics {
   criticRulings: number; // rulings the critic model wrote (not the code fallback)
   planByChair: boolean;
   nowIds: string[]; // plan NOW finding ids
+  // Added in round 1, beside the metrics above (which are computed exactly as before).
+  roomsAsked: number; // rooms that sent the model at least one request (or failed trying)
+  roomsAiOfAsked: number; // of those, rooms whose result used the model's answer
+  degradedAsked: string[]; // model-caused degradations among the rooms that asked
+  // Code-computed defects, zero-noise. Rules: a room score at or above 90% of its scale beside one
+  // of its own measured issues of high or critical severity; two NOW or NEXT items with the same
+  // target; a plan summary, title, why or checkIt line that contains a finding id or fact id.
+  scoreContradictions: string[]; // "<room>: <score>/<outOf> with <finding id> <severity>"
+  duplicatePlanTargets: string[]; // "<target>: <finding id>, <finding id>"
+  internalIdsInPlanText: string[]; // "<where>: <id>"
 }
 
 // Outcomes after which callJson sends another attempt of the same call.
@@ -70,9 +81,9 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     ...results.flatMap((r) => r.findings.map((f) => ({ where: f.id, ids: f.factIds }))),
     ...rulings.flatMap((r) => r.positions.map((p) => ({ where: r.conflictId, ids: p.factIds }))),
   ];
-  const unverbatimQuotes = results
-    .filter((r) => r.usedLlm)
-    .flatMap((r) => r.findings.flatMap((f) => (f.evidence ?? []).filter((q) => !isVerbatim(q, corpus)).map((q) => `${f.id}: ${q.slice(0, 120)}`)));
+  const unverbatimOf = (rs: typeof results) =>
+    rs.flatMap((r) => r.findings.flatMap((f) => (f.evidence ?? []).filter((q) => !isVerbatim(q, corpus)).map((q) => `${f.id}: ${q.slice(0, 120)}`)));
+  const unverbatimQuotes = unverbatimOf(results.filter((r) => r.usedLlm));
 
   // shortcut: attempts are grouped by label, so two rebuttals of one room whose records interleave
   // can be counted as one call and its retry; group by a call id if records ever carry one.
@@ -101,6 +112,21 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     else open.delete(r.label);
   }
 
+  // A room asked the model when a call record carries its label (rooms label calls with their id),
+  // or, on a live run, when it fell to code for a model reason: the client refuses a call past the
+  // budget or a used-up balance before sending it, so that call leaves no record.
+  const labels = new Set(records.map((r) => r.label));
+  const live = of(events, "run")[0]?.mode === "live";
+  const asked = results.filter((r) => labels.has(r.room) || r.degraded?.reason === "error" || (live && r.degraded?.reason === "llm_unavailable"));
+  const planItems = plan ? [...plan.now, ...plan.next] : [];
+  const byTarget = new Map<string, string[]>();
+  for (const i of planItems) byTarget.set(i.target, [...(byTarget.get(i.target) ?? []), i.findingId]);
+  const ids = [...new Set([...results.flatMap((r) => r.findings.map((f) => f.id)), ...factIds])].filter((id) => id.includes("."));
+  const planTexts: [string, string][] = plan
+    ? [["summary", plan.summary], ...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => [[`${i.findingId} title`, i.title], [`${i.findingId} why`, i.why], [`${i.findingId} checkIt`, i.checkIt]] as [string, string][])]
+    : [];
+  const idPattern = (id: string) => new RegExp(`(^|[^\\w.-])${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`);
+
   return {
     entry,
     profile: usage?.profile ?? null,
@@ -117,6 +143,7 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     outcomes,
     badFactIds: cited.flatMap((c) => c.ids.filter((id) => !factIds.has(id)).map((id) => `${c.where}: ${id}`)),
     unverbatimQuotes,
+    unverbatimQuotesAnyRoom: unverbatimOf(results),
     latencyMs,
     inputTokens: usage ? ROLES.reduce((n, role) => n + usage.byRole[role].inputTokens, 0) : 0,
     outputTokens: usage ? ROLES.reduce((n, role) => n + usage.byRole[role].outputTokens, 0) : 0,
@@ -126,6 +153,18 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     criticRulings: rulings.filter((r) => r.by === "critic").length,
     planByChair: plan?.by === "chair",
     nowIds: plan?.now.map((i) => i.findingId) ?? [],
+    roomsAsked: asked.length,
+    roomsAiOfAsked: asked.filter((r) => r.usedLlm).length,
+    degradedAsked: asked.flatMap((r) => (r.degraded && MODEL_DEGRADED.has(r.degraded.reason) ? [`${r.room}: ${r.degraded.reason}`] : [])),
+    scoreContradictions: results.flatMap((r) =>
+      typeof r.score === "number" && r.outOf > 0 && r.score >= 0.9 * r.outOf
+        ? r.findings
+            .filter((f) => f.kind === "issue" && f.status === "measured" && (f.severity === "high" || f.severity === "critical"))
+            .map((f) => `${r.room}: ${r.score}/${r.outOf} with ${f.id} ${f.severity}`)
+        : [],
+    ),
+    duplicatePlanTargets: [...byTarget].filter(([, xs]) => xs.length > 1).map(([t, xs]) => `${t}: ${xs.join(", ")}`),
+    internalIdsInPlanText: planTexts.flatMap(([where, text]) => ids.filter((id) => idPattern(id).test(text)).map((id) => `${where}: ${id}`)),
   };
 }
 
@@ -174,6 +213,12 @@ export interface EntrySummary {
   criticRulingsPerAudit: number | null;
   chairPlanRate: number | null;
   nowItemsPerAudit: number | null;
+  // Round 1 additions (see RunMetrics).
+  askedRoomUseRate: number | null; // rooms that used the model's answer / rooms that asked it
+  degradedAskedRooms: number;
+  scoreContradictions: number;
+  duplicatePlanTargets: number;
+  internalIdsInPlanText: number;
 }
 
 export function summarise(entry: string, runs: readonly RunMetrics[]): EntrySummary {
@@ -212,6 +257,11 @@ export function summarise(entry: string, runs: readonly RunMetrics[]): EntrySumm
     criticRulingsPerAudit: mean(runs.map((r) => r.criticRulings)),
     chairPlanRate: ratio(runs.filter((r) => r.planByChair).length, runs.length),
     nowItemsPerAudit: mean(runs.map((r) => r.nowIds.length)),
+    askedRoomUseRate: ratio(sum((r) => r.roomsAiOfAsked ?? 0), sum((r) => r.roomsAsked ?? 0)),
+    degradedAskedRooms: sum((r) => r.degradedAsked?.length ?? 0),
+    scoreContradictions: sum((r) => r.scoreContradictions?.length ?? 0),
+    duplicatePlanTargets: sum((r) => r.duplicatePlanTargets?.length ?? 0),
+    internalIdsInPlanText: sum((r) => r.internalIdsInPlanText?.length ?? 0),
   };
 }
 

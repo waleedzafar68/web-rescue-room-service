@@ -181,8 +181,45 @@ describe("speed and the LLM", () => {
     expect(llm.calls).toHaveLength(1);
     expect(result.usedLlm).toBe(true);
     expect(result.score).toBe(48);
-    expect(result.findings[0].id).toBe("speed.javascript_weight");
-    expect(result.findings[0].recommendation).toMatch(/Why it matters: Taps feel ignored/);
+    // The model's order applies only within a severity: a more severe finding stays above its pick.
+    const js = result.findings.find((f) => f.id === "speed.javascript_weight")!;
+    const sameSeverity = result.findings.filter((f) => f.kind === "issue" && f.severity === js.severity);
+    expect(sameSeverity[0].id).toBe("speed.javascript_weight");
+    expect(result.findings.slice(0, result.findings.indexOf(js)).every((f) => f.severity !== "low" || js.severity === "low")).toBe(true);
+    expect(js.recommendation).toMatch(/Why it matters: Taps feel ignored/);
+  });
+
+  it("bands Lighthouse 13 savings read from the display text, and words the fix by cause", async () => {
+    const p = psiWith({
+      audits: {
+        "render-blocking-insight": { score: 0, displayValue: "Est savings of 1,100\u00a0ms", items: [{ url: "https://shop.example/a.css?v=2" }] },
+        "image-delivery-insight": { score: 0.5, displayValue: "Est savings of 16\u00a0KiB" },
+        "unused-javascript": { score: 0.5, displayValue: "Est savings of 40\u00a0KiB" },
+        "total-blocking-time": { numericValue: 80, score: 1 },
+        "largest-contentful-paint": { numericValue: 1400, score: 1 },
+      },
+    });
+    const { result } = await run({ html: "<html><head><link rel=stylesheet href=/a.css></head><body></body></html>", psi: p });
+    const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));
+    expect(byId["speed.render_blocking"]).toMatchObject({ severity: "medium", impact: "medium" });
+    expect(byId["speed.render_blocking"].recommendation).toMatch(/holding up the first paint are stylesheets/);
+    expect(byId["speed.image_weight"]).toMatchObject({ severity: "low", impact: "low" }); // 16 KiB is small
+    expect(byId["speed.javascript_weight"].title).toMatch(/Google's lab test measured little blocking/);
+    expect(result.findings.map((f) => f.id).indexOf("speed.render_blocking")).toBeLessThan(result.findings.map((f) => f.id).indexOf("speed.image_weight"));
+  });
+
+  it("names stylesheets only when Lighthouse flagged only stylesheets, and keeps execution audits' own title", async () => {
+    const p = psiWith({
+      audits: {
+        "render-blocking-insight": { score: 0, displayValue: "Est savings of 1,100\u00a0ms", items: [{ url: "https://shop.example/a.css" }, { url: "https://cdn.example/tag.js" }] },
+        "bootup-time": { score: 0, displayValue: "2.9\u00a0s" },
+        "total-blocking-time": { numericValue: 150, score: 1 },
+      },
+    });
+    const { result } = await run({ html: "<html><head><link rel=stylesheet href=/a.css></head><body></body></html>", psi: p });
+    const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));
+    expect(byId["speed.render_blocking"].recommendation).not.toMatch(/stylesheets:/);
+    expect(byId["speed.javascript_weight"].title).not.toMatch(/little blocking|respond quickly/);
   });
 
   it("falls back to code when the gateway fails", async () => {

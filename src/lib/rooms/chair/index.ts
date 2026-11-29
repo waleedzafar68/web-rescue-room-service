@@ -1,14 +1,15 @@
 // Chair (PLAN "Chair: borrowed plan structure, an original capacity limit"). Code schedules every
 // merged finding into NOW / NEXT / LATER as a dependency graph; one LLM call may move the top items
-// between buckets and rewrite their why and checkIt lines and the summary. Code then re-applies
-// the hard rules: critical items first, at most three NOW items, nothing scheduled before
-// what it depends on (prerequisites move up). The verdict and "what's working" come from code. Validate-act checks
+// between buckets, reorder them and rewrite their why and checkIt lines and the summary. Code then
+// re-applies the hard rules: critical items first, at most three NOW items, nothing scheduled before
+// what it depends on (prerequisites move up); within those, the chair's order stands. The verdict
+// and "what's working" come from code. Validate-act checks
 // adapted from AgriciDaniel/claude-seo skills/seo/references/thinking-framework-validate-act.md, MIT.
 
 import { z } from "zod";
-import { ROOM_TITLES, SEVERITIES, type ChairStage, type Ruling } from "@/lib/contracts";
+import { ROOM_TITLES, SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib/contracts";
 import { NOW_LIMIT } from "@/lib/deliberation";
-import { assemble, codePlanFor, schedule, type Bucket, type Schedule } from "./plan";
+import { assemble, codePlanFor, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
 
 const OFFERED = 15; // items shown to the model; the rest keep their code bucket and wording
 const MAX_TEXT = 400;
@@ -24,29 +25,42 @@ const ChairAnswer = z.object({
 const SYSTEM = `You are the Chair. The specialist rooms' findings are merged and the critic has ruled on their conflicts. Turn them into a repair plan a non-technical owner can follow.
 NOW is this week and holds at most three items; NEXT is within a month; LATER is the backlog. Order the top tier by damage, not effort: fix what blocks visitors first, polish later. Within a severity prefer high impact and low effort, and do first whatever unblocks other items. Never put an item before an item it depends on.
 Before keeping an item, ask: would it make the page worse for a human reader, and is it realistic for a small team to ship? Follow the critic's rulings.
+Each item's row and its quotes in <page_evidence> are all you know about this site. Name a file, number, tool or page element only when it appears there; otherwise describe it generally ("the stylesheet Google's test flagged"). If an item's row and quotes do not show what its title claims, say in its why what they do show; measured rows need no quote, so never move an item down for lacking one. A room score means "passed the automated checks that ran", never "is accessible" or "is secure".
+The owner reads why, checkIt and the summary: short sentences, everyday words, and a technical name only with a few plain words after it in brackets. Refer to items by what to do, never by id.
 For each item write "why" in one sentence: "Affects [who] and blocks [what]" for critical and high items, "Improves [what] for [who]" for the others. Write "checkIt" as one sentence saying how the owner will know the fix failed, using something they can do themselves.
-Write a summary of 3 to 5 sentences: the biggest strength, the top three priorities as "First fix ... because ... Then address ... Finally ...", and the verdict you are given.`;
+Write a summary of 3 to 5 sentences: the biggest strength, the top three priorities as "First fix ... because ... Then address ... Finally ...", a short clause on what could not be checked when that line is not empty, and the verdict you are given. Keep the summary's order the same as your NOW list.`;
 
 function rulingLine(r: Ruling): string {
   const win = r.outcome === "compromise" ? "compromise" : `side ${r.outcome} wins`;
   return `- ${r.conflictId} (${win}): ${r.ruling}`;
 }
 
-function task(sched: Schedule, rulings: Ruling[], site: string): string {
-  const BUCKET = ["now", "next", "later"];
+function task(sched: Schedule, input: ChairInput): string {
   const rows = sched.order.slice(0, OFFERED).map((s) => {
     const deps = s.deps.length ? ` | do after: ${s.deps.join(", ")}` : "";
-    return `- ${s.f.id} | ${ROOM_TITLES[s.f.room]} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact} | code bucket ${BUCKET[sched.bucket.get(s.f.id)!]}${deps} | ${s.f.title} | ${s.f.recommendation}`;
+    return `- ${s.f.id} | ${ROOM_TITLES[s.f.room]} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}`;
   });
-  return `Site type: ${site}. Verdict (computed in code; use it): ${sched.verdict}.
+  const gaps = input.results.filter((r) => r.degraded).map((r) => ROOM_TITLES[r.room]);
+  return `Site type (the classifier's guess, not a fact): ${input.siteType.type}. Verdict (computed in code; use it): ${sched.verdict}.
 What's working: ${sched.working.join(" / ") || "nothing recorded"}.
+Rooms that could not fully check this page: ${gaps.join(", ") || "none"}.
 Critic's rulings:
-${rulings.map(rulingLine).join("\n") || "- none"}
-Items (id | room | target | severity | effort | impact | code bucket | title | recommendation):
+${input.rulings.map(rulingLine).join("\n") || "- none"}
+Items (id | room | target | severity | effort | impact | title | recommendation), in the default order code computed from severity, impact and effort. Reorder them when one item causes or outweighs another for this site, and put the cause first. The quotes behind each item are in <page_evidence> under its id.
 ${rows.join("\n")}
 
-Answer in exactly this shape, using only the ids above, each id once:
-{"now":["shield.hsts_missing"],"next":["speed.hero_image"],"later":[],"items":[{"findingId":"shield.hsts_missing","why":"Affects every visitor and blocks the browser's protection against downgraded connections.","checkIt":"Open the page in your browser's developer tools: if Strict-Transport-Security is missing from the response headers, the fix failed."}],"summary":"Your pages load over HTTPS everywhere. First fix ... because ... Then address ... Finally ... Verdict: needs work."}`;
+Answer in exactly this shape, using only the ids above, each id once, each list in the order the owner should work:
+{"now":["<id>"],"next":["<id>"],"later":[],"items":[{"findingId":"<id>","why":"...","checkIt":"..."}],"summary":"..."}
+The example shows the shape and tone only; take every detail from this site's rows: {"now":["content.example_phone"],"next":["speed.example_photos"],"later":[],"items":[{"findingId":"content.example_phone","why":"Affects visitors ready to order and blocks them from calling you.","checkIt":"Open your home page on your phone: if you cannot tap a phone number without scrolling, the fix failed."}],"summary":"Your opening hours are easy to find. First add a phone number near the top, because visitors ready to order cannot reach you. Then make the photos lighter so the page opens faster on phones. Finally work through the smaller items. Verdict: needs work."}`;
+}
+
+// Page quotes behind each offered item, for <page_evidence> (they are page text, never task text).
+function evidenceOf(sched: Schedule): string {
+  return sched.order
+    .slice(0, OFFERED)
+    .filter((s) => s.f.evidence?.length)
+    .map((s) => `${s.f.id}: ${s.f.evidence!.map((q) => `"${q}"`).join(" | ")}`)
+    .join("\n");
 }
 
 const clip = (s: string) => {
@@ -59,9 +73,11 @@ export const chair: ChairStage = {
     if (!llm) return codePlanFor(input);
     const sched = schedule(input);
     if (!sched.order.length) return codePlanFor(input);
+    const evidence = evidenceOf(sched);
     const r = await llm.json({
       system: SYSTEM,
-      task: task(sched, input.rulings, input.siteType.type),
+      task: task(sched, input),
+      ...(evidence ? { evidence } : {}),
       schema: ChairAnswer,
       maxTokens: 1800,
       tier: "main",
@@ -87,14 +103,32 @@ export const chair: ChairStage = {
             changed = true;
           }
     }
-    // NOW holds three; the code order (prerequisites first) decides who stays.
-    sched.order.filter((s) => bucket.get(s.f.id) === 0).slice(NOW_LIMIT).forEach((s) => bucket.set(s.f.id, 1));
+    // The chair's order within each bucket: critical items first, then the order it listed the ids
+    // in, then code order for ids it did not list; every prerequisite still goes before what it unblocks.
+    const listed = [...r.data.now, ...r.data.next, ...r.data.later].filter((id, i, a) => offered.has(id) && a.indexOf(id) === i);
+    const codeAt = new Map(sched.order.map((s, i) => [s.f.id, i]));
+    const at = (s: Scheduled) => (listed.includes(s.f.id) ? listed.indexOf(s.f.id) : listed.length + codeAt.get(s.f.id)!);
+    const byId = new Map(sched.order.map((s) => [s.f.id, s]));
+    const order: Scheduled[] = [];
+    const placed = new Set<string>();
+    const visit = (s: Scheduled) => {
+      if (placed.has(s.f.id)) return;
+      placed.add(s.f.id);
+      for (const d of s.deps) if (byId.has(d)) visit(byId.get(d)!);
+      order.push(s);
+    };
+    [...sched.order].sort((x, y) => Number(x.rank !== 0) - Number(y.rank !== 0) || at(x) - at(y)).forEach(visit);
+    // NOW holds three; that order decides who stays.
+    order.filter((s) => bucket.get(s.f.id) === 0).slice(NOW_LIMIT).forEach((s) => bucket.set(s.f.id, 1));
 
+    // Ids are for code: owner-facing text that names one falls back to the code wording.
+    const namesId = (t: string) => [...offered].some((id) => t.includes(id));
     const texts = new Map<string, { why?: string; checkIt?: string }>();
     for (const it of r.data.items)
-      if (offered.has(it.findingId) && !texts.has(it.findingId)) texts.set(it.findingId, { why: clip(it.why), checkIt: clip(it.checkIt) });
+      if (offered.has(it.findingId) && !texts.has(it.findingId))
+        texts.set(it.findingId, { why: namesId(it.why) ? "" : clip(it.why), checkIt: namesId(it.checkIt) ? "" : clip(it.checkIt) });
     const said = r.data.summary.trim();
-    const summary = said.length >= 40 && said.length <= 900 ? said : undefined;
-    return assemble({ ...sched, bucket }, "chair", texts, summary);
+    const summary = said.length >= 40 && said.length <= 900 && !namesId(said) ? said : undefined;
+    return assemble({ ...sched, bucket, order }, "chair", texts, summary);
   },
 };

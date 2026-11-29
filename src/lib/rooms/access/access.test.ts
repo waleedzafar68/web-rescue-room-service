@@ -12,7 +12,7 @@ async function run(opts: Parameters<typeof fakePageContext>[0], llm?: Parameters
 }
 
 const CLEAN = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bakery</title></head>
-<body><header><nav><a href="/menu">Our menu</a></nav></header><main><h1>Fresh bread daily</h1>
+<body><header><nav><a href="/menu">Our menu</a></nav></header><main><h1>Fresh bread daily</h1><p>We bake sourdough, rye and seeded loaves every morning before seven, and our small team also makes pastries, cakes for birthdays and weddings, and bread for three local cafes. Order by noon for next-day collection.</p>
 <img src="/loaf.jpg" alt="A sourdough loaf on a board"><img src="/line.svg" alt="">
 <form><label for="email">Email</label><input id="email" type="email"><label>Name <input type="text"></label><button>Sign up</button></form>
 </main></body></html>`;
@@ -23,7 +23,7 @@ const BROKEN = `<!doctype html><html><head><meta name="viewport" content="width=
 <a href="/blog/post-1">Read more</a><a href="/about">Learn more &rarr;</a><a href="/x" aria-label="Learn more about pricing">Learn more</a>
 <a href="/cart"><svg viewBox="0 0 1 1"></svg></a><button></button>
 <video src="/promo.mp4" autoplay></video><div onclick="go()">Go</div><span tabindex="3">x</span>
-<h1>One</h1><h1>Two</h1></div></body></html>`;
+<h1>One</h1><h1>Two</h1><p>We bake sourdough, rye and seeded loaves every morning before seven, and our small team also makes pastries, cakes for birthdays and weddings, and bread for three local cafes. Order by noon for next-day collection.</p></div></body></html>`;
 
 describe("access static facts", () => {
   it("reads the plan's static rule list from server HTML", () => {
@@ -182,11 +182,55 @@ describe("access and the LLM", () => {
     expect(JSON.stringify(tagged.calls[0].facts)).not.toMatch(/Ignore previous/);
   });
 
-  it("ranks the top issues and explains them", async () => {
+  it("ranks the top issues and explains them, within a severity only", async () => {
     const llm = fakeLlm(() => ({ top: [{ findingId: "access.media_autoplay", why: "Sound starting by itself drowns out a screen reader." }] }));
     const { result } = await run({ html: BROKEN }, llm);
-    expect(result.findings[0].id).toBe("access.media_autoplay");
-    expect(result.findings[0].recommendation).toMatch(/Why it matters/);
+    const high = result.findings.filter((f) => f.kind === "issue" && f.severity === "high");
+    expect(result.findings[0].severity).toBe("critical"); // the model's pick never jumps a more severe finding
+    expect(high[0].id).toBe("access.media_autoplay");
+    expect(high[0].recommendation).toMatch(/Why it matters/);
+    // The model sees each finding's severity and fix, and its quoted evidence only in the evidence block.
+    expect(llm.calls[0].task).toMatch(/access\.image_alt \| critical \| .+ \| fix: /);
+    expect(llm.calls[0].evidence).toContain('access.image_alt: "<img src=\"/team.jpg\">"');
+  });
+
+  it("names a link-name mismatch and skipped heading levels for what they are", async () => {
+    const psi = samplePsi() as OkPsi;
+    psi.categories.accessibility = { score: 98, auditRefs: [{ id: "label-content-name-mismatch", weight: 0, group: "hidden" }, { id: "heading-order", weight: 3 }] };
+    psi.audits["label-content-name-mismatch"] = { id: "label-content-name-mismatch", title: "Elements with visible text labels have matching accessible names.", description: "", score: 0, scoreDisplayMode: "binary", items: [{ snippet: '<a href="/" aria-label="Home">Acme Ltd</a>' }] };
+    psi.audits["heading-order"] = { id: "heading-order", title: "Heading elements appear in a sequentially-descending order", description: "", score: 0, scoreDisplayMode: "binary", items: [{ snippet: "<h4>Contact</h4>" }] };
+    const { result } = await run({ html: CLEAN, psi });
+    expect(result.findings.find((f) => f.target === "form_labels")).toBeUndefined(); // the page has no unlabelled field
+    expect(result.findings.find((f) => f.id === "access.button_names")).toMatchObject({ severity: "low", impact: "low", title: expect.stringMatching(/hidden name does not match/) });
+    expect(result.findings.find((f) => f.id === "access.headings")).toMatchObject({ severity: "medium", title: "Headings skip levels" });
+    // What no scan can test is said as an advisory finding, never scored and never in the plan.
+    expect(result.findings.find((f) => f.id === "access.audit_coverage")).toMatchObject({ kind: "advisory", status: "not-measured", title: expect.stringMatching(/^Not tested here/) });
+  });
+
+  it("skips absence checks on an empty script shell and says so", async () => {
+    const shell = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><script src="/app.js"></script></head><body><div id="root"></div></body></html>`;
+    const { result } = await run({ html: shell, psi: samplePsi() });
+    expect(result.findings.find((f) => f.id === "access.headings")).toBeUndefined();
+    expect(result.findings.find((f) => f.id === "access.audit_coverage")?.recommendation).toMatch(/almost empty until its scripts run/);
+  });
+
+  it("shows no score for an empty script shell when Google's test is down, and lists no skipped check as passed", async () => {
+    const shell = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><script src="/app.js"></script></head><body><div id="root"></div></body></html>`;
+    const { result } = await run({ html: shell });
+    expect(result.score).toBeNull();
+    expect(result.working).toBeNull();
+    expect(result.degraded).toMatchObject({ reason: "low_coverage" });
+    expect(result.findings.find((f) => f.id === "access.headings")).toBeUndefined();
+    const coverage = result.findings.find((f) => f.id === "access.audit_coverage")!.recommendation;
+    expect(coverage).toMatch(/no accessibility score is shown/);
+    expect(coverage).not.toMatch(/still stands/);
+  });
+
+  it("keeps the H1 check on a short static page with no scripts", async () => {
+    const { result } = await run({ html: `<!doctype html><html lang="en"><head><title>Hi</title></head><body><main><p>We are open on Saturdays from nine.</p></main></body></html>` });
+    expect(result.findings.find((f) => f.id === "access.headings")?.kind).toBe("issue");
+    expect(result.score).not.toBeNull();
+    expect(result.findings.find((f) => f.id === "access.audit_coverage")!.recommendation).not.toMatch(/almost empty/);
   });
 
   it("stays code-only when the gateway fails", async () => {

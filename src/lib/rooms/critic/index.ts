@@ -6,7 +6,8 @@
 // coreyhaines31/marketingskills skills/marketing-council, MIT.
 
 import { z } from "zod";
-import { ROOM_TITLES, type Conflict, type CriticStage, type Rebuttal, type Ruling } from "@/lib/contracts";
+import { ROOM_TITLES, type Conflict, type CriticStage, type Fact, type Rebuttal, type Ruling } from "@/lib/contracts";
+import { clipSentence } from "@/lib/findings";
 import { zSeverity } from "@/lib/llm";
 import { severityRank } from "@/lib/score";
 import { codeRulingsFor, stronger } from "./rulings";
@@ -43,7 +44,10 @@ For each position give a verdict: "confirmed" (the facts it cites directly suppo
 Then pick the outcome: "a", "b" or "compromise". Give the ruling in one or two plain sentences, the reason, the underlying trade-off, a recommended severity, and a fix assessment: are the proposed fixes complete or over-engineered, and how do they interact?
 Expect to demote, not only reorder: medium is the tier most often over-rated. Down-rate the theoretical and say so rather than inflating. Never rate a conflict above the more severe of its two findings.
 Weigh the conflict's standing rule when it has one; depart from it only when the facts say so, and say why. Watch for unsupported claims, generic filler, mis-prioritised items and advice wrong for this kind of site.
-A council that agrees is a mirror, not a board: do not split the difference by reflex. A rebuttal is a room arguing its own case, not evidence.`;
+A council that agrees is a mirror, not a board: do not split the difference by reflex. A rebuttal is a room arguing its own case, not evidence.
+Compare each recommendation with the measured value it rests on: when the value already meets what the recommendation asks for, that position is refuted or partial, and say which number shows it.
+Lengths: evidence one sentence naming the fact ids and values; ruling at most two sentences; reason at most 50 words; tradeoff one sentence; fixAssessment at most two sentences.
+The owner reads ruling, reason, tradeoff and fixAssessment: everyday words, rooms named by their titles, the standing rule applied without naming it, and a technical name only with a few plain words after it in brackets. The site type is the classifier's guess: lean on it only as "if this is a ... site".`;
 
 const MAX_TEXT = 400;
 
@@ -59,15 +63,28 @@ function describe(c: Conflict, rebuttals: Rebuttal[]): string {
 }
 
 function task(conflicts: Conflict[], rebuttals: Rebuttal[], siteType: string): string {
-  return `The site is classified as: ${siteType}.
+  return `The classifier's guess at the site type: ${siteType}.
 Conflicts:
 ${conflicts.map((c) => describe(c, rebuttals)).join("\n\n")}
 
-Answer with one ruling per conflict in exactly this shape:
-{"rulings":[{"conflictId":"conflict.1","positions":[{"side":"a","verdict":"confirmed","evidence":"hdr.csp_present is false: no Content-Security-Policy header","factIds":["hdr.csp_present"]},{"side":"b","verdict":"partial","evidence":"speed.inline_css_bytes is 14000: the inline CSS is real but small","factIds":["speed.inline_css_bytes"]}],"outcome":"compromise","ruling":"Add the policy and allow the inline CSS by hash instead of 'unsafe-inline'.","reason":"Both facts hold; a hash keeps the fast first paint and the protection.","tradeoff":"A strict security policy against inlined critical CSS","severity":"medium","fixAssessment":"Adding the policy alone would break the inline CSS; the hash does both."}]}`;
+Answer with one ruling per conflict in exactly this shape. The examples show the shape and tone only, one a compromise and one a refutation; neither outcome is the default, and every detail comes from these conflicts and facts.
+Example 1: {"rulings":[{"conflictId":"conflict.1","positions":[{"side":"a","verdict":"confirmed","evidence":"example.policy_present is false: no security policy is sent","factIds":["example.policy_present"]},{"side":"b","verdict":"partial","evidence":"example.inline_css_bytes is 14000: the inline styles are real but small","factIds":["example.inline_css_bytes"]}],"outcome":"compromise","ruling":"Add the policy and allow the inline styles by a fingerprint (hash) instead of allowing all inline code.","reason":"Both facts hold; the fingerprint keeps the fast first paint and the protection.","tradeoff":"A strict security policy against styles written into the page","severity":"medium","fixAssessment":"Adding the policy alone would break the inline styles; the fingerprint does both."}]}
+Example 2: {"rulings":[{"conflictId":"conflict.1","positions":[{"side":"a","verdict":"confirmed","evidence":"example.word_count is 180: the page has little text","factIds":["example.word_count"]},{"side":"b","verdict":"refuted","evidence":"example.element_count is 600, well under the 1,500 where phones slow down","factIds":["example.element_count"]}],"outcome":"a","ruling":"Add the two short paragraphs about your services; they will not slow the page.","reason":"The page is small, so a little more text costs nothing in speed.","tradeoff":"More words for visitors against a heavier page","severity":"medium","fixAssessment":"Adding the text is enough; no speed work is needed for it."}]}`;
 }
 
-const clip = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT - 3)}...` : s).trim();
+// Long cited facts (sampled paragraphs, the main-text excerpt) in full: the <facts> block shows
+// only their first 300 characters, and they are page text, so they go in <page_evidence>.
+function longFacts(conflicts: Conflict[], facts: Fact[]): string {
+  const cited = new Set(conflicts.flatMap((c) => [...c.a.factIds, ...c.b.factIds]));
+  return facts
+    .filter((f) => cited.has(f.id))
+    .map((f) => ({ id: f.id, text: typeof f.value === "string" ? f.value : JSON.stringify(f.value) }))
+    .filter((x) => x.text.length > 300 && !x.text.startsWith("data:"))
+    .map((x) => `${x.id} (full value): ${x.text}`)
+    .join("\n\n");
+}
+
+const clip = (s: string) => clipSentence(s, MAX_TEXT);
 
 // Lay one AI ruling over the code ruling for the same conflict, keeping only what checks out.
 function merge(base: Ruling, c: Conflict, ai: CriticAnswer["rulings"][number], known: Set<string>): Ruling {
@@ -112,10 +129,12 @@ export const critic: CriticStage = {
   async rule({ conflicts, rebuttals, facts, siteType }, llm) {
     const base = codeRulingsFor(conflicts, facts, rebuttals);
     if (!llm || !conflicts.length) return base;
+    const evidence = longFacts(conflicts, facts);
     const r = await llm.json({
       system: SYSTEM,
       task: task(conflicts, rebuttals, siteType.type),
       facts,
+      ...(evidence ? { evidence } : {}),
       schema: CriticAnswer,
       maxTokens: Math.min(2400, 400 + 260 * conflicts.length),
       tier: "main",

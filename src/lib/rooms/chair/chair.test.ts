@@ -149,8 +149,8 @@ describe("chair, code-only", () => {
       "Every page redirects to HTTPS",
       "The page language is set",
       "Second shield strength",
-      "Shield scored 92 of 100.",
-      "Relevance scored 3 of 3.",
+      "Shield scored 92 of 100 on the checks that ran.",
+      "Relevance scored 3 of 3 on the checks that ran.",
     ]);
     expect(plan.verdict).toBe("strong-foundation");
     expect(plan.summary).toMatch(/^What is working best: Every page redirects to HTTPS\. Nothing measured needs fixing this week\./);
@@ -177,14 +177,52 @@ describe("chair, with the LLM", () => {
     const plan = await chair.plan(input([llms, desc, alt, hsts, crit, font, typeface]), llm);
     expect(llm.calls).toHaveLength(1);
     expect(plan.by).toBe("chair");
-    // Critical first, the fonts pulled up with the typeface that needs them, three in NOW in code order.
-    expect(ids(plan.now)).toEqual(["shield.secret", "speed.fonts", "shield.hsts"]);
-    expect(ids(plan.next)).toEqual(["design-slop.type", "access.alt", "searchability.desc"]);
+    // Critical first, then the chair's own order, the fonts pulled up ahead of the typeface that needs them.
+    expect(ids(plan.now)).toEqual(["shield.secret", "searchability.desc", "speed.fonts"]);
+    expect(ids(plan.next)).toEqual(["design-slop.type", "access.alt", "shield.hsts"]);
     expect(ids(plan.later)).toEqual(["searchability.llms"]);
-    expect(plan.next[2].why).toBe("Improves your search snippet for people comparing clinics.");
-    expect(plan.now[2].why).toMatch(/^Affects every visitor/);
+    expect(plan.now[1].why).toBe("Improves your search snippet for people comparing clinics.");
+    expect(plan.next[2].why).toMatch(/^Affects every visitor/);
     expect(plan.summary).toMatch(/^Your HTTPS setup is solid/);
     expect(plan.verdict).toBe("critical-issues");
+  });
+
+  it("keeps the chair's order, shows it the evidence, and replaces text that names an id", async () => {
+    const quoted = { ...desc, evidence: ["Welcome to our site"] };
+    const llm = fakeLlm(() => ({
+      now: ["access.alt", "shield.hsts"],
+      next: [],
+      later: [],
+      items: [{ findingId: "access.alt", why: "Fix access.alt first.", checkIt: "Ask a friend with a screen reader." }],
+      summary: "First fix access.alt because it blocks screen readers, then shield.hsts. Verdict: needs work.",
+    }));
+    const plan = await chair.plan(input([quoted, alt, hsts]), llm);
+    expect(ids(plan.now)).toEqual(["access.alt", "shield.hsts", "searchability.desc"]);
+    expect(llm.calls[0].evidence).toBe('searchability.desc: "Welcome to our site"');
+    expect(llm.calls[0].task).not.toMatch(/code bucket/);
+    expect(llm.calls[0].task).not.toContain("Welcome to our site"); // page text only in the evidence block
+    expect(plan.now[0].why).not.toContain("access.alt");
+    expect(plan.now[0].checkIt).toBe("Ask a friend with a screen reader.");
+    expect(plan.summary).not.toMatch(/because it blocks screen readers/); // the model's summary named ids, so code's stands
+  });
+
+  it("keeps a code-confirmed finding the critic refuted, one step lower with its doubt", async () => {
+    const measured = { ...hsts, confidence: "confirmed" as const };
+    const refute = ruling("shield.hsts", "searchability.desc", "b", ["refuted", "confirmed"]);
+    refute.positions[0].evidence = "The header is already sent with a one-year max-age";
+    const plan = await chair.plan(input([measured, desc], [refute]));
+    const row = [...plan.now, ...plan.next, ...plan.later].find((i) => i.findingId === "shield.hsts")!;
+    expect(row.severity).toBe("medium");
+    // The doubt quotes the critic's reason (the position's evidence), not the ruling meant for the winner.
+    expect(row.why).toMatch(/The critic doubted this: The header is already sent with a one-year max-age\.$/);
+    expect(row.why).not.toMatch(/Use a hash/);
+    // A chair answer's own why keeps the doubt.
+    const llm = fakeLlm(() => ({ now: ["shield.hsts"], next: ["searchability.desc"], later: [], items: [{ findingId: "shield.hsts", why: "Affects every visitor and blocks safe connections.", checkIt: "Check the headers." }], summary: "" }));
+    const chaired = await chair.plan(input([measured, desc], [refute]), llm);
+    const crow = [...chaired.now, ...chaired.next, ...chaired.later].find((i) => i.findingId === "shield.hsts")!;
+    expect(crow.why).toBe("Affects every visitor and blocks safe connections. The critic doubted this: The header is already sent with a one-year max-age.");
+    const guessed = await chair.plan(input([hsts, desc], [ruling("shield.hsts", "searchability.desc", "b", ["refuted", "confirmed"])]));
+    expect([...guessed.now, ...guessed.next, ...guessed.later].some((i) => i.findingId === "shield.hsts")).toBe(false);
   });
 
   it("falls back to the code plan when the gateway fails", async () => {

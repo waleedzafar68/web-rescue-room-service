@@ -35,6 +35,31 @@ describe("prepass", () => {
     expect(r.counts).toEqual({ raised: 2, merged: 0, dropped: 1, verified: 1 });
   });
 
+  it("merges an add and a change on one target from different rooms into one item; keep and remove stay apart", () => {
+    const r = prepass(
+      [
+        finding({ id: "access.headings", room: "access", target: "headings", action: "change", severity: "high" }),
+        finding({ id: "seo.h1_missing", room: "searchability", target: "headings", action: "add", factIds: ["f.2"] }),
+        finding({ id: "relevance.h1", room: "relevance", target: "headings", action: "add", factIds: ["f.3"] }),
+        finding({ id: "design.keep", room: "design-slop", target: "headings", action: "keep" }),
+      ],
+      facts,
+    );
+    expect(r.findings.map((f) => f.id)).toEqual(["access.headings", "design.keep"]);
+    expect(r.findings[0]).toMatchObject({ severity: "high", mergedFrom: ["access", "searchability", "relevance"], factIds: ["f.1", "f.2", "f.3"] });
+  });
+
+  it("keeps an add and a change apart on a broad target, where they are different repairs", () => {
+    const r = prepass(
+      [
+        finding({ id: "content.generic", room: "content", target: "body_copy", action: "change" }),
+        finding({ id: "coach.you_we", room: "coach", target: "body_copy", action: "add", factIds: ["f.2"] }),
+      ],
+      facts,
+    );
+    expect(r.findings.map((f) => f.id)).toEqual(["content.generic", "coach.you_we"]);
+  });
+
   it("merges the same target and action from two rooms into one higher-confidence item", () => {
     const r = prepass(
       [
@@ -118,6 +143,12 @@ describe("scores and fallbacks", () => {
     const many = enforceNowLimit({ ...plan, now: [...plan.now, ...plan.next] });
     expect(many.now).toHaveLength(3);
     expect(many.next[0].findingId).toBe(plan.next[0].findingId);
+  });
+
+  it("lists a high room score as working only without an open medium-or-worse issue from that room", () => {
+    const result = (room: Finding["room"]) => ({ room, score: 100, outOf: 100, scoreLabel: "x", working: null, findings: [], notes: [], usedLlm: false });
+    const plan = codePlan([finding({ id: "access.headings", room: "access", target: "headings", action: "change", severity: "high" })], [], [result("access"), result("speed")]);
+    expect(plan.working).toEqual(["Speed scored 100 of 100 on the checks that ran."]);
   });
 
   it("code rulings let the more severe side win and quote the table rule", () => {

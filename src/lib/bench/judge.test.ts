@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
+import type { Fact } from "../contracts";
 import { CONFIGS, type ModelId } from "../models";
 import { fixtureRun } from "./fixtures";
-import { blind, buildJudgeItems, judgeAgreement, judgeRequest, qualityByEntry, unblind, type JudgeAnswer, type JudgeVerdict } from "./judge";
+import { blind, buildJudgeItems, JUDGE_SYSTEM, judgeAgreement, judgeRequest, pairedDiff, qualityBreakdown, qualityByEntry, runDelta, unblind, type JudgeAnswer, type JudgeVerdict } from "./judge";
 
 const MODELS: ModelId[] = ["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5", "claude-opus-5-5"];
 // One config per model; each one's text names its model, so the test can see blinding and follow
@@ -95,5 +96,61 @@ describe("scoring", () => {
     expect(a.pearson).toBeGreaterThan(0.5);
     expect(qualityByEntry(verdicts)).toEqual({ "deepseek-opus": 70, deepseek: 45 });
     expect(qualityByEntry(verdicts, "deepseek-v4-pro")).toEqual({ "deepseek-opus": 65, deepseek: 45 });
+  });
+});
+
+describe("rubric 2 (beside rubric 1)", () => {
+  const long = { id: "content.main_text_excerpt", value: `We fix leaks. ${"Opus Plumbing serves Leeds with care. ".repeat(12)}`, source: "html" as const };
+  const withLong = Object.fromEntries(Object.entries(byModel).map(([k, ev]) => [k, ev.map((e) => (e.type === "facts" && e.room === "content" ? { ...e, facts: [long, ...e.facts.slice(1)] } : e))]));
+
+  it("leaves rubric 1 as it was: no honesty, no evidence block, the baseline's system text", () => {
+    for (const item of buildJudgeItems(withLong, "1:gov.uk:1")) {
+      const req = judgeRequest(item);
+      expect(req.system).toBe(JUDGE_SYSTEM);
+      expect(req.task).not.toMatch(/honesty/);
+      expect(req.evidence).toBeUndefined();
+      expect(item.rubric).toBeUndefined();
+    }
+  });
+
+  it("blinds a list fact per string, so tag-like page text in two elements cannot break it", () => {
+    const odd: Fact = { id: "content.odd_list", value: ["<candidate", 5, "x>", "Opus"], source: "html", label: "Odd list" };
+    const ev = Object.fromEntries(Object.entries(byModel).map(([k, es]) => [k, es.map((e) => (e.type === "facts" && e.room === "content" ? { ...e, facts: [odd, ...e.facts] } : e))]));
+    const content = buildJudgeItems(ev, "1:gov.uk:1", 2).find((i) => i.key === "room:content")!;
+    expect(JSON.stringify(judgeRequest(content).facts)).toContain('["<candidate",5,"x>","[model]"]');
+  });
+
+  it("shows the judge long facts in full, room scores and notes, and the plan's working lines, all blinded", () => {
+    const items = buildJudgeItems(withLong, "1:gov.uk:1", 2);
+    const content = items.find((i) => i.key === "room:content")!;
+    const req = judgeRequest(content);
+    expect(req.system).toMatch(/- honesty:/);
+    expect(req.evidence).toContain("content.main_text_excerpt (full value): We fix leaks. [model] Plumbing serves Leeds");
+    expect(JSON.stringify(req.facts)).not.toMatch(/Opus/);
+    expect(content.candidates[0].text).toMatch(/^Score shown to the owner: 70 of 100/);
+    expect(items.find((i) => i.key === "plan")!.candidates[0].text).toMatch(/What's working \(computed in code/);
+    expect(items.find((i) => i.key === "critic")!.candidates[0].text).toMatch(/^Site type the critic was given/);
+    const answer = { scores: content.candidates.map((c) => ({ label: c.label, accuracy: 5, specificity: 5, plainLanguage: 5, prioritisation: 5, honesty: 1, note: "n" })) };
+    const noHonesty = answer.scores.map((x) => Object.fromEntries(Object.entries(x).filter(([k]) => k !== "honesty")));
+    expect(req.schema.safeParse({ scores: noHonesty }).success).toBe(false); // honesty is required
+    expect(unblind(content, answer)[0]).toMatchObject({ overall: 80, scores: { honesty: 1 } });
+  });
+
+  it("keeps rubric 2 out of the baseline's quality, and breaks quality down with a noise band", () => {
+    const v = (item: string, s: Record<string, number>, rubric?: 2, site = "gov.uk"): JudgeVerdict => ({
+      site,
+      repeat: 1,
+      item,
+      judge: "claude-opus-5-5",
+      ...(rubric ? { rubric } : {}),
+      candidates: Object.entries(s).map(([entry, overall]) => ({ entry, overall, scores: { accuracy: 5, specificity: 3, plainLanguage: 1, prioritisation: 1 }, note: "" })),
+    });
+    const verdicts = [v("plan", { a: 80, b: 60 }), v("room:content", { a: 60, b: 50 }), v("plan", { a: 0, b: 0 }, 2)];
+    expect(qualityByEntry(verdicts)).toEqual({ a: 70, b: 55 });
+    expect(qualityByEntry(verdicts, undefined, 2)).toEqual({ a: 0, b: 0 });
+    expect(qualityBreakdown(verdicts, "a", "item")).toEqual({ plan: { mean: 80, n: 1, se: null }, "room:content": { mean: 60, n: 1, se: null } });
+    expect(qualityBreakdown(verdicts, "a", "criterion").accuracy.mean).toBe(100);
+    expect(pairedDiff(verdicts, "a", "b")).toMatchObject({ mean: 15, n: 2, se: 5 });
+    expect(runDelta([v("plan", { a: 70 })], verdicts)).toEqual({ a: { mean: 10, n: 1, se: null } });
   });
 });

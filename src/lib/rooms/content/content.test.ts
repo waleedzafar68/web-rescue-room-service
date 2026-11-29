@@ -164,12 +164,63 @@ describe("content room", () => {
     expect(result.working?.cap?.findingId).not.toBe("content.hard_to_read");
   });
 
+  it("asks for shorter sentences only when they are long, and everyday words otherwise", async () => {
+    const SHORT_HARD = "We know the administrative responsibilities are considerable and necessary. The organisational modernisation of the department is comprehensive and complicated. ";
+    const LONG_HARD = HARD.replace(/\. $/, ", and comprehensive infrastructural modernisation necessitates considerable organisational commitment regarding interdepartmental methodologies. ");
+    const long = await run(page("<title>Modernisation</title>", SHOP_BODY.replace(/<p>We fix[\s\S]*?<\/p>/g, `<p>${LONG_HARD.repeat(2)}</p>`)));
+    const short = await run(page("<title>Modernisation</title>", SHOP_BODY.replace(/<p>We fix[\s\S]*?<\/p>/g, `<p>${SHORT_HARD.repeat(3)}</p>`)));
+    expect(Number(long.f["content.avg_sentence_words"].value)).toBeGreaterThan(20);
+    expect(long.result.findings.find((x) => x.id === "content.hard_to_read")!.recommendation).toMatch(/^Shorten sentences/);
+    const s = short.result.findings.find((x) => x.id === "content.hard_to_read")!;
+    expect(Number(short.f["content.avg_sentence_words"].value)).toBeLessThanOrEqual(20);
+    expect(s.recommendation).toMatch(/already short/);
+    expect(s.recommendation).not.toMatch(/Shorten|Flesch/);
+  });
+
+  it("names only the contact details and owner signals the page shows", async () => {
+    const { result } = await run(SHOP);
+    expect(result.findings.find((x) => x.id === "content.contact_found")?.recommendation).toBe("Keep the phone visible on every page.");
+    const who = result.findings.find((x) => x.id === "content.who_clear");
+    expect(who?.recommendation).toBeDefined();
+    expect(who!.recommendation).not.toMatch(/team/);
+  });
+
+  it("reports a thin page with a model as low coverage, not as a missing model", async () => {
+    const llm = fakeLlm(() => ({ answers: [] }));
+    const { result } = await run(page("<title>Hi</title>", "<main><h1>Hello</h1><p>Short page.</p></main>"), llm);
+    expect(llm.calls).toHaveLength(0);
+    expect(result.degraded).toMatchObject({ reason: "low_coverage", detail: expect.stringMatching(/too little readable text/) });
+  });
+
+  it("keeps a long 'missing' sentence, cut to length, and drops one that carries an address", async () => {
+    const long = `The page never names a finished job, a price, a town it works in or a person a customer would speak to, ${"so a reader cannot tell this firm from any other one nearby. ".repeat(2)}`;
+    const answers = (missing: string) => ({ answers: [{ q: "Q2", verdict: "no", quote: "", missing, factIds: [] }, { q: "Q3", verdict: "no", quote: "", missing: "No examples of past work.", factIds: [] }] });
+    const a = await run(SHOP, fakeLlm(() => answers(long)));
+    expect(a.result.usedLlm).toBe(true);
+    const said = a.result.findings.find((x) => x.id === "content.helpful_gaps")!.recommendation.split("Missing here: ")[1];
+    expect(said).toMatch(/^The page never names a finished job/);
+    expect(said.length).toBeLessThanOrEqual(160 + " No examples of past work.".length);
+    const b = await run(SHOP, fakeLlm(() => answers("See harbour-deals.example.net/offer and www.evil.example for the real prices.")));
+    const rec = b.result.findings.find((x) => x.id === "content.helpful_gaps")!.recommendation;
+    expect(rec).not.toMatch(/harbour-deals|evil/);
+    expect(rec).toMatch(/No examples of past work\./);
+  });
+
+  it("reports all-unknown answers as low coverage, not as a missing model", async () => {
+    const llm = fakeLlm(() => ({ answers: ["Q1", "Q2", "Q3", "Q9"].map((q) => ({ q, verdict: "unknown", quote: "", factIds: [] })) }));
+    const { result } = await run(SHOP, llm);
+    expect(llm.calls).toHaveLength(1);
+    expect(result.usedLlm).toBe(false);
+    expect(result.degraded).toMatchObject({ reason: "low_coverage", detail: expect.stringMatching(/could not tell/) });
+  });
+
   it("uses verbatim LLM answers for reader questions and computes the score in code", async () => {
     const llm = fakeLlm(() => ({
       answers: [
-        { q: "Q2", verdict: "no", quote: "", factIds: [] },
+        { q: "Q2", verdict: "no", quote: "", missing: "The page never names a finished job or a price.", factIds: [] },
         { q: "Q3", verdict: "partly", quote: "Our vans carry the parts most homes need.", factIds: ["content.word_count"] },
-        { q: "Q9", verdict: "no", quote: "", factIds: [] },
+        { q: "Q9", verdict: "no", quote: "We clean up when the job is done.", factIds: [] },
+        { q: "Q1", verdict: "no", quote: "", factIds: [] }, // a "no" with neither a quote nor what is missing: ignored
         { q: "Q5", verdict: "no", quote: "", factIds: [] }, // code-only question: ignored
       ],
     }));
@@ -179,6 +230,10 @@ describe("content room", () => {
     expect(llm.calls[0].evidence).toContain("We fix leaks fast.");
     expect(result.usedLlm).toBe(true);
     expect(result.findings.find((x) => x.id === "content.helpful_gaps")?.severity).toBe("medium");
+    const gaps = result.findings.find((x) => x.id === "content.helpful_gaps")!;
+    expect(gaps.recommendation).toMatch(/Missing here: The page never names a finished job or a price\./);
+    expect(gaps.recommendation).not.toMatch(/Google's questions/);
+    expect(gaps.evidence).toEqual(["We clean up when the job is done."]);
     expect(result.findings.map((x) => x.id)).toContain("content.who_clear");
     expect(result.score).toBeLessThan(codeOnly.result.score!);
   });

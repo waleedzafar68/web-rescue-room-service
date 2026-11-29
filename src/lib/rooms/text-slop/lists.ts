@@ -173,3 +173,6 @@ export const AI_ALT_TEXT_RE = /\b(?:ai[- ]generated|generated (?:by|with|using) 
 export const AI_SOURCE_TYPES = /(?:trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia|compositeSynthetic)$/;
 export const GENERATOR_TOOLS =
   /\b(?:dall-?e|midjourney|stable diffusion|firefly|imagen|gpt-?image|gpt-?4o|chatgpt|openai|gemini|ideogram|leonardo|flux|sora|bing image creator|copilot designer)\b/i;
+
+// A long paragraph counts as repeated when it is on this many sampled pages (or all of them, if fewer).
+export const REPEAT_MIN_PAGES = 3;

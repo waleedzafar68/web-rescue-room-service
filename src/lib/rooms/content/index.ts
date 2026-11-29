@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore } from "@/lib/score";
-import { ADDRESSES_AGENTS, shareIn, wordCount } from "../relevance/terms";
+import { ADDRESSES_AGENTS, LINK_LIKE, shareIn, wordCount } from "../relevance/terms";
 import { CHECKLIST_METHOD, QUESTIONS, scoreChecklist, type Answer, type Judged, type QuestionId } from "./checklist";
 import {
   byline,
@@ -126,19 +126,33 @@ export const room: Room = {
 
     // One optional LLM call for the questions code cannot settle.
     let usedLlm = false;
-    let llmDetail = "No AI model was available, so questions only a reader can judge were not answered.";
+    const gapsSaid = new Map<QuestionId, string>(); // the model's plain sentence on what is missing
+    // Too little text is the page's limit, not the model's: it is reported as low coverage.
+    const thin = !!llm && !jsShell && words < 50;
+    let allUnknown = false; // the model answered "unknown" to every question: the page's limit too
+    let llmDetail = thin
+      ? "The page has too little readable text for a fair AI reading, so questions only a reader can judge were not answered."
+      : "No AI model was available, so questions only a reader can judge were not answered.";
     if (llm && !jsShell && words >= 50) {
       const r = await askLlm(llm, facts, excerpt, siteType);
       if (r.ok) {
+        const asked = r.data.answers.filter((a) => QUESTIONS.find((x) => x.id === a.q)?.llm);
+        allUnknown = asked.length > 0 && asked.every((a) => a.verdict === "unknown");
         for (const a of r.data.answers) {
           const q = QUESTIONS.find((x) => x.id === a.q);
           const quote = a.quote.trim();
           const quoteOk = quote !== "" && isVerbatim(quote, excerpt) && !ADDRESSES_AGENTS.test(quote);
-          if (!q?.llm || (a.verdict !== "no" && !quoteOk)) continue;
+          const missing = a.missing.trim();
+          // "unknown" leaves the question unanswered; a "no" must show the gap (a quote) or name it.
+          if (!q?.llm || a.verdict === "unknown" || (a.verdict !== "no" && !quoteOk) || (a.verdict === "no" && !quoteOk && !missing)) continue;
           judged[q.id] = { answer: a.verdict, by: "llm", factIds: have("content.main_text_excerpt", ...a.factIds), quote: quoteOk ? quote : undefined };
+          if (missing && a.verdict !== "yes" && !ADDRESSES_AGENTS.test(missing) && !LINK_LIKE.test(missing)) gapsSaid.set(q.id, missing);
           usedLlm = true;
         }
-        if (!usedLlm) llmDetail = "The AI answers quoted text that is not on the page, so they were set aside.";
+        if (!usedLlm)
+          llmDetail = allUnknown
+            ? "The AI could not tell from this page's text, so questions only a reader can judge were not answered."
+            : "The AI answers quoted text that is not on the page, so they were set aside.";
       } else llmDetail = r.detail;
     }
 
@@ -187,7 +201,14 @@ export const room: Room = {
         action: "keep",
         effort: "hours",
         impact: "low",
-        recommendation: "Keep the About page and names visible.",
+        // Only the signals the page shows: a missing team page is not "names visible".
+        recommendation: `Keep ${joinAnd(
+          [
+            val("content.byline") || val("content.publisher") || val("content.copyright_owner") ? "the business or author name" : "",
+            val("content.link_about") ? "the About link" : "",
+            val("content.link_team") ? "the team page link" : "",
+          ].filter(Boolean),
+        )} visible.`,
       });
     if (!jsShell && type === "publisher-media-blog" && val("content.is_home_page") === false && !val("content.byline"))
       add({
@@ -229,7 +250,7 @@ export const room: Room = {
         action: "keep",
         effort: "hours",
         impact: "low",
-        recommendation: "Keep the phone or email visible on every page.",
+        recommendation: `Keep the ${joinAnd(list("content.contact_details").map((d) => d.replace(/ link$/, "")))} visible on every page.`,
       });
     const missingPolicies = [val("content.link_privacy") !== true && "privacy policy", val("content.link_terms") !== true && "terms"].filter(Boolean);
     if (!jsShell && missingPolicies.length)
@@ -277,7 +298,8 @@ export const room: Room = {
         action: "add",
         effort: "multi-day",
         impact: "high",
-        recommendation: `Add what only you can say: real examples, numbers, photos and named people. Google's questions answered "no": ${gaps.map((q) => QUESTIONS.find((x) => x.id === q)!.text).join(" ")}`,
+        recommendation: `Add what only you can say: real examples, numbers, photos and named people.${gaps.some((q) => gapsSaid.has(q)) ? ` Missing here: ${gaps.flatMap((q) => (gapsSaid.has(q) ? [cut(gapsSaid.get(q)!, 160)] : [])).join(" ")}` : ""}`,
+        evidence: gaps.flatMap((q) => (j[q].quote ? [cut(j[q].quote!, 200)] : [])).slice(0, 3),
       });
     else if (j.Q2.answer === "yes" && j.Q3.answer === "yes")
       add({
@@ -324,7 +346,11 @@ export const room: Room = {
         action: "change",
         effort: "half-day",
         impact: "medium",
-        recommendation: `Shorten sentences to 15 to 20 words (now ${val("content.avg_sentence_words")} on average) and use everyday words; aim for a Flesch score of 60 to 70.`,
+        // Short sentences already: the difficulty is the words, so "shorten" would be backwards.
+        recommendation:
+          Number(val("content.avg_sentence_words") ?? 0) > 20
+            ? `Shorten sentences to 15 to 20 words (now ${val("content.avg_sentence_words")} on average) and use everyday words.`
+            : `Your sentences are already short (${val("content.avg_sentence_words")} words on average), so the difficulty comes from long or specialist words: swap them for everyday ones where you can, such as "use" for "utilise".`,
       });
 
     // Word floor by page type (claude-seo quality gates, MIT): advisory only.
@@ -386,7 +412,7 @@ export const room: Room = {
         ? { reason: "low_coverage", detail: "The server HTML has almost no text, so the content could not be judged." }
         : usedLlm
           ? undefined
-          : { reason: "llm_unavailable", detail: llmDetail },
+          : { reason: thin || (allUnknown && !usedLlm) ? "low_coverage" : "llm_unavailable", detail: llmDetail },
       usedLlm,
     };
   },
@@ -397,8 +423,9 @@ const ContentAnswers = z.object({
     .array(
       z.object({
         q: z.string(),
-        verdict: z.enum(["yes", "partly", "no"]),
+        verdict: z.enum(["yes", "partly", "no", "unknown"]),
         quote: z.string().default(""),
+        missing: z.string().default(""), // cut to 160 where used, so a long sentence does not void the answer
         factIds: z.array(z.string()).default([]),
       }),
     )
@@ -410,13 +437,15 @@ function askLlm(llm: LlmClient, facts: Fact[], excerpt: string, siteType: SiteTy
   return llm.json({
     system: `You are the Content room. Answer Google's helpful-content self-assessment questions about one page, each with yes, partly or no.
 The site type is "${siteType?.type ?? "other"}"; judge depth relative to what that kind of page needs, never by word count alone.
-For yes or partly, quote the exact words from the page that show it. For no, quote the closest passage if one exists, otherwise leave the quote empty.
+For yes or partly, quote the exact words from the page that show it. For no or partly, quote the passage that shows the gap and say in "missing" what a reader would expect here and does not get, in one plain sentence about this page. If the excerpt is too short to tell, answer unknown.
 Generic phrasing, no original insight and no author attribution are reasons for no. Never say whether a person or a tool wrote the text.`,
-    task: `Questions:\n${asked.map((q) => `${q.id}: ${q.text}`).join("\n")}\n\nAnswer with {"answers":[{"q":"Q1","verdict":"yes|partly|no","quote":"exact words from the page","factIds":["content.firsthand_terms"]}]}, one entry per question.
-Example: {"answers":[{"q":"Q2","verdict":"partly","quote":"We surveyed 40 local customers","factIds":["content.main_text_excerpt"]}]}`,
+    task: `Questions:\n${asked.map((q) => `${q.id}: ${q.text}`).join("\n")}\n\nAnswer with {"answers":[{"q":"Q1","verdict":"yes|partly|no|unknown","quote":"exact words from the page","missing":"what is missing, or empty","factIds":["content.firsthand_terms"]}]}, one entry per question.
+The example shows the shape only; take every detail from this page. Example: {"answers":[{"q":"Q2","verdict":"partly","quote":"We surveyed 40 local customers","missing":"The page never says what the survey found.","factIds":["content.main_text_excerpt"]}]}`,
     facts: facts.filter((f) => f.id !== "content.main_text_excerpt"),
     evidence: excerpt,
     schema: ContentAnswers,
     maxTokens: 800,
   });
 }
+
+const joinAnd = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);

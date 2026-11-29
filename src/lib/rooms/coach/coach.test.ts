@@ -276,6 +276,22 @@ describe("coach phrasing call", () => {
     expect(phraseIsValid({ ...ok, change: "Harness the power of your headline." }, text, new Set())).toBe(false);
     expect(phraseIsValid({ ...ok, change: 'Calendly says "Book a meeting in seconds".' }, text, new Set())).toBe(false);
     expect(phraseIsValid({ ...ok, change: 'Calendly says "No credit card required".' }, text, new Set(), "No credit card required")).toBe(true);
+    // A bracket never hides a number, and the line to paste is never an exemplar's own line.
+    expect(phraseIsValid({ ...ok, change: "List [5] or more clients." }, text, new Set())).toBe(false);
+    expect(phraseIsValid({ ...ok, change: "Name [client name] in the first line." }, text, new Set())).toBe(true);
+    expect(phraseIsValid({ ...ok, wording: "No credit card required" }, text, new Set(), "No credit card required", "No credit card required")).toBe(false);
+  });
+
+  it("leaves headline patterns unknown on a page with no headline, instead of failing them again", () => {
+    for (const id of ["saas.h1_length"]) expect(runCheck(check(id), facts({ "coach.h1": null })).result).toBe("unknown");
+    const generic = GENERIC_CHECKS.find((c) => c.id === "generic.headline_not_generic")!;
+    expect(runCheck(generic, facts({ "coach.h1": null })).result).toBe("unknown");
+  });
+
+  it("flags a count that rests on fewer checks than were left out as low coverage", async () => {
+    const { result } = await run(page("<p>Hello there.</p>", "<title>Tasklyn</title>"));
+    expect(result.degraded).toMatchObject({ reason: "low_coverage", detail: expect.stringMatching(/^\d+ of \d+ checks could not run/) });
+    expect((await run(STRONG)).result.degraded?.reason).not.toBe("low_coverage");
   });
 
   it("is not steered by page text that addresses the agents", async () => {

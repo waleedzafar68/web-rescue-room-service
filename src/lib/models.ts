@@ -184,13 +184,14 @@ function attemptUsd(model: ModelId, inputTokens: number, maxTokens: number): num
 }
 
 // The second attempt a server-side refusal fallback bills, at the dearest fallback model's price.
-const fallbackUsd = (model: ModelId, inputTokens: number, maxTokens: number): number =>
-  MODELS[model].serverFallback ? (inputTokens * DEAREST.input + maxTokens * DEAREST.output) / 1_000_000 : 0;
+const fallbackUsd = (model: ModelId, inputTokens: number, maxTokens: number, fallback = MODELS[model].serverFallback): number =>
+  fallback ? (inputTokens * DEAREST.input + maxTokens * DEAREST.output) / 1_000_000 : 0;
 
 // The most one call can cost. A server-side refusal fallback bills the declined attempt and then a
 // second attempt at the fallback model's (possibly dearer) price, so that attempt is counted too.
-export function worstCallUsd(model: ModelId, inputTokens: number, maxTokens: number): number {
-  return attemptUsd(model, inputTokens, maxTokens) + fallbackUsd(model, inputTokens, maxTokens);
+// fallback false: the request asks for no fallback (the benchmark judge), so none is billed.
+export function worstCallUsd(model: ModelId, inputTokens: number, maxTokens: number, fallback = MODELS[model].serverFallback): number {
+  return attemptUsd(model, inputTokens, maxTokens) + fallbackUsd(model, inputTokens, maxTokens, fallback);
 }
 
 // Assumptions behind a run's worst case. Measured on 2026-11-29 (three public sites, code-only):
@@ -258,7 +259,7 @@ export interface ModelConfig {
   profile: ModelProfile;
 }
 
-// Five, so one comparison can run every config in CONFIGS; compare_max_models may lower it.
+// Six, so one comparison can run every config in CONFIGS; compare_max_models may lower it.
 export const MAX_COMPARE_ENTRIES = 6;
 
 export const CONFIG_IDS = ["all-opus", "opus-sonnet", "competition", "deepseek", "deepseek-opus", "fable-opus"] as const;

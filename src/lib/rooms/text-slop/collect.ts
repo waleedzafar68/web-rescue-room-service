@@ -22,6 +22,7 @@ import {
   MUSTACHE_TOKEN,
   PLACEHOLDER_EXACT,
   PLACEHOLDER_PHRASES,
+  REPEAT_MIN_PAGES,
   STOCK_PHRASES,
   THEME_CREDITS,
 } from "./lists";
@@ -428,7 +429,7 @@ async function sitemapFacts(ctx: PageContext, add: Add): Promise<void> {
   fetched.forEach((f, i) => {
     for (const line of f.text.split("\n")) if (words(line).length >= 30) where.set(line, (where.get(line) ?? new Set()).add(i));
   });
-  const need = Math.min(3, fetched.length);
+  const need = Math.min(REPEAT_MIN_PAGES, fetched.length);
   const repeated = fetched.length >= 2 ? [...where.entries()].filter(([, s]) => s.size >= need).map(([line]) => line) : [];
   add("repeated_paragraphs", repeated.length, "linked-page", `Long paragraphs repeated word for word on ${need} or more sampled pages`, repeated[0]?.slice(0, 200));
 }

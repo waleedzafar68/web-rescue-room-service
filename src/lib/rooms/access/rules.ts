@@ -4,33 +4,70 @@ import type { Confidence, Effort, Impact, Severity, Target } from "@/lib/contrac
 
 // Severity by issue, adapted from addyosmani/web-quality-skills skills/accessibility/SKILL.md, MIT:
 // critical for missing form labels, missing alt text and insufficient contrast; serious (high)
-// for missing page language, heading structure, non-descriptive link text, auto-playing media and
-// skip links; moderate (medium) for ARIA and landmark regions.
+// for missing page language, a missing H1, non-descriptive link text, auto-playing media and
+// skip links; moderate (medium) for skipped or empty headings, ARIA and landmark regions.
 // Lighthouse accessibility audit id -> target and severity. Unlisted audits fall back by
-// Lighthouse group (GROUP_TARGETS).
-export const LH_AUDITS: Record<string, { target: Target; severity: Severity }> = {
+// Lighthouse group (GROUP_TARGETS). title and recommendation replace the target's ADVICE wording
+// where that wording would describe a different problem (a link-name mismatch is not a missing
+// form label, a skipped heading level is not a missing H1).
+export const LH_AUDITS: Record<string, { target: Target; severity: Severity; title?: string; recommendation?: string }> = {
   "color-contrast": { target: "colour_contrast", severity: "critical" },
-  "link-in-text-block": { target: "colour_contrast", severity: "medium" },
+  "link-in-text-block": {
+    target: "colour_contrast",
+    severity: "medium",
+    title: "Links inside text stand out by colour alone",
+    recommendation: "Underline links inside paragraphs (or make them bold), so people who cannot tell the colours apart can still find them.",
+  },
   "image-alt": { target: "image_alt", severity: "critical" },
   "input-image-alt": { target: "image_alt", severity: "critical" },
   "role-img-alt": { target: "image_alt", severity: "critical" },
   "object-alt": { target: "image_alt", severity: "high" },
   "svg-img-alt": { target: "image_alt", severity: "high" },
-  "image-redundant-alt": { target: "image_alt", severity: "low" },
+  "image-redundant-alt": {
+    target: "image_alt",
+    severity: "low",
+    title: "Some image descriptions just repeat the text next to them",
+    recommendation: "Describe what the image shows, or use alt=\"\" when the text beside it already says the same thing.",
+  },
   label: { target: "form_labels", severity: "critical" },
   "select-name": { target: "form_labels", severity: "critical" },
-  "form-field-multiple-labels": { target: "form_labels", severity: "medium" },
-  "label-content-name-mismatch": { target: "form_labels", severity: "medium" },
+  "form-field-multiple-labels": {
+    target: "form_labels",
+    severity: "medium",
+    title: "A form field has more than one label",
+    recommendation: "Give each form field exactly one label, so a screen reader announces one clear name.",
+  },
+  "label-content-name-mismatch": {
+    target: "button_names",
+    severity: "low",
+    title: "A link or button's hidden name does not match the words shown on it",
+    recommendation: "Start the aria-label with the exact words shown on the link or button, so people using voice control can say what they see.",
+  },
   "button-name": { target: "button_names", severity: "high" },
   "link-name": { target: "button_names", severity: "high" },
   "input-button-name": { target: "button_names", severity: "high" },
-  "frame-title": { target: "button_names", severity: "medium" },
+  "frame-title": {
+    target: "button_names",
+    severity: "medium",
+    title: "An embedded frame (a map, video or form) has no title",
+    recommendation: "Add a title attribute to each iframe that says what it contains, such as title=\"Map of our shop\".",
+  },
   "html-has-lang": { target: "html_lang", severity: "high" },
   "html-lang-valid": { target: "html_lang", severity: "high" },
   "html-xml-lang-mismatch": { target: "html_lang", severity: "medium" },
   "valid-lang": { target: "html_lang", severity: "medium" },
-  "heading-order": { target: "headings", severity: "high" },
-  "empty-heading": { target: "headings", severity: "medium" },
+  "heading-order": {
+    target: "headings",
+    severity: "medium",
+    title: "Headings skip levels",
+    recommendation: "Keep headings in order: an H2 under the H1, an H3 under an H2, without skipping a level; change the heading level, not just its size.",
+  },
+  "empty-heading": {
+    target: "headings",
+    severity: "medium",
+    title: "A heading on the page is empty",
+    recommendation: "Put words in every heading, or remove heading tags that only hold spacing or an icon.",
+  },
   bypass: { target: "landmarks", severity: "high" },
   "skip-link": { target: "landmarks", severity: "high" },
   "landmark-one-main": { target: "landmarks", severity: "medium" },
@@ -38,9 +75,19 @@ export const LH_AUDITS: Record<string, { target: Target; severity: Severity }> =
   "meta-refresh": { target: "meta_refresh", severity: "high" },
   tabindex: { target: "keyboard_access", severity: "medium" },
   accesskeys: { target: "keyboard_access", severity: "low" },
-  "target-size": { target: "keyboard_access", severity: "medium" },
+  "target-size": {
+    target: "keyboard_access",
+    severity: "medium",
+    title: "Some buttons or links are too small or too close together to tap",
+    recommendation: "Make tap targets at least 24 by 24 pixels, or leave more space between them.",
+  },
   "video-caption": { target: "media_autoplay", severity: "high" },
-  "identical-links-same-purpose": { target: "link_text", severity: "low" },
+  "identical-links-same-purpose": {
+    target: "link_text",
+    severity: "low",
+    title: "Links with the same words go to different places",
+    recommendation: "Give links that go to different pages different words, so visitors know where each one leads.",
+  },
 };
 
 // shortcut: group fallback for audits not listed above; list an audit explicitly if its
@@ -191,7 +238,19 @@ export function grade(score: number): string {
 export const GENERIC_LINK_TEXT = /^(click here|here|read more|more|learn more)$/i;
 
 export const COVERAGE_NOTE =
-  "Catches the most common machine-detectable failures only. Automated tests found 57% of issues by volume but covered 16 of 50 WCAG 2.1 AA criteria (Deque); no detected errors does not mean a page is accessible (WebAIM).";
+  "Automated checks catch the most common problems only: in published studies they found just over half of all issues by volume but could test only about a third of the accessibility rules (Deque), so a clean result does not mean the page works for everyone (WebAIM).";
+
+// What a passive scan cannot test, said as an advisory finding so the room card and the reader see it
+// (general WCAG practice; never page-specific). Shown whatever the score, never scored.
+export const NOT_TESTED = {
+  title: "Not tested here: keyboard use, focus, menus and sliders, and pop-up content",
+  recommendation:
+    "No automated scan can check that every link and button works with a keyboard in a sensible order with a visible focus outline, that custom controls such as menus, tabs, sliders and carousels announce their names and state, that content appearing on hover or focus can be reached and dismissed, or that moving content can be paused. Try it once: put the mouse away and press Tab through the whole page; every control should light up in turn and work with Enter.",
+};
+export const THIN_HTML = {
+  psiOk: "This page's HTML is almost empty until its scripts run, so the heading and main-landmark checks on it were skipped; Google's test, which loads the page in a browser, still stands.",
+  psiDown: "This page's HTML is almost empty until its scripts run, so the heading and main-landmark checks on it were skipped, and with Google's test unavailable too no accessibility score is shown.",
+};
 // accessibility-agents, MIT.
 export const CONFORMANCE_NOTE =
   "A score is not a conformance claim: only a finding-free review against every criterion at the target level supports \"conforms\".";

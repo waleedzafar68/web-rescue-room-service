@@ -65,14 +65,15 @@ const SHARED: Record<string, Shared> = {
         ids.push("coach.h2_first");
       }
     }
-    if (!h1) return { result: "fail", you: "Your page has no main headline in its HTML.", vars: { n: "0", state: "missing", h1: "" }, factIds: ids };
+    // No headline in the HTML is reported by Access and Searchability; here it is unknown, not a second failure.
+    if (!h1) return { result: "unknown", you: "Your page has no main headline in its HTML.", vars: { n: "0", state: "missing", h1: "" }, factIds: ids };
     const n = wordCount(h1);
     const ok = n >= Number(p.min) && n <= Number(p.max);
     return { result: ok ? "pass" : "fail", you: `Your headline "${quoteOf(h1)}" is ${n} words.`, vars: { n: String(n), h1: quoteOf(h1, 80), state: `${n} words long` }, factIds: ids, span: h1 };
   },
   headline_not_generic(_p, f) {
     const h1 = str(f.get("coach.h1"));
-    if (!h1) return { result: "fail", you: "Your page has no main headline in its HTML.", vars: { h1: "(none)" }, factIds: ["coach.h1"] };
+    if (!h1) return { result: "unknown", you: "Your page has no main headline in its HTML.", vars: { h1: "(none)" }, factIds: ["coach.h1"] };
     const generic = headlineIsGeneric(h1, list(f.get("coach.brand_names")));
     return { result: generic ? "fail" : "pass", you: `Your headline reads "${quoteOf(h1)}".`, vars: { h1: quoteOf(h1, 80) }, factIds: ["coach.h1", "coach.brand_names"], span: h1 };
   },
