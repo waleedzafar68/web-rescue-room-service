@@ -17,7 +17,7 @@ async function request(path: string): Promise<Request> {
   return new Request(new URL(path, "http://admin.invalid"), { headers: new Headers(await headers()) });
 }
 
-// Pages: a denied visitor (signed out, not an admin, no two-factor) gets the plain 404 page, which
+// Pages: a denied visitor (signed out, not an admin, no Access second factor) gets the plain 404 page, which
 // says nothing about the dashboard. It streams inside Suspense, so its HTTP status is 200 (with
 // noindex): the status cannot hide what the public repo and proxy.ts's /admin redirect already show.
 export async function adminPage(path: string): Promise<Admitted> {

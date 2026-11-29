@@ -20,7 +20,7 @@ export type MeUsage = Omit<MyUsage, "recentRuns" | "models"> & { remaining: Rema
 
 // GET /api/me (200). usage is null when the database cannot be read; `unavailable` then says so.
 export interface Me {
-  admin: boolean; // allow-listed admin; the dashboard itself still checks two-factor
+  admin: boolean; // allow-listed admin; the dashboard itself still checks the Access second factor
   usage: MeUsage | null;
   unavailable: string | null;
 }

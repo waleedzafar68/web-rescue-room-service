@@ -51,53 +51,55 @@ describe("requireAdmin", () => {
 
   const denials = async () => t.db`select actor_id, after, ip_hash, request_id from audit_log where action = 'admin.denied' order by id`;
 
-  it("passes an allow-listed user with two-factor on, and checks two-factor with Clerk each time", async () => {
+  const passed = (email: string) => async () => ({ ok: true as const, email });
+  const failed = (reason: "missing" | "invalid" | "not_configured" | "unverified") => async () => ({ ok: false as const, reason });
+
+  it("passes an allow-listed user whose request carries a valid Access token for an admin email", async () => {
     vi.stubEnv("DEV_AUTH_USER", "");
     vi.stubEnv("ADMIN_USER_IDS", " user_other , user_admin ");
-    const dir = directory([{ id: "user_admin", twoFactorEnabled: true }]);
-    const deps = { db: t.db, directory: dir, clerkUserId: async () => "user_admin", sessionSecondFactor: async () => true };
+    vi.stubEnv("ADMIN_EMAILS", "Owner@Example.com");
+    const deps = { db: t.db, directory: directory([]), clerkUserId: async () => "user_admin", access: passed("owner@example.com") };
     expect(await requireAdmin(req(), deps)).toMatchObject({ ok: true, user: { id: "user_admin" }, actor: { type: "admin", id: "user_admin" } });
-    await requireAdmin(req(), deps);
-    expect(dir.getUser.mock.calls.filter(([id]) => id === "user_admin").length).toBeGreaterThanOrEqual(2);
   });
 
-  it("denies and audit-logs a user outside the allow-list, and one without two-factor", async () => {
+  it("denies and audit-logs a user outside the allow-list, one without Access, and an Access email not on the list", async () => {
     vi.stubEnv("DEV_AUTH_USER", "");
-    vi.stubEnv("ADMIN_USER_IDS", "user_admin,user_no_mfa");
-    const dir = directory([
-      { id: "user_admin", twoFactorEnabled: true },
-      { id: "user_no_mfa", twoFactorEnabled: false },
-      { id: "user_plain", twoFactorEnabled: true },
-    ]);
-    expect(await requireAdmin(req(), { db: t.db, directory: dir, clerkUserId: async () => "user_plain" })).toMatchObject({ ok: false, status: 403, reason: "not_admin" });
-    expect(await requireAdmin(req(), { db: t.db, directory: dir, clerkUserId: async () => "user_no_mfa" })).toMatchObject({ ok: false, status: 403, reason: "mfa_required" });
-    const failing = { ...dir, getUser: vi.fn(async () => Promise.reject(new Error("clerk down"))) };
-    expect(await requireAdmin(req(), { db: t.db, directory: failing, clerkUserId: async () => "user_admin" })).toMatchObject({ ok: false, reason: "mfa_unverified" });
-    expect(await requireAdmin(req(), { db: t.db, directory: null, clerkUserId: async () => "user_admin" })).toMatchObject({ ok: false, reason: "mfa_required" }); // no Clerk: cannot verify
+    vi.stubEnv("ADMIN_USER_IDS", "user_admin");
+    vi.stubEnv("ADMIN_EMAILS", "owner@example.com");
+    const base = { db: t.db, directory: directory([]) };
+    // Not on the id allow-list: Access is never consulted.
+    const access = vi.fn(passed("owner@example.com"));
+    expect(await requireAdmin(req(), { ...base, clerkUserId: async () => "user_plain", access })).toMatchObject({ ok: false, status: 403, reason: "not_admin" });
+    expect(access).not.toHaveBeenCalled();
+    const admin = { ...base, clerkUserId: async () => "user_admin" };
+    expect(await requireAdmin(req(), { ...admin, access: failed("missing") })).toMatchObject({ ok: false, status: 403, reason: "mfa_required" });
+    expect(await requireAdmin(req(), { ...admin, access: failed("unverified") })).toMatchObject({ ok: false, reason: "mfa_unverified" });
+    expect(await requireAdmin(req(), { ...admin, access: passed("stranger@example.com") })).toMatchObject({ ok: false, reason: "not_admin" });
 
     const rows = await denials();
     expect(rows.map((r) => [r.actor_id, r.after.reason])).toEqual([
       ["user_plain", "not_admin"],
-      ["user_no_mfa", "mfa_required"],
-      ["user_admin", "mfa_unverified"],
       ["user_admin", "mfa_required"],
+      ["user_admin", "mfa_unverified"],
+      ["user_admin", "not_admin"],
     ]);
     expect(rows[0].after.path).toBe("/api/admin/users");
     // Repeating a denial within the hour adds no row: any signed-up user could otherwise grow the log.
-    for (let i = 0; i < 5; i++) await requireAdmin(req(), { db: t.db, directory: dir, clerkUserId: async () => "user_plain" });
+    for (let i = 0; i < 5; i++) await requireAdmin(req(), { ...base, clerkUserId: async () => "user_plain", access });
     expect((await denials()).length).toBe(rows.length);
     expect(rows[0].ip_hash).toMatch(/^[0-9a-f]{32}$/);
     expect(JSON.stringify(rows)).not.toContain("203.0.113.7");
   });
 
-  it("denies a session that did not pass a second factor, even with two-factor on for the account", async () => {
+  it("has no switch to drop the second factor: without Access configured nobody gets in", async () => {
     vi.stubEnv("DEV_AUTH_USER", "");
-    vi.stubEnv("ADMIN_USER_IDS", "user_old_session");
-    const dir = directory([{ id: "user_old_session", twoFactorEnabled: true }]);
-    const deps = { db: t.db, directory: dir, clerkUserId: async () => "user_old_session" };
-    expect(await requireAdmin(req(), { ...deps, sessionSecondFactor: async () => false })).toMatchObject({ ok: false, status: 403, reason: "mfa_session" });
-    expect(await requireAdmin(req(), deps)).toMatchObject({ ok: false, reason: "mfa_session" }); // no Clerk session: not verified
-    expect(await requireAdmin(req(), { ...deps, sessionSecondFactor: async () => true })).toMatchObject({ ok: true });
+    vi.stubEnv("ADMIN_USER_IDS", "user_admin");
+    vi.stubEnv("ADMIN_EMAILS", "owner@example.com");
+    vi.stubEnv("ADMIN_REQUIRE_MFA", "false"); // the old switch does nothing
+    vi.stubEnv("CF_ACCESS_TEAM_DOMAIN", "");
+    vi.stubEnv("CF_ACCESS_AUD", "");
+    const deps = { db: t.db, directory: directory([]), clerkUserId: async () => "user_admin" };
+    expect(await requireAdmin(req(), deps)).toMatchObject({ ok: false, reason: "mfa_required" });
   });
 
   it("records Railway's request id and client address, not ones the client sent", () => {
@@ -109,17 +111,6 @@ describe("requireAdmin", () => {
       requestId: "rw-1",
       ipHash: forged.ipHash,
     });
-  });
-
-  it("drops the two-factor rule only when ADMIN_REQUIRE_MFA is false", async () => {
-    vi.stubEnv("DEV_AUTH_USER", "");
-    vi.stubEnv("ADMIN_USER_IDS", "user_no_mfa");
-    const dir = directory([{ id: "user_no_mfa", twoFactorEnabled: false }]);
-    const deps = { db: t.db, directory: dir, clerkUserId: async () => "user_no_mfa" };
-    vi.stubEnv("ADMIN_REQUIRE_MFA", "no");
-    expect(await requireAdmin(req(), deps)).toMatchObject({ ok: false, reason: "mfa_required" });
-    vi.stubEnv("ADMIN_REQUIRE_MFA", "false");
-    expect(await requireAdmin(req(), deps)).toMatchObject({ ok: true });
   });
 
   it("answers 401 to a signed-out request without writing a row", async () => {

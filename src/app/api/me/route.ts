@@ -13,7 +13,7 @@ import { getDb } from "@/lib/db";
 const HEADERS = { "cache-control": "no-store" };
 
 // Allow-listed only, with no Clerk call and no audit row: requireAdmin() logs denials and calls
-// Clerk, which a header fetch on every page should not. The dashboard runs requireAdmin() itself, two-factor included.
+// Clerk, which a header fetch on every page should not. The dashboard runs requireAdmin() itself, the Access second factor included.
 function adminListed(user: { id: string; dev?: true }): boolean {
   if (user.dev && process.env.DEV_ADMIN?.trim() === "1") return true;
   return (process.env.ADMIN_USER_IDS ?? "").split(",").some((s) => s.trim() === user.id);

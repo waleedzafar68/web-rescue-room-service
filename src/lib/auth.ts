@@ -2,10 +2,12 @@
 // comparison needs a signed-in user, because each one spends the owner's provider credits; the
 // recorded example stays public. Sign-in is Clerk: getUser reads the session with auth() inside the
 // route handler or server component, never from proxy.ts alone. Admin access is an env allow-list
-// plus two-factor, checked here on every admin request.
+// plus a second factor from Cloudflare Access (src/lib/cf-access.ts), checked here on every admin
+// request.
 
 import "server-only";
 import { actorFor, writeAudit, type Actor } from "./audit-log";
+import { verifyAccess, type AccessResult } from "./cf-access";
 import { clerkConfigured, clerkDirectory, type UserDirectory } from "./clerk";
 import { getDb, type Db } from "./db";
 import { touchUser } from "./ledger";
@@ -23,7 +25,7 @@ export interface AuthDeps {
   db?: Db | null;
   directory?: UserDirectory | null;
   clerkUserId?: () => Promise<string | null>;
-  sessionSecondFactor?: () => Promise<boolean>;
+  access?: (req?: Request) => Promise<AccessResult>;
 }
 
 const devOrTest = () => process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test";
@@ -40,15 +42,6 @@ async function clerkUserId(): Promise<string | null> {
   if (!clerkConfigured()) return null;
   const { auth } = await import("@clerk/nextjs/server");
   return (await auth()).userId ?? null;
-}
-
-// Whether the current session passed a second factor. Clerk's factorVerificationAge is minutes since
-// each factor was verified, -1 for one never verified in this session: a session from before the
-// user turned two-factor on, or one that skipped it, has -1.
-async function sessionSecondFactor(): Promise<boolean> {
-  if (!clerkConfigured()) return false;
-  const { auth } = await import("@clerk/nextjs/server");
-  return ((await auth()).factorVerificationAge?.[1] ?? -1) >= 0;
 }
 
 // The signed-in user, or null. Also records the visit: refreshes last_seen_at and, on the first
@@ -71,7 +64,7 @@ export async function getUser(req?: Request, deps: AuthDeps = {}): Promise<User 
   }
 }
 
-export type AdminDenial = "signed_out" | "not_admin" | "mfa_required" | "mfa_session" | "mfa_unverified";
+export type AdminDenial = "signed_out" | "not_admin" | "mfa_required" | "mfa_unverified";
 
 export type AdminCheck =
   | { ok: true; user: User; actor: Actor } // actor: pass it to every admin mutation
@@ -80,17 +73,19 @@ export type AdminCheck =
 const DENIAL_TEXT: Record<AdminDenial, string> = {
   signed_out: "Sign in to use the admin dashboard.",
   not_admin: "This account is not an administrator.",
-  mfa_required: "Turn on two-factor authentication for this account to use the admin dashboard.",
-  mfa_session: "Sign out and sign in again with your second factor to use the admin dashboard.",
-  mfa_unverified: "Two-factor authentication could not be checked right now. Try again in a moment.",
+  mfa_required: "Open the admin dashboard at the service's own address, where Cloudflare Access checks your second factor.",
+  mfa_unverified: "The second factor could not be checked right now. Try again in a moment.",
 };
 
-const adminIds = () => new Set((process.env.ADMIN_USER_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const adminIds = () => new Set(list(process.env.ADMIN_USER_IDS));
+const adminEmails = () => new Set(list(process.env.ADMIN_EMAILS).map((e) => e.toLowerCase()));
 
-// Passes only a signed-in user whose Clerk id is in ADMIN_USER_IDS and, unless ADMIN_REQUIRE_MFA is
-// "false", who has two-factor authentication turned on in Clerk (checked live with the Backend
-// API; an error there denies) and whose session passed it. Under development or tests, DEV_ADMIN=1
-// makes DEV_AUTH_USER an admin without Clerk. A denial of a signed-in user is audit-logged
+// Passes only a signed-in user whose Clerk id is in ADMIN_USER_IDS and whose request carries a valid
+// Cloudflare Access token (multi-factor, enforced by the Access policy) for an email in
+// ADMIN_EMAILS. There is no switch to drop the second factor: without CF_ACCESS_TEAM_DOMAIN and
+// CF_ACCESS_AUD nobody gets in. Under development or tests, DEV_ADMIN=1 makes DEV_AUTH_USER an
+// admin without Clerk or Access. A denial of a signed-in user is audit-logged
 // ("admin.denied") at most once an hour per user and reason, since any signed-up user can repeat
 // it; a signed-out request is answered 401 without a row, since it has no identity.
 export async function requireAdmin(req?: Request, deps: AuthDeps = {}): Promise<AdminCheck> {
@@ -100,14 +95,10 @@ export async function requireAdmin(req?: Request, deps: AuthDeps = {}): Promise<
 
   let reason: AdminDenial | null = null;
   if (!adminIds().has(user.id)) reason = "not_admin";
-  else if (process.env.ADMIN_REQUIRE_MFA?.trim().toLowerCase() !== "false") {
-    const directory = deps.directory === undefined ? clerkDirectory() : deps.directory;
-    try {
-      if (!(await directory?.getUser(user.id))?.twoFactorEnabled) reason = "mfa_required";
-      else if (!(await (deps.sessionSecondFactor ?? sessionSecondFactor)())) reason = "mfa_session";
-    } catch {
-      reason = "mfa_unverified";
-    }
+  else {
+    const access = await (deps.access ?? verifyAccess)(req);
+    if (!access.ok) reason = access.reason === "unverified" ? "mfa_unverified" : "mfa_required";
+    else if (!adminEmails().has(access.email)) reason = "not_admin";
   }
   if (!reason) return { ok: true, user, actor: actorFor("admin", user.id, req) };
 
