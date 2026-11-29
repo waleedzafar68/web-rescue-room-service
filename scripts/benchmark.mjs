@@ -7,7 +7,7 @@
 //   node --env-file=.env.local scripts/benchmark.mjs --sites a.org,b.org --max-usd 30
 //                                                                (judge keys come from this process)
 //
-// Options: --base http://localhost:3000, --sites a.com,b.org, --configs id,id (default: all five in
+// Options: --base http://localhost:3000, --sites a.com,b.org, --configs id,id (default: all in
 // CONFIGS), --models id,id (instead of --configs: each model for both roles), --repeats 1,
 // --judges claude-opus-5-5[,deepseek-v4-pro] | none, --max-usd N (required for a real run: it refuses
 // to start when the worst case is over it, and stops before a step that could pass it),
@@ -41,7 +41,7 @@ registerHooks({
 });
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const { CONFIG_IDS, CONFIGS, MODEL_IDS, isConfigId, isModelId, modelConfig } = await import("../src/lib/models.ts");
+const { CONFIG_IDS, CONFIGS, MAX_COMPARE_ENTRIES, MODEL_IDS, isConfigId, isModelId, modelConfig } = await import("../src/lib/models.ts");
 const { DEFAULT_SITES, estimate, runBenchmark } = await import("../src/lib/bench/run.ts");
 const { consoleSummary, markdownReport, planText, summariseBenchmark } = await import("../src/lib/bench/report.ts");
 
@@ -70,10 +70,10 @@ const list = (s) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : und
 if (a.configs && a.models) fail("pass --configs or --models, not both: one comparison takes one kind.");
 const ids = list(a.models) ?? list(a.configs) ?? [...CONFIG_IDS];
 // list() returns [] (not undefined) for "," or " ", so an empty list is caught here rather than defaulted.
-if (!ids.length) fail(`--${a.models ? "models" : "configs"} takes one to five different ids.`);
+if (!ids.length) fail(`--${a.models ? "models" : "configs"} takes one to ${MAX_COMPARE_ENTRIES} different ids.`);
 const known = a.models ? isModelId : isConfigId;
 for (const id of ids) if (!known(id)) fail(`unknown ${a.models ? "model" : "config"} "${id}". Known: ${(a.models ? MODEL_IDS : CONFIG_IDS).join(", ")}.`);
-if (new Set(ids).size !== ids.length || ids.length > 5) fail(`--${a.models ? "models" : "configs"} takes one to five different ids.`);
+if (new Set(ids).size !== ids.length || ids.length > MAX_COMPARE_ENTRIES) fail(`--${a.models ? "models" : "configs"} takes one to ${MAX_COMPARE_ENTRIES} different ids.`);
 const entries = a.models ? ids.map(modelConfig) : ids.map((id) => CONFIGS.find((c) => c.id === id));
 const judges = a.judges === "none" ? [] : (list(a.judges) ?? []);
 if (a.judges !== "none" && !judges.length) fail("--judges takes one or two model ids, or none.");
