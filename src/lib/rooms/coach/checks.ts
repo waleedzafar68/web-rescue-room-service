@@ -16,6 +16,8 @@ export interface CheckOutcome {
   factIds: string[];
   // An exact span of the page's visible text, when the check matched or quoted one.
   span?: string;
+  // On a pass that measures a stand-in (a word count, not what the words say): the narrower claim.
+  proves?: string;
 }
 
 export type Facts = Map<string, Fact["value"]>;
@@ -69,13 +71,27 @@ const SHARED: Record<string, Shared> = {
     if (!h1) return { result: "unknown", you: "Your page has no main headline in its HTML.", vars: { n: "0", state: "missing", h1: "" }, factIds: ids };
     const n = wordCount(h1);
     const ok = n >= Number(p.min) && n <= Number(p.max);
-    return { result: ok ? "pass" : "fail", you: `Your headline "${quoteOf(h1)}" is ${n} words.`, vars: { n: String(n), h1: quoteOf(h1, 80), state: `${n} words long` }, factIds: ids, span: h1 };
+    return {
+      result: ok ? "pass" : "fail",
+      you: `Your headline "${quoteOf(h1)}" is ${n} words.`,
+      vars: { n: String(n), h1: quoteOf(h1, 80), state: `${n} words long` },
+      factIds: ids,
+      span: h1,
+      ...(ok ? { proves: `Your headline is ${n} words, a length the leading sites use` } : {}),
+    };
   },
   headline_not_generic(_p, f) {
     const h1 = str(f.get("coach.h1"));
     if (!h1) return { result: "unknown", you: "Your page has no main headline in its HTML.", vars: { h1: "(none)" }, factIds: ["coach.h1"] };
     const generic = headlineIsGeneric(h1, list(f.get("coach.brand_names")));
-    return { result: generic ? "fail" : "pass", you: `Your headline reads "${quoteOf(h1)}".`, vars: { h1: quoteOf(h1, 80) }, factIds: ["coach.h1", "coach.brand_names"], span: h1 };
+    return {
+      result: generic ? "fail" : "pass",
+      you: `Your headline reads "${quoteOf(h1)}".`,
+      vars: { h1: quoteOf(h1, 80) },
+      factIds: ["coach.h1", "coach.brand_names"],
+      span: h1,
+      ...(generic ? {} : { proves: "Your headline is more than your name or a greeting" }),
+    };
   },
   subline(p, f) {
     const blocks = list(f.get("coach.subline")).slice(0, Number(p.blocks ?? 2));
@@ -94,6 +110,7 @@ const SHARED: Record<string, Shared> = {
       vars: {},
       factIds: ["coach.subline"],
       ...(first ? { span: first } : {}),
+      ...(ok ? { proves: "A line of text follows your headline" } : {}),
     };
   },
   cta_label(p, f) {

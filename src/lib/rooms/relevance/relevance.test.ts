@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { factMap, fakeLlm, fakePageContext, OTHER_SITE } from "@/lib/testing";
-import type { SiteTypeGuess } from "@/lib/contracts";
+import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
+import type { PsiResult, SiteTypeGuess } from "@/lib/contracts";
 import { room } from "./index";
 import { shareIn, sharedTerms, terms, topTerms, visibleText } from "./terms";
 
@@ -46,7 +46,7 @@ describe("relevance room", () => {
     expect(f["rel.title_terms_in_body"].value).toBeGreaterThanOrEqual(0.5);
     expect(f["rel.title_intent"].value).toBeNull();
     expect(result.score).toBe(3);
-    expect(result.working?.lines.map((l) => l.result)).toEqual(["pass", "not-measured", "not-measured"]);
+    expect(result.working?.lines.map((l) => l.result)).toEqual(["pass", "not-measured", "not-measured", "not-measured"]);
     expect(result.findings.map((x) => x.id)).toEqual(["relevance.consistent"]);
     expect(result.degraded?.reason).toBe("llm_unavailable");
     expect(result.usedLlm).toBe(false);
@@ -166,5 +166,197 @@ describe("relevance room", () => {
     expect(r.findings.find((x) => x.id === "relevance.purpose_mismatch")?.recommendation).toBe("Add one line under the headline saying which towns you work in.");
     expect(intent.recommendation).not.toMatch(/acme-deals|towns/);
     expect(r.findings.filter((x) => x.recommendation === intent.recommendation)).toHaveLength(1);
+  });
+});
+
+describe("relevance: a first visit", () => {
+  const SAAS: SiteTypeGuess = { type: "saas-software", confidence: "high", signals: [] };
+  const FILL = "Clients pick a slot from your diary and pay a deposit. A text goes out the day before, and no-shows drop. ";
+  const pawbook = (body = `<p>Clients book and pay online. Reminders go out by text.</p>
+   <a class="btn" href="/start">Get started</a>
+   <p class="small">For independent dog groomers.</p>`, h1 = "Fill your week without<br>the phone calls", lang = "en") =>
+    `<!doctype html><html lang="${lang}"><head><title>Pawbook – Online diary for dog groomers</title><meta name="description" content="An online booking diary for independent dog groomers, set up in an afternoon."></head><body><header><nav><a href="/pricing">Pricing</a><a href="/help">Help</a></nav></header>
+   <main>${h1 ? `<h1>${h1}</h1>` : ""}
+   ${body}
+   <h2>How it works</h2><p>${FILL.repeat(4)}</p></main></body></html>`;
+  const DESC = "An online booking diary for independent dog groomers, set up in an afternoon.";
+  const answer = (firstVisit?: unknown, purpose: { verdict: string; quote: string } = { verdict: "yes", quote: "Clients book and pay online." }) =>
+    fakeLlm(() => ({ purpose: { ...purpose, fix: "" }, intent: { verdict: "none-promised", promise: "", quote: "", fix: "" }, ...(firstVisit ? { firstVisit } : {}) }));
+  const later = { audience: { where: "later", quote: "For independent dog groomers." }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } };
+  const go = async (html: string, llm?: ReturnType<typeof answer>, url = "https://pawbook.example/", siteType = SAAS) => {
+    const facts = await room.collect(fakePageContext({ html, url }));
+    return { facts, f: factMap(facts), result: await room.interpret({ facts, siteType }, llm) };
+  };
+
+  it("reports a headline that does not say who the page is for", async () => {
+    const llm = answer(later);
+    const { f, result } = await go(pawbook(), llm);
+    expect(f["rel.h1"].value).toBe("Fill your week without the phone calls");
+    expect(f["rel.subline"].value).toBe("Clients book and pay online. Reminders go out by text.");
+    const a = result.findings.find((x) => x.id === "relevance.audience_below_headline")!;
+    expect(a).toMatchObject({ kind: "issue", severity: "medium", target: "headline", action: "add", evidence: ["Fill your week without the phone calls", "For independent dog groomers."] });
+    expect(a.recommendation).toMatch(/untested model judgement/);
+    expect(llm.calls[0].evidence).toMatch(/Search description \(not shown on the page\)/);
+    expect(llm.calls[0].system).not.toContain("dog groomers");
+    // (b) No praise beside the gap, and a fourth score line that shows it.
+    expect(result.findings.some((x) => x.id === "relevance.purpose_fit")).toBe(false);
+    expect(result.working!.lines).toHaveLength(4);
+    expect(result.working!.lines[3].result).toBe("partial");
+    expect(result.score!).toBeLessThanOrEqual(2);
+  });
+
+  it.each([
+    ["the model says the headline names them", () => go(pawbook(), answer({ ...later, audience: { where: "headline", quote: "For independent dog groomers." } }))],
+    ["the quote is only in the description", () => go(pawbook(), answer({ ...later, audience: { where: "later", quote: "independent dog groomers, set up in an afternoon" } }))],
+    ["the audience line sits right under the headline", () => go(pawbook("<p>For independent dog groomers.</p><p>Clients book and pay online. Reminders go out by text.</p>"), answer(later))],
+    ["the headline names them", () => go(pawbook(undefined, "Online diary for dog groomers"), answer(later))],
+    ["the site is a public service", () => go(pawbook(), answer(later), undefined, { type: "government-public-sector", confidence: "high", signals: [] })],
+    ["the page is not the home page", () => go(pawbook(), answer(later), "https://pawbook.example/pricing")],
+    ["the page has no headline", () => go(pawbook(undefined, ""), answer(later))],
+    ["the page is not in English", () => go(pawbook(undefined, undefined, "fi"), answer(later))],
+  ])("raises no audience finding when %s", async (_name, make) => {
+    const { result } = await make();
+    expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
+  });
+
+  const ROTA = (extra = "") =>
+    `<!doctype html><html lang="en"><head><title>Shiftwell – Rotas for care homes</title><meta name="description" content="Rotas for care homes."></head><body><main><h1>Fill every shift a week ahead</h1><p>Fewer gaps, fewer agency bills, calmer mornings on every floor.</p>${extra}
+   <ul><li>Rota templates, a set-up service and a phone app</li><li>Coaching · App · Templates</li></ul>
+   <h2>Why managers switch</h2><p>${"Managers see gaps a week ahead, carers swap shifts from their phones, and the month closes without a spreadsheet. ".repeat(4)}</p></main></body></html>`;
+  const offer = (verdict: string, quotes: string[]) => answer({ audience: { where: "nowhere", quote: "" }, offer: { verdict, quotes } }, { verdict: "partly", quote: "Fill every shift a week ahead" });
+
+  it("reports an opening that names several kinds of offer without saying which one is sold", async () => {
+    const { result } = await go(ROTA(), offer("unclear", ["Rota templates, a set-up service and a phone app"]), "https://shiftwell.example/");
+    const o = result.findings.find((x) => x.id === "relevance.offer_unclear")!;
+    expect(o).toMatchObject({ severity: "medium", target: "page_purpose", confidence: "hypothesis", evidence: ["Rota templates, a set-up service and a phone app"] });
+    expect(o.recommendation).toMatch(/untested model judgement/);
+  });
+
+  it.each([
+    ["the model says the offer is clear", ROTA(), offer("clear", ["Rota templates, a set-up service and a phone app"])],
+    ["the quote names one kind of offer", ROTA(), offer("unclear", ["Why managers switch"])],
+    ["the quote is invented", ROTA(), offer("unclear", ["Software, services and hardware in one bundle"])],
+    ["a sentence says what is sold", ROTA("<p>Shiftwell is rota software with a set-up service.</p>"), offer("unclear", ["Rota templates, a set-up service and a phone app"])],
+  ])("raises no offer finding when %s", async (_name, html, llm) => {
+    const { result } = await go(html, llm, "https://shiftwell.example/");
+    expect(result.findings.some((x) => x.id === "relevance.offer_unclear")).toBe(false);
+  });
+
+  it("awards purpose fit only on visible words, and the fourth line only on two confirmed answers", async () => {
+    // (a) A "yes" quoting the search description is set aside.
+    const a = await go(pawbook(), answer(undefined, { verdict: "yes", quote: DESC }));
+    expect(a.result.findings.some((x) => x.id === "relevance.purpose_fit")).toBe(false);
+    expect(a.result.working!.lines[2].result).toBe("not-measured");
+    // (c) Who and what both named near the top: praise stands, the fourth line is not a gap.
+    const c = await go(pawbook(), answer({ audience: { where: "headline", quote: "" }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } }));
+    expect(c.result.findings.some((x) => x.id === "relevance.purpose_fit")).toBe(true);
+    expect(["fail", "partial"]).not.toContain(c.result.working!.lines[3].result);
+    const both = await go(pawbook(undefined, "Online diary for dog groomers"), answer({ audience: { where: "headline", quote: "dog groomers" }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } }));
+    expect(both.result.working!.lines[3].result).toBe("pass");
+  });
+
+  it("does not praise consistency beside a headline that shares no words with the title", async () => {
+    const garden = page(
+      `<title>Garden design in Leeds | Fernway</title><meta name="description" content="Garden design in Leeds: planting plans, patios and lawns for small gardens.">`,
+      `<h1>Welcome friends</h1><p>${"Fernway plans garden design in Leeds for small gardens, with planting plans, patios and lawns. Every garden design starts with a visit to your garden in Leeds. ".repeat(2)}</p>`,
+    );
+    const { result } = await go(garden, undefined, "https://fernway.example/", LOCAL);
+    const ids = result.findings.map((x) => x.id);
+    expect(ids).toContain("relevance.headline_off_topic");
+    expect(ids).not.toContain("relevance.consistent");
+    expect(result.working!.lines[0].result).toBe("pass");
+    // (e) Code only: the fourth line is not measured and the score is as before.
+    const plumber = await run(PLUMBER);
+    expect(plumber.result.working!.lines[3]).toMatchObject({ result: "not-measured", points: 0 });
+    expect(plumber.result.score).toBe(3);
+  });
+
+  const LISTING = page(
+    `<title>Cabins to rent in Norland | Hutly</title><meta name="description" content="Every cabin in Norland with photos, a map, a booking calendar and prices per night.">`,
+    `<header><nav><a href="/about">About</a></nav></header><main><h3>Cabins in Norland</h3><p>0 cabins found. No results.</p>
+   <h2>List your cabin</h2><p>Add your cabin with photos and details so it reaches more guests and shows at its best in the list.</p>
+   <h2>Ask for a cabin</h2><p>Tell us what you are looking for and we will help you find the right cabin as fast as we can.</p></main>
+   <footer><img src="/logo.png" alt="Hutly logo"><a href="/contact">Contact</a></footer>`,
+  );
+  const psiWithLcp = (snippet: string): PsiResult => {
+    const p = samplePsi();
+    if (!p.ok) throw new Error("fixture");
+    return { ...p, audits: { ...p.audits, "lcp-breakdown-insight": { id: "lcp-breakdown-insight", title: "LCP breakdown", description: "", score: null, scoreDisplayMode: "informative", items: [{ snippet }] } } };
+  };
+  const MKT: SiteTypeGuess = { type: "marketplace-travel-hospitality", confidence: "high", signals: [] };
+  const listing = async (psi?: PsiResult) => {
+    const llm = fakeLlm(() => ({
+      purpose: { verdict: "partly", quote: "Cabins in Norland", fix: "Show the cabins." },
+      intent: { verdict: "no", promise: "Cabins to rent in Norland", quote: "0 cabins found. No results.", fix: "List the cabins." },
+    }));
+    const facts = await room.collect(fakePageContext({ html: LISTING, url: "https://hutly.example/cabins?region=norland", psi }));
+    return { llm, f: factMap(facts), result: await room.interpret({ facts, siteType: MKT }, llm) };
+  };
+
+  it("withholds judgement when the largest image Google saw is not in the server HTML", async () => {
+    const { llm, f, result } = await listing(psiWithLcp('<img width="280" height="208" srcset="/_img/s_280x208/uploads/…" alt="Pine Cabin &amp; Sauna" class="w-full h-full object-cover…" loading="lazy">'));
+    expect(f["rel.main_image_in_html"].value).toBe(false);
+    expect(llm.calls).toHaveLength(0);
+    expect(result.degraded?.reason).toBe("low_coverage");
+    expect(result.notes.join(" ")).toMatch(/not in the server HTML, and that HTML reads as an empty list/);
+    const ids = result.findings.map((x) => x.id);
+    for (const id of ["relevance.purpose_mismatch", "relevance.intent_unmet", "relevance.description_mismatch", "relevance.title_body_mismatch", "relevance.consistent"]) expect(ids).not.toContain(id);
+    expect(ids).toContain("relevance.h1_missing");
+  });
+
+  it("judges as before when the main image is in the HTML or Google's test did not run", async () => {
+    const shown = await listing(psiWithLcp('<img src="/logo.png" alt="Hutly logo">'));
+    expect(shown.f["rel.main_image_in_html"].value).toBe(true);
+    expect(shown.llm.calls).toHaveLength(1);
+    const none = await listing();
+    expect(none.f["rel.main_image_in_html"].value).toBeNull();
+    expect(none.llm.calls).toHaveLength(1);
+    expect(none.result.findings.map((x) => x.id)).toEqual(shown.result.findings.map((x) => x.id));
+    expect(none.llm.calls[0].system).toMatch(/may fill in later/);
+  });
+
+  it("judges a full server-rendered page whose largest image came from a script, with a note", async () => {
+    const llm = answer(later);
+    const facts = await room.collect(fakePageContext({ html: pawbook(), url: "https://pawbook.example/", psi: psiWithLcp('<img src="/promo.jpg" alt="Spring offer: two months free">') }));
+    const result = await room.interpret({ facts, siteType: SAAS }, llm);
+    expect(factMap(facts)["rel.main_image_in_html"].value).toBe(false);
+    expect(llm.calls).toHaveLength(1);
+    expect(result.score).not.toBeNull();
+    expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(true);
+    expect(result.notes.join(" ")).toMatch(/judged from its HTML text as sent/);
+  });
+
+  it("reads the line under the headline whatever element holds it", async () => {
+    for (const sub of ["<h2>For independent dog groomers</h2>", '<div class="hero__sub">For independent dog groomers</div>']) {
+      const said = answer({ ...later, audience: { where: "later", quote: "For independent dog groomers" } });
+      const { f, result } = await go(pawbook(`${sub}<a class="btn" href="/start">Get started</a><p>Clients book and pay online. Reminders go out by text.</p>`), said);
+      expect(f["rel.subline"].value).toBe("For independent dog groomers");
+      expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
+    }
+  });
+
+  it("raises no audience finding when the headline names a place", async () => {
+    const llm = answer({ audience: { where: "later", quote: "homeowners and landlords" }, offer: { verdict: "clear", quotes: ["Burst pipes fixed"] } });
+    const html = pawbook("<p>Burst pipes fixed within the hour.</p><a href=\"/call\">Call</a><p>Trusted by homeowners and landlords.</p>", "Emergency plumbers in Leeds");
+    const { result } = await go(html, llm, undefined, LOCAL);
+    expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
+  });
+
+  it("keeps the purpose verdict when a first-visit part is off-shape, and asks no buyer questions of the catch-all type", async () => {
+    for (const firstVisit of [
+      { audience: { where: "subheadline", quote: "For independent dog groomers." }, offer: { verdict: "clear", quotes: [] } },
+      { audience: { where: "later", quote: "For independent dog groomers." }, offer: { verdict: "partly", quotes: ["Clients book and pay online."] } },
+      { audience: { where: "later", quote: null }, offer: { verdict: "clear", quotes: "Clients book and pay online." } },
+    ]) {
+      const { result } = await go(pawbook(), answer(firstVisit));
+      expect(result.usedLlm).toBe(true);
+      expect(result.working!.lines[2].result).toBe("pass");
+    }
+    // The second answer's audience part is valid on its own, so it still counts.
+    const kept = await go(pawbook(), answer({ audience: { where: "later", quote: "For independent dog groomers." }, offer: { verdict: "partly", quotes: [] } }));
+    expect(kept.result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(true);
+    // "other" is also what a site gets when the classifier times out.
+    const other = await go(pawbook(), answer(later), undefined, OTHER_SITE);
+    expect(other.result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
   });
 });

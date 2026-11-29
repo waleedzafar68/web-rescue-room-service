@@ -121,7 +121,7 @@ function toStrength(pb: Playbook | undefined, ev: Evaluated, today: string, subt
     id: `coach.${ev.check.id.replace(/\./g, "_")}`,
     room: "coach",
     kind: "strength",
-    title: `Already done: ${t.charAt(0).toLowerCase()}${t.slice(1)}`.slice(0, 90),
+    title: (ev.out.proves ?? `Already done: ${t.charAt(0).toLowerCase()}${t.slice(1)}`).slice(0, 90),
     severity: "info",
     status: "measured",
     confidence: "likely",
@@ -130,7 +130,9 @@ function toStrength(pb: Playbook | undefined, ev: Evaluated, today: string, subt
     action: "keep",
     effort: "hours",
     impact: "low",
-    recommendation: `${ev.out.you} Keep it: ${item.them}`,
+    recommendation: ev.out.proves
+      ? `${ev.out.you} This check measures only that; what the headline says, and to whom, is judged in the Relevance room.`
+      : `${ev.out.you} Keep it: ${item.them}`,
     ...(item.evidence.length ? { evidence: item.evidence } : {}),
   };
 }
@@ -253,7 +255,7 @@ async function interpret({ facts, siteType }: { facts: Fact[]; siteType: SiteTyp
   // A score from fewer checks than were left out is thin: flag it, so "2 of 2" is not read as a clean bill.
   if (measured && unknown.length > measured)
     degraded ??= { reason: "low_coverage", detail: `${unknown.length} of ${measured + unknown.length} checks could not run on this page's server HTML, so the count rests on ${measured}.` };
-  if (passed.length > MAX_STRENGTHS) notes.push(`You already do this: ${passed.slice(MAX_STRENGTHS).map((e) => e.check.title.toLowerCase()).join("; ")}.`);
+  if (passed.length > MAX_STRENGTHS) notes.push(`You already do this: ${passed.slice(MAX_STRENGTHS).map((e) => (e.out.proves ?? e.check.title).toLowerCase()).join("; ")}.`);
 
   if (!measured) {
     return {

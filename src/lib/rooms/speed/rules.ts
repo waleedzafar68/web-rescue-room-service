@@ -102,6 +102,12 @@ export const ADVICE: Partial<Record<Target, TargetAdvice>> = {
     effort: "hours",
     impact: "medium",
   },
+  http_version: {
+    title: "The server uses HTTP/1.1, so the page's files download a few at a time",
+    recommendation: "Turn on HTTP/2 at your host, or put the site behind a CDN that provides it. It is usually a setting, not a rebuild, and lets the browser fetch many files over one connection.",
+    effort: "hours",
+    impact: "medium",
+  },
   layout_shift: {
     title: "Content jumps around while the page loads",
     recommendation: "Give images, embeds and ads a fixed width and height (or aspect-ratio) so the layout is reserved before they load.",
@@ -180,8 +186,8 @@ export const AUDIT_RULES: Record<string, { target: Target; severity: Severity }>
   "prioritize-lcp-image": { target: "hero_image", severity: "medium" },
   "document-latency-insight": { target: "server_response", severity: "medium" },
   "server-response-time": { target: "server_response", severity: "medium" },
-  "modern-http-insight": { target: "server_response", severity: "low" },
-  "uses-http2": { target: "server_response", severity: "low" },
+  "modern-http-insight": { target: "http_version", severity: "low" },
+  "uses-http2": { target: "http_version", severity: "low" },
   "uses-text-compression": { target: "compression", severity: "medium" },
   redirects: { target: "redirects", severity: "low" },
   "third-parties-insight": { target: "third_party_scripts", severity: "medium" },

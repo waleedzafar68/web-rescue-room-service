@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { Fact, Finding } from "@/lib/contracts";
+import type { Fact, Finding, PsiResult } from "@/lib/contracts";
 import { detectConflicts } from "@/lib/conflicts";
-import { fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
-import { collectSearchability } from "./collect";
+import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
+import { collectSearchability, htmlFacts } from "./collect";
 import { room } from "./index";
 import { interpretSearchability } from "./interpret";
 
@@ -238,5 +238,99 @@ describe("LLM enrichment", () => {
     const r = await room.rebut!({ conflict: { id: "conflict.1", a: { ...side, room: "speed", findingId: "speed.x", action: "remove" }, b: side, tradeoff: "x", source: "table" }, side: "b", facts: [], siteType: OTHER_SITE }, llm);
     expect(r).toMatchObject({ conflictId: "conflict.1", room: "searchability", findingId: "searchability.analytics_tag", concedes: false });
     expect(r!.text.split(" ").length).toBeLessThanOrEqual(61);
+  });
+});
+
+describe("searchability checks for image alt, hreflang and canonicals", () => {
+  it("fails the alt line when no image has alt text", async () => {
+    const html = GOOD_HTML.replace('<img src="/team.jpg" alt="Our dentists in the Leeds practice">', Array.from({ length: 6 }, (_, i) => `<img src="/p${i}.jpg" alt="">`).join(""));
+    const { facts, result } = await run(html);
+    citesKnownFacts(result.findings, facts);
+    expect(result.working!.lines.find((l) => l.check === "Images have useful alt text")).toMatchObject({ result: "fail", points: 0, outOf: 8 });
+    expect(result.findings.find((f) => f.id === "searchability.image_alt_all_empty")).toMatchObject({ severity: "medium", target: "image_alt", action: "add" });
+    // One described image is enough to stay silent.
+    const one = await run(html.replace('<img src="/p0.jpg" alt="">', '<img src="/p0.jpg" alt="Our dentists in the Leeds practice">'));
+    expect(one.result.findings.some((f) => f.id === "searchability.image_alt_all_empty")).toBe(false);
+  });
+
+  it("fails the hreflang line and raises a finding when every alternate is a home page", () => {
+    const head = '<link rel="alternate" hreflang="en" href="https://dental.example/"><link rel="alternate" hreflang="fr" href="https://dental.example/fr">';
+    const at = (url: string) => interpretSearchability({ facts: htmlFacts(`<html lang="en"><head>${head}</head><body><h1>Prices</h1></body></html>`, url, {}), siteType: OTHER_SITE });
+    const inner = at("https://dental.example/prices");
+    expect(inner.findings.find((f) => f.id === "searchability.hreflang_wrong_page")).toMatchObject({ kind: "issue", severity: "medium", target: "html_lang" });
+    expect(inner.working!.lines.find((l) => l.check.startsWith("Language alternates"))).toMatchObject({ result: "fail", points: 0 });
+    const home = at("https://dental.example/");
+    expect(home.findings.some((f) => f.id === "searchability.hreflang_wrong_page")).toBe(false);
+    expect(home.working!.lines.find((l) => l.check.startsWith("Language alternates"))).toMatchObject({ result: "pass" });
+  });
+
+  it("flags an inner page that reuses the description of this page", async () => {
+    const DESC = "Gentle family dentistry in central Leeds: check-ups, hygiene and emergency appointments, with evening slots on weekdays and online booking.";
+    const about = (desc: string) => ({ headers: { "content-type": "text/html" }, body: `<html><head><title>About the practice | Smile Studio</title><meta name="description" content="${desc}"><link rel="canonical" href="https://dental.example/about"></head></html>` });
+    const dup = await run(GOOD_HTML, { ...GOOD_FILES, "https://dental.example/about": about(DESC) });
+    citesKnownFacts(dup.result.findings, dup.facts);
+    expect(dup.result.findings.find((f) => f.id === "searchability.duplicate_descriptions")).toMatchObject({ kind: "issue", severity: "low", target: "meta_description", evidence: [DESC] });
+    expect(dup.result.working!.lines.find((l) => l.check.startsWith("An inner page"))).toMatchObject({ result: "partial" });
+    const own = await run(GOOD_HTML, { ...GOOD_FILES, "https://dental.example/about": about("Meet the four dentists and two hygienists at our Leeds practice.") });
+    expect(own.result.findings.some((f) => f.id === "searchability.duplicate_descriptions")).toBe(false);
+  });
+
+  it("rates a canonical that points an inner page at the home page as high", () => {
+    const facts = (url: string, href: string, head = "") => htmlFacts(`<html lang="en"><head><link rel="canonical" href="${href}">${head}</head><body><h1>Prices</h1></body></html>`, url, {});
+    const canon = (fs: ReturnType<typeof facts>) => interpretSearchability({ facts: fs, siteType: OTHER_SITE }).findings.find((f) => f.id === "searchability.canonical_elsewhere");
+    // Shown to be an inner page: its own og:url (or a language tag) names its own address.
+    const toHome = facts("https://dental.example/prices?town=leeds", "https://dental.example", '<meta property="og:url" content="https://dental.example/prices">');
+    expect(factMap(toHome)["seo.canonical_to_home"]).toMatchObject({ value: true, evidence: '<meta property="og:url" content="https://dental.example/prices">' });
+    expect(canon(toHome)).toMatchObject({ severity: "high", confidence: "confirmed", title: "The canonical tag tells search engines this page is a copy of the home page" });
+    const byLanguage = facts("https://dental.example/prices", "https://dental.example/", '<link rel="alternate" hreflang="en" href="https://dental.example/prices"><link rel="alternate" hreflang="fr" href="https://dental.example/fr/tarifs">');
+    expect(canon(byLanguage)).toMatchObject({ severity: "high", confidence: "confirmed" });
+    // Not shown to be an inner page: as before, medium and likely.
+    expect(canon(facts("https://dental.example/prices", "https://dental.example/"))).toMatchObject({ severity: "medium", confidence: "likely" });
+    const toParent = facts("https://dental.example/prices/implants", "https://dental.example/prices");
+    expect(canon(toParent)).toMatchObject({ severity: "medium", confidence: "likely" });
+    expect(canon(facts("https://dental.example/?utm_source=ad", "https://dental.example/"))?.severity).not.toBe("high");
+    // The home page under another address is not an inner page, even when its og:url names that address.
+    for (const path of ["index.html", "en/", "home", "Home.aspx", "default.aspx", "index", "us/en/", "eng/", "welcome", "en/index.html"]) {
+      const url = `https://dental.example/${path}`;
+      const fs = facts(url, "https://dental.example/", `<meta property="og:url" content="${url}">`);
+      expect(factMap(fs)["seo.canonical_to_home"].value, path).toBe(false);
+      expect(canon(fs)?.severity, path).not.toBe("high");
+    }
+  });
+
+  it("compares a different inner page, never a home-page address, and counts a shared head once", async () => {
+    const DESC = "Gentle family dentistry in central Leeds: check-ups, hygiene and emergency appointments, with evening slots on weekdays and online booking.";
+    const head = `<title>Family Dental Care in Leeds | Smile Studio</title><meta name="description" content="${DESC}">`;
+    const doc = (links: string) => `<!doctype html><html lang="en"><head>${head}<link rel="canonical" href="https://dental.example/"></head><body><h1>Family dentistry in Leeds</h1>${links}</body></html>`;
+    const html = doc('<a href="/index.html">Home</a><a href="/home">Home</a><a href="/about">About</a>');
+    const self = { headers: { "content-type": "text/html" }, body: html };
+    const about = { headers: { "content-type": "text/html" }, body: `<html><head>${head}</head><body><h1>About us</h1></body></html>` };
+    const facts = await collectSearchability(fakePageContext({ url: URL_, html, files: { "https://dental.example/index.html": self, "https://dental.example/home": self, "https://dental.example/about": about }, psi: samplePsi() }));
+    expect(factMap(facts)["seo.child_page"].value).toMatchObject({ url: "https://dental.example/about" });
+    const r = interpretSearchability({ facts, siteType: OTHER_SITE });
+    expect(r.findings.some((f) => f.id === "searchability.child_canonical_home")).toBe(false);
+    // The inner page shares both the title and the description: one cause, half the line.
+    expect(r.findings.filter((f) => /duplicate_(titles|descriptions)/.test(f.id))).toHaveLength(2);
+    expect(r.working!.lines.find((l) => l.check.startsWith("An inner page"))).toMatchObject({ result: "partial" });
+  });
+
+  it("does not report hreflang as pointing away on the home page under another address", () => {
+    const alt = (...p: [string, string][]) => p.map(([l, h]) => `<link rel="alternate" hreflang="${l}" href="${h}">`).join("");
+    const at = (url: string, head: string) => factMap(htmlFacts(`<html lang="en"><head>${head}</head><body><h1>Home</h1></body></html>`, url, {}))["seo.hreflang_points_to"].value;
+    const homes = alt(["en", "https://dental.example/"], ["fr", "https://dental.example/fr"]);
+    const langHomes = alt(["en", "https://dental.example/en/"], ["fr", "https://dental.example/fr/"]);
+    expect(at("https://dental.example/home", homes)).toBe("this_page");
+    expect(at("https://dental.example/index.html", homes)).toBe("this_page");
+    expect(at("https://dental.example/en/index.html", langHomes)).toBe("this_page");
+    expect(at("https://dental.example/en/home", langHomes)).toBe("this_page");
+  });
+
+  it("does not pass heading order when Google's check of the finished page fails", async () => {
+    const psi = samplePsi() as Extract<PsiResult, { ok: true }>;
+    psi.audits["heading-order"] = { id: "heading-order", title: "Heading elements are not in a sequentially-descending order", description: "", score: 0, scoreDisplayMode: "binary", items: [{ "node.snippet": "<h5>Card title</h5>" }] };
+    const facts = await collectSearchability(fakePageContext({ url: URL_, html: GOOD_HTML, files: GOOD_FILES, psi }));
+    expect(facts.find((f) => f.id === "seo.rendered_heading_order")).toMatchObject({ value: "fail", evidence: "<h5>Card title</h5>" });
+    const line = interpretSearchability({ facts, siteType: OTHER_SITE }).working!.lines.find((l) => l.check.startsWith("Heading levels in order"))!;
+    expect(line).toMatchObject({ result: "partial", points: 2, outOf: 4, check: "Heading levels in order in the HTML; Google found a skipped level on the finished page" });
   });
 });

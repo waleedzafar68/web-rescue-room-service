@@ -1,7 +1,8 @@
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { factMap, fakePageContext, samplePsi } from "@/lib/testing";
+import { factMap, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { canonicalStatus, collectSearchability, htmlFacts, parseSitemap, robotsFacts, sampleLinks } from "./collect";
+import { interpretSearchability } from "./interpret";
 
 const URL_ = "https://dental.example/";
 const page = (head: string, body = "", attrs = 'lang="en"') => `<!doctype html><html ${attrs}><head>${head}</head><body>${body}</body></html>`;
@@ -250,5 +251,32 @@ describe("collectSearchability", () => {
   it("treats a home page served at the default /sitemap.xml as no sitemap", async () => {
     const ctx = fakePageContext({ url: URL_, html, files: { "https://dental.example/sitemap.xml": { body: "<!doctype html><html><body>Home</body></html>" } } });
     expect(factMap(await collectSearchability(ctx))["sitemap.format"].value).toBe("not_found");
+  });
+});
+
+describe("addresses of this page", () => {
+  it("says where the language alternates point", () => {
+    const alt = (...p: [string, string][]) => p.map(([l, h]) => `<link rel="alternate" hreflang="${l}" href="${h}">`).join("");
+    const at = (url: string, head: string) => factMap(htmlFacts(page(head), url, {}))["seo.hreflang_points_to"].value;
+    const homes = alt(["en", "https://dental.example/"], ["fr", "https://dental.example/fr"], ["x-default", "https://dental.example/"]);
+    expect(at("https://dental.example/prices?from=ad", homes)).toBe("home_pages");
+    expect(at("https://dental.example/", homes)).toBe("this_page");
+    expect(at("https://www.dental.example/fr/", homes)).toBe("this_page");
+    expect(at("https://dental.example/prices?utm_source=x", alt(["en", "/prices"], ["fr", "/fr/tarifs"]))).toBe("this_page");
+    expect(at("https://dental.example/prices", alt(["fr", "/fr/tarifs"], ["de", "/de/preise"]))).toBe("other_pages");
+    expect(at("https://dental.example/prices", alt(["x-default", "/"]))).toBeNull();
+    // A home page whose alternates are the language homes only leaves itself out.
+    expect(at("https://dental.example/", alt(["en", "/en/"], ["fr", "/fr/"]))).toBe("other_pages");
+  });
+
+  it("does not take this page under another address as the inner page", async () => {
+    const inner = (title: string) => ({ headers: { "content-type": "text/html" }, body: `<html><head><title>${title}</title></head></html>` });
+    const html = page('<title>Smile Studio</title><meta property="og:url" content="https://dental.example/home">', '<a href="/">Start</a><a href="/home">Home</a><a href="/prices">Prices</a>');
+    const files = { "https://dental.example/": inner("Smile Studio"), "https://dental.example/home": inner("Smile Studio"), "https://dental.example/prices": inner("Prices | Smile Studio") };
+    const ctx = { ...fakePageContext({ url: "https://dental.example/site/", html, files }), url: "https://dental.example/" };
+    const facts = await collectSearchability(ctx);
+    expect(factMap(facts)["seo.child_page"].value).toMatchObject({ url: "https://dental.example/prices", title: "Prices | Smile Studio" });
+    expect(interpretSearchability({ facts, siteType: OTHER_SITE }).findings.some((f) => f.id === "searchability.duplicate_titles")).toBe(false);
+    expect(sampleLinks(["https://dental.example/", "https://www.dental.example/home/", "https://dental.example/prices"], "https://dental.example/site/", ["https://dental.example/", "http://dental.example/home"])).toEqual(["https://dental.example/prices"]);
   });
 });

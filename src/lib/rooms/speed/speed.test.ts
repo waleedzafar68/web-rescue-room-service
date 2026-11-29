@@ -254,3 +254,101 @@ describe("speed and the LLM", () => {
     expect(r!.text.split(" ").length).toBeLessThanOrEqual(71);
   });
 });
+
+describe("speed: the page's own request", () => {
+  it("names the real cause when the document test fails and reports the HTML size", async () => {
+    const big = `<!doctype html><html lang="en"><head><title>Shop</title></head><body><h1>Shop</h1>${"<p>Fresh bread baked every morning in our own ovens.</p>".repeat(2500)}</body></html>`;
+    const doc = (displayValue: string, score = 0.5) => psiWith({ audits: { "document-latency-insight": { score, displayValue } } });
+    const plain = { "content-type": "text/html" };
+    const a = await run({ html: big, headers: plain, psi: doc("Est savings of 92 KiB") });
+    expect(factMap(a.facts)["speed.html_bytes"].value as number).toBeGreaterThan(100_000);
+    expect(factMap(a.facts)["speed.html_compressed"].value).toBe(false);
+    const c = a.result.findings.find((f) => f.id === "speed.compression")!;
+    expect(c).toMatchObject({ severity: "medium", target: "compression", confidence: "confirmed" });
+    expect(c.title).toMatch(/^The page's HTML is \d+ KB to download because it is sent uncompressed$/);
+    expect(a.result.findings.find((f) => f.id === "speed.server_response")).toBeUndefined();
+    const hop = { url: "https://shop.example/", status: 302, headers: {}, setCookies: [] };
+    // Without Lighthouse's checklist, one time saving beside a redirect could be either part: both, as likely.
+    const b = await run({ url: "https://shop.example/site/", redirects: [hop], headers: { ...plain, "content-encoding": "br" }, psi: doc("Est savings of 90 ms", 0) });
+    expect(b.result.findings.find((f) => f.id === "speed.redirects")).toMatchObject({ title: "A redirect adds a wait before the page starts to load", confidence: "likely" });
+    expect(b.result.findings.find((f) => f.id === "speed.server_response")).toMatchObject({ confidence: "likely" });
+    const s = await run({ headers: { ...plain, "content-encoding": "gzip" }, psi: doc("Est savings of 300 ms", 0) });
+    expect(s.result.findings.find((f) => f.id === "speed.server_response")).toBeDefined();
+    expect((await run({ html: big, headers: { ...plain, "content-encoding": "br" } })).result.findings.find((f) => f.id === "speed.compression")).toBeUndefined();
+    expect((await run({ html: big, headers: plain, psi: doc("", 1) })).result.findings.find((f) => f.id === "speed.compression")).toBeUndefined();
+    expect((await run({ html: big, headers: plain })).result.findings.find((f) => f.id === "speed.compression")).toMatchObject({ confidence: "likely" });
+    // A small page sent uncompressed is not worth a finding on the app's own fetch.
+    expect((await run({ headers: plain })).result.findings.find((f) => f.id === "speed.compression")).toBeUndefined();
+  });
+
+  it("reads which part of the document check failed from Lighthouse's checklist", async () => {
+    const parts = (noRedirects: boolean, serverResponseIsFast: boolean, usesCompression: boolean) => [
+      { part: "noRedirects", label: noRedirects ? "Avoids redirects" : "Avoid 1 redirect", passed: noRedirects },
+      { part: "serverResponseIsFast", label: serverResponseIsFast ? "Server responds quickly" : "Server responded slowly", passed: serverResponseIsFast },
+      { part: "usesCompression", label: usesCompression ? "Applies text compression" : "No compression applied", passed: usesCompression },
+    ];
+    const doc = (items: ReturnType<typeof parts>) => psiWith({ audits: { "document-latency-insight": { score: 0, displayValue: "Est savings of 900 ms", items } } });
+    const hop = { url: "https://shop.example/", status: 301, headers: {}, setCookies: [] };
+    const br = { "content-type": "text/html", "content-encoding": "br" };
+    // Only the redirect failed: no slow-server claim beside it.
+    const r = await run({ url: "https://www.shop.example/", redirects: [hop], headers: br, psi: doc(parts(false, true, true)) });
+    const ids = (x: typeof r) => x.result.findings.map((f) => f.id);
+    expect(r.result.findings.find((f) => f.id === "speed.redirects")).toMatchObject({ confidence: "confirmed" });
+    expect(ids(r)).not.toContain("speed.server_response");
+    expect(factMap(r.facts)["psi.audit_document_latency_insight"].evidence).toBe("Est savings of 900 ms. Avoid 1 redirect");
+    // Only the first byte failed, even with a redirect seen by the app.
+    const s = await run({ url: "https://www.shop.example/", redirects: [hop], headers: br, psi: doc(parts(true, false, true)) });
+    expect(ids(s)).toContain("speed.server_response");
+    expect(ids(s)).not.toContain("speed.redirects");
+    // Compression passed in Google's browser: the app's own uncompressed fetch raises nothing.
+    const big = `<!doctype html><html lang="en"><body>${"<p>Fresh bread baked every morning in our own ovens.</p>".repeat(500)}</body></html>`;
+    const c = await run({ html: big, headers: { "content-type": "text/html" }, psi: doc(parts(true, false, true)) });
+    expect(ids(c)).not.toContain("speed.compression");
+  });
+
+  it("does not turn a slow first byte into compression or a redirect it did not measure", async () => {
+    const doc = (displayValue: string) => psiWith({ audits: { "document-latency-insight": { score: 0, displayValue } } });
+    // A tiny page with no content-encoding header and a time saving: the first byte, as before.
+    const tiny = await run({ headers: { "content-type": "text/html" }, psi: doc("Est savings of 900 ms") });
+    expect(tiny.result.findings.map((f) => f.id)).toEqual(expect.arrayContaining(["speed.server_response"]));
+    expect(tiny.result.findings.map((f) => f.id)).not.toContain("speed.compression");
+    // Lighthouse saw bytes to save while the app's own request was compressed: say whose request it was.
+    const big = `<!doctype html><html lang="en"><body>${"<p>Fresh bread baked every morning in our own ovens.</p>".repeat(2500)}</body></html>`;
+    const both = await run({ html: big, headers: { "content-type": "text/html", "content-encoding": "gzip" }, psi: doc("Est savings of 92 KiB") });
+    const c = both.result.findings.find((f) => f.id === "speed.compression")!;
+    expect(c).toMatchObject({ title: "Google's test browser received the page's HTML uncompressed", confidence: "likely" });
+    expect(c.factIds).not.toContain("speed.html_compressed");
+  });
+
+  it("reports HTTP/1.1 as its own finding, from the protocol the test browser used", async () => {
+    const net = (protocol: string) =>
+      psiWith({
+        audits: {
+          "network-requests": {
+            score: null,
+            scoreDisplayMode: "informative",
+            items: [
+              { url: "https://shop.example/", protocol, resourceType: "Document", statusCode: 200 },
+              { url: "https://shop.example/app.js", protocol, resourceType: "Script", statusCode: 200 },
+            ],
+          },
+        },
+      });
+    const old = await run({ psi: net("http/1.1") });
+    expect(factMap(old.facts)["psi.document_protocol"]).toMatchObject({ value: "http/1.1", evidence: "http/1.1 https://shop.example/" });
+    const f = old.result.findings.find((x) => x.id === "speed.http_version")!;
+    expect(f).toMatchObject({ kind: "issue", severity: "low", target: "http_version", factIds: ["psi.document_protocol"] });
+    expect(old.result.findings.find((x) => x.id === "speed.server_response")).toBeUndefined();
+    expect((await run({ psi: net("h2") })).result.findings.find((x) => x.id === "speed.http_version")).toBeUndefined();
+    expect(factMap((await run({ psi: samplePsi() })).facts)["psi.document_protocol"]).toBeUndefined();
+    const audit = await run({ psi: psiWith({ audits: { "modern-http-insight": { score: 0, displayValue: "Est savings of 400 ms" } } }) });
+    expect(audit.result.findings.map((x) => x.id)).toContain("speed.http_version");
+    expect(audit.result.findings.map((x) => x.id)).not.toContain("speed.server_response");
+    // The page itself came over h2: the audit is about some of its files, not the server.
+    const h2 = net("h2");
+    h2.audits["modern-http-insight"] = { id: "modern-http-insight", title: "Modern HTTP", description: "", score: 0, scoreDisplayMode: "metricSavings", displayValue: "Est savings of 400 ms" };
+    const mixed = (await run({ psi: h2 })).result.findings.find((x) => x.id === "speed.http_version")!;
+    expect(mixed).toMatchObject({ title: "Some of the page's files are still served over HTTP/1.1" });
+    expect(mixed.factIds).toEqual(["psi.audit_modern_http_insight", "psi.document_protocol"]);
+  });
+});

@@ -548,8 +548,9 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
       });
     }
   } else {
-    const why = val<string>("sitemap_status", "none") === "ok" ? "fewer than two sitemap pages could be compared" : "no sitemap could be read";
-    lines.push({ check: `Near-duplicate sitemap pages (G): ${why}`, result: "not-measured", points: 0, outOf: 4, factIds: ids("sitemap_status", "pages_sampled") });
+    const same = val<number>("pages_same_text", 0) > 0;
+    const why = same ? "the sampled addresses returned the same page" : val<string>("sitemap_status", "none") === "ok" ? "fewer than two sitemap pages could be compared" : "no sitemap could be read";
+    lines.push({ check: `Near-duplicate sitemap pages (G): ${why}`, result: "not-measured", points: 0, outOf: 4, factIds: ids("sitemap_status", "pages_sampled", ...(same ? ["pages_same_text"] : [])) });
   }
 
   // Strength: nothing leaked.

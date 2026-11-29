@@ -1,10 +1,10 @@
 import { load } from "cheerio";
 import { describe, expect, it } from "vitest";
-import type { SiteTypeGuess } from "@/lib/contracts";
-import { factMap, fakeLlm, fakePageContext, OTHER_SITE } from "@/lib/testing";
+import type { PsiResult, SiteTypeGuess } from "@/lib/contracts";
+import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { QUESTIONS, scoreChecklist, type Judged, type QuestionId } from "./checklist";
 import { room } from "./index";
-import { byline, contactDetails, extractMain, firstHandTerms, jsShellSignals, looksEnglish, pageDate, readability, readingBand, spelling, trustLinks } from "./signals";
+import { byline, contactDetails, emptyStateLine, extractMain, firstHandTerms, jsShellSignals, letterOpening, looksEnglish, mainImageInHtml, pageDate, readability, readingBand, spelling, trustLinks } from "./signals";
 
 const LOCAL: SiteTypeGuess = { type: "local-services", subtype: "trades", confidence: "high", signals: [] };
 const page = (head: string, body: string, lang = "en") => `<!doctype html><html lang="${lang}"><head>${head}</head><body>${body}</body></html>`;
@@ -257,5 +257,107 @@ describe("content room", () => {
     expect(result.usedLlm).toBe(false);
     expect(result.degraded?.detail).toMatch(/not configured/);
     expect(result.score).not.toBeNull();
+  });
+});
+
+describe("content checks for letters, main image and language", () => {
+  const PARA = "<p>Members buy a share of the panels on the school roof. The power is sold to the school, and the surplus is paid back to members each spring.</p>";
+  const COOP = (bodyAttrs = "") =>
+    `<!doctype html><html lang="en"><head><title>Sunshare – Community solar in Marlow</title></head><body${bodyAttrs}><header><nav><a href="/about">About</a><a href="/contact">Contact</a></nav></header><main><h1>Own a share of the sun in Marlow</h1>${PARA.repeat(8)}<h2>What members say</h2><blockquote><p>Dear Sunshare,</p><p>thank you for the first payment.</p></blockquote>${PARA.repeat(3)}<a class="btn" href="/join">Join now</a><div class="letter"><h3>Dear Neighbour</h3><p>Three winters ago the school asked what its roof could do.</p>${PARA.repeat(2)}<p>With warm wishes,</p><p>The Sunshare members</p></div></main><footer><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer></body></html>`;
+
+  it("reports a letter opening part-way down the home page", async () => {
+    const { f, result } = await run(COOP(), undefined, LOCAL, "https://sunshare.example/");
+    expect(f["content.letter_opening"].value).toMatchObject({ text: "Dear Neighbour" });
+    expect((f["content.letter_opening"].value as { at: number }).at).toBeGreaterThanOrEqual(0.7);
+    const letter = result.findings.find((x) => x.id === "content.letter_mid_page")!;
+    expect(letter).toMatchObject({ kind: "advisory", confidence: "hypothesis", severity: "low", target: "page_layout", evidence: ["Dear Neighbour"] });
+    expect(letter.recommendation).toMatch(/untested reading/);
+  });
+
+  it("needs a letter's shape, not a line that starts with Dear", () => {
+    const filler = PARA.repeat(8);
+    // A title in a card or a list ("Dear Little Fox", a book), a short notice, and a letter with no sign-off.
+    expect(letterOpening(`<body><main>${filler}<div class="card"><h3>Dear Little Fox</h3><p>A picture book for bedtime.</p></div>${PARA}<p>Best wishes,</p></main></body>`)).toBeNull();
+    // Even with prose and a sign-off after it, a "Dear ..." title inside a link in a list item is a title.
+    expect(letterOpening(`<body><main>${filler}<ul><li><a href="/b/1"><h3>Dear Mister Moon</h3></a>${PARA.repeat(2)}</li></ul><p>Kind regards,</p></main></body>`)).toBeNull();
+    expect(letterOpening(`<body><main>${filler}<p>Dear customers,</p><p>We are closed on Monday.</p><p>Thanks,</p></main></body>`)).toBeNull();
+    expect(letterOpening(COOP().replace("<p>With warm wishes,</p>", ""))).toBeNull();
+  });
+
+  it("leaves letters alone off the home page, at the top, and in quotes", async () => {
+    const story = await run(COOP(), undefined, LOCAL, "https://sunshare.example/story");
+    expect(story.f["content.letter_opening"].value).not.toBeNull();
+    expect(story.result.findings.some((x) => x.id === "content.letter_mid_page")).toBe(false);
+    expect(letterOpening(`<body><p>Dear Neighbour,</p>${PARA.repeat(10)}</body>`)).toBeNull();
+    expect(letterOpening(COOP().replace('<div class="letter"><h3>Dear Neighbour</h3>', '<div class="letter"><h3>Dear Neighbour, we are writing to ask for your help</h3>'))).toBeNull();
+    expect(letterOpening(COOP().replace("<h3>Dear Neighbour</h3>", ""))).toBeNull(); // the blockquote's "Dear Sunshare," never counts
+    // A body class with "template" in it (most WordPress pages) must not hide the whole page.
+    expect(letterOpening(COOP(' class="home page-template-default"'))).toMatchObject({ text: "Dear Neighbour" });
+  });
+
+  const FI = page(
+    `<title>Pekka Putki - putkityöt Tampereella</title>`,
+    `<header><nav><a href="/meista">Meistä</a><a href="/yhteystiedot">Yhteystiedot</a><a href="/tietosuoja">Tietosuoja</a></nav></header><main><h1>Putkityöt Tampereella</h1>${"<p>Korjaamme vuodot nopeasti. Soita meille minä tahansa viikonpäivänä. Autoissamme on useimpien kotien tarvitsemat osat. Siivoamme jäljet kun työ on tehty.</p>".repeat(5)}</main><footer>© 2026 Pekka Putki Oy</footer>`,
+    "fi",
+  );
+
+  it("does not report English-named links as missing on a page in another language", async () => {
+    const { result } = await run(FI, undefined, LOCAL, "https://putki.example/");
+    const ids = result.findings.map((x) => x.id);
+    expect(ids).not.toContain("content.contact_missing");
+    expect(ids).not.toContain("content.policies_missing");
+    expect(result.working!.lines.filter((l) => /^Q[57]\b/.test(l.check)).map((l) => l.result)).toEqual(["not-measured", "not-measured"]);
+    expect(result.notes.join(" ")).toMatch(/not in English/);
+    const en = FI.replace('lang="fi"', 'lang="en"').replaceAll(
+      "Korjaamme vuodot nopeasti. Soita meille minä tahansa viikonpäivänä. Autoissamme on useimpien kotien tarvitsemat osat. Siivoamme jäljet kun työ on tehty.",
+      "We fix leaks fast. Call us any day of the week. Our vans carry the parts most homes need. We clean up when the job is done.",
+    );
+    expect((await run(en, undefined, LOCAL, "https://putki.example/")).result.findings.map((x) => x.id)).toContain("content.contact_missing");
+    // An English page with a wrong lang attribute is still English: the checks run, with no "not in English" note.
+    const wrongLang = await run(en.replace('lang="en"', 'lang="de"'), undefined, LOCAL, "https://putki.example/");
+    expect(wrongLang.result.findings.map((x) => x.id)).toContain("content.contact_missing");
+    expect(wrongLang.result.notes.join(" ")).not.toMatch(/not in English/);
+  });
+
+  const psiWithLcp = (snippet: string): PsiResult => {
+    const p = samplePsi();
+    if (!p.ok) throw new Error("fixture");
+    return { ...p, audits: { ...p.audits, "lcp-breakdown-insight": { id: "lcp-breakdown-insight", title: "LCP breakdown", description: "", score: null, scoreDisplayMode: "informative", items: [{ snippet }] } } };
+  };
+
+  it("withholds the reading only when the server HTML also reads as an empty list", async () => {
+    const snippet = '<img width="280" height="208" alt="Pine Cabin &amp; Sauna" class="w-full h-full object-cover…" loading="lazy">';
+    const at = async (html: string) => {
+      const facts = await room.collect(fakePageContext({ html, url: "https://shop.example/services", psi: psiWithLcp(snippet) }));
+      const llm = fakeLlm(() => ({ answers: [] }));
+      return { f: factMap(facts), llm, result: await room.interpret({ facts, siteType: LOCAL }, llm) };
+    };
+    // A full server-rendered page whose largest image came from a script (a pop-up, a slider): judged, with a note.
+    const full = await at(SHOP);
+    expect(full.f["content.main_image_in_html"].value).toBe(false);
+    expect(full.llm.calls).toHaveLength(1);
+    expect(full.result.notes.join(" ")).toMatch(/not in the server HTML; the page was judged from its HTML text as sent/);
+    // The same page showing an empty list as well: not judged from the HTML.
+    const empty = await at(SHOP.replace("<main><h1>Emergency plumbing in Leeds</h1>", "<main><h1>Emergency plumbing in Leeds</h1><p>0 cabins found</p>"));
+    expect(empty.f["content.empty_state"].value).toBe("0 cabins found");
+    expect(empty.llm.calls).toHaveLength(0);
+    expect(empty.result.degraded?.reason).toBe("low_coverage");
+    expect(empty.result.notes.join(" ")).toMatch(/reads as an empty list/);
+    expect(empty.result.findings.some((x) => x.id === "content.below_word_floor")).toBe(false);
+  });
+
+  it("reads only list-shaped lines as an empty list, never ordinary headings", () => {
+    for (const line of ["0 cabins found", "0 results", "No results", "No matching items found", "Loading...", "Please wait…", "Showing 0 of 0"])
+      expect(emptyStateLine(`Intro\n${line}\nMore`)).toBe(line);
+    for (const line of ["Loading speed matters", "No hidden fees found", "No appointments available this week", "0 complaints in ten years", "Please wait while we connect you"])
+      expect(emptyStateLine(line)).toBeNull();
+  });
+
+  it("matches the main image by its alt text, or says nothing", () => {
+    expect(mainImageInHtml('<img alt="Pine Cabin &amp; Sauna by the lake">', '<img src="/a.jpg" alt="Pine Cabin &amp; Sauna by…">')).toBe(true);
+    expect(mainImageInHtml("<p>Pine</p>", '<img src="/a.jpg" alt="">')).toBeNull();
+    expect(mainImageInHtml("<p>Pine</p>", "<h2>Cabins in Norland</h2>")).toBeNull();
+    expect(mainImageInHtml("<p>Pine</p>", null)).toBeNull();
+    expect(mainImageInHtml('<img alt="Pine Cabin by the lake">', '<img src="/a.jpg" alt="Pine Cabin by...">')).toBe(true);
   });
 });

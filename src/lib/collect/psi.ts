@@ -35,6 +35,18 @@ function flattenItem(item: Record<string, unknown>): Record<string, Scalar> {
   return out;
 }
 
+// A checklist (an insight's named parts, such as the document check's noRedirects,
+// serverResponseIsFast and usesCompression) as one row per part: { part, label, passed }.
+function checklistRows(items: Record<string, unknown>): Record<string, Scalar>[] {
+  return Object.entries(items)
+    .filter(([, v]) => !!v && typeof v === "object" && typeof (v as { value?: unknown }).value === "boolean")
+    .slice(0, ITEMS_PER_AUDIT)
+    .map(([part, v]) => {
+      const { label, value } = v as { label?: unknown; value: boolean };
+      return { part, label: typeof label === "string" ? clip(label) : null, passed: value };
+    });
+}
+
 interface RawAudit {
   id?: string;
   title?: string;
@@ -44,7 +56,7 @@ interface RawAudit {
   displayValue?: string;
   numericValue?: number;
   numericUnit?: string;
-  details?: { type?: string; data?: string; items?: unknown[]; overallSavingsMs?: number; overallSavingsBytes?: number };
+  details?: { type?: string; data?: string; items?: unknown; overallSavingsMs?: number; overallSavingsBytes?: number };
 }
 
 // Keep what rooms use; drop screenshots (except the first-screen one), traces and long tables.
@@ -59,12 +71,15 @@ export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
   const audits: Record<string, PsiAudit> = {};
   for (const [id, a] of Object.entries(rawAudits)) {
     if (DROP_AUDITS.has(id)) continue;
-    const items = Array.isArray(a.details?.items)
-      ? a.details.items
+    const raw = a.details?.items;
+    const items = Array.isArray(raw)
+      ? raw
           .filter((i): i is Record<string, unknown> => !!i && typeof i === "object")
           .slice(0, ITEMS_PER_AUDIT)
           .map(flattenItem)
-      : undefined;
+      : a.details?.type === "checklist" && raw && typeof raw === "object"
+        ? checklistRows(raw as Record<string, unknown>)
+        : undefined;
     audits[id] = {
       id,
       title: a.title ?? id,

@@ -5,6 +5,7 @@ import { load, type CheerioAPI } from "cheerio";
 import { flesch } from "flesch";
 import { syllable } from "syllable";
 import { CHROME, visibleText, wordCount } from "../relevance/terms";
+import { bodyText } from "../scout/text";
 
 
 // Main text: Defuddle over linkedom (PLAN's first choice), with a strip-tags fallback when it is
@@ -52,10 +53,15 @@ export function jsShellSignals(html: string, $: CheerioAPI): string[] {
 
 const COMMON = /\b(the|and|of|to|in|is|for|you|with|on|that|are|we|your|our)\b/gi;
 
+// Share of the words that are common English words: about a quarter in English prose.
+export function englishShare(text: string): number {
+  const words = wordCount(text);
+  return words ? (text.match(COMMON)?.length ?? 0) / words : 0;
+}
+
 export function looksEnglish(lang: string | null, text: string): boolean {
   if (lang && !/^en\b/i.test(lang)) return false;
-  const words = wordCount(text);
-  return words > 0 && (text.match(COMMON)?.length ?? 0) / words >= 0.08;
+  return englishShare(text) >= 0.08;
 }
 
 // Flesch Reading Ease over real sentences (three words or more); null under 100 words.
@@ -282,4 +288,73 @@ export function externalCitations(contentHtml: string, pageUrl: string): number 
     }
   });
   return hosts.size;
+}
+
+// A letter opening part-way down the page ("Dear Neighbour"), outside quotes, testimonials,
+// reviews, samples and templates, and outside links, list items and buttons (where "Dear ..." is
+// a title, such as a book's). Lines from bodyText, which keeps each block on its own line, so a
+// salutation is never glued to the button before it. It counts only with a letter's shape: prose
+// of two sentences and 40 words or more, then a sign-off ("Best wishes,").
+const QUOTED =
+  "blockquote,q,pre,code,textarea,a,li,button,label,figcaption,summary,option,[class*=testimonial i],[class*=review i],[class*=template i],[class*=sample i],[class*=example i]";
+const SALUTATION = /^dear\s+\p{L}[\p{L}'’-]*(?:\s+\p{L}[\p{L}'’-]*){0,2}\s*[,:]?$/iu;
+const SIGN_OFF =
+  /^(?:yours(?:\s+(?:sincerely|faithfully|truly|ever))?|sincerely|(?:with\s+)?(?:best|kind|warm|warmest)\s+(?:wishes|regards)|(?:kind\s+)?regards|many\s+thanks|thank\s+you|thanks|with\s+(?:love|thanks|gratitude))\s*[,.!]?$/iu;
+
+export function letterOpening(html: string): { text: string; at: number; wordsBefore: number } | null {
+  const $ = load(html);
+  $(CHROME).remove();
+  const full = bodyText($).split("\n");
+  // below <body>: a body class such as "page-template-default" must not remove the whole page
+  $("body").find(QUOTED).remove();
+  const kept = new Set(bodyText($).split("\n"));
+  const length = full.join("\n").length;
+  const letterShaped = (from: number) => {
+    const end = full.findIndex((l, i) => i > from && SIGN_OFF.test(l.trim()));
+    if (end < 0 || end - from > 60) return false;
+    const prose = full.slice(from + 1, end).join(" ");
+    return wordCount(prose) >= 40 && (prose.match(/[.!?](?:\s|$)/g)?.length ?? 0) >= 2;
+  };
+  let offset = 0;
+  let words = 0;
+  for (const [i, line] of full.entries()) {
+    if (SALUTATION.test(line) && kept.has(line) && offset / length >= 0.15 && words >= 150 && letterShaped(i))
+      return { text: line, at: Math.round((offset / length) * 100) / 100, wordsBefore: words };
+    offset += line.length + 1;
+    words += wordCount(line);
+  }
+  return null;
+}
+
+// Whether the largest element Google's browser showed (an image, by its alt text) is in the server
+// HTML. False means scripts added at least that image after the HTML arrived. Null when the element
+// is not an image or its alt is too short to match. Lighthouse cuts long values with "…", so a
+// prefix of the alt is enough. Alone it is a note; with an empty-list line (emptyStateLine) the
+// HTML text is taken as incomplete and not judged.
+export const PARTIAL_HTML =
+  "The largest image Google's test browser showed is not in the server HTML, and that HTML reads as an empty list in places, so what visitors see was not judged from it.";
+export const IMAGE_NOT_IN_HTML = "The largest image Google's test browser showed is not in the server HTML; the page was judged from its HTML text as sent.";
+
+// A short line that reads as a list waiting for scripts to fill it: "0 cabins found", "No results",
+// "Loading...". Null when there is none. Each arm needs a list noun, or a bare "Loading" line, so an
+// ordinary heading ("Loading speed matters", "No hidden fees found") never matches.
+const LIST_NOUN = String.raw`(?:results?|listings?|matches|items?|products?|entries)`;
+const EMPTY_LINE = new RegExp(
+  String.raw`^(?:0\s+(?:[\p{L}-]+\s+)?(?:${LIST_NOUN}|found)\b|no\s+(?:[\p{L}-]+\s+){0,2}${LIST_NOUN}(?:\s+(?:found|available))?\b|(?:loading|please wait)\s*(?:…|\.{1,3})?$|.*\b(?:showing|found)\s+0\b)`,
+  "iu",
+);
+export function emptyStateLine(text: string): string | null {
+  return text.split("\n").map((l) => l.trim()).find((l) => wordCount(l) <= 8 && EMPTY_LINE.test(l)) ?? null;
+}
+
+export function mainImageInHtml(html: string, snippet: string | null): boolean | null {
+  if (!snippet) return null;
+  const img = load(snippet)("img").first();
+  if (!img.length || !/^\s*<img\b/i.test(snippet)) return null;
+  // Lighthouse cuts long values with "…"; the PSI trim cuts a long snippet with "...".
+  const alt = (img.attr("alt") ?? "").replace(/\s+/g, " ").trim().replace(/(?:…|\.\.\.)$/, "").trim();
+  if (alt.length < 3) return null;
+  const $ = load(html);
+  const lower = alt.toLowerCase();
+  return $("[alt]").toArray().some((el) => ($(el).attr("alt") ?? "").replace(/\s+/g, " ").trim().toLowerCase().startsWith(lower)) || html.includes(alt);
 }

@@ -59,6 +59,12 @@ function firstSnippet(a: PsiAudit | undefined): string | null {
   return null;
 }
 
+// The element Lighthouse timed as the main content, as its source snippet. Shared with Relevance and Content.
+export function lcpSnippet(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): string | null {
+  const lcpAudit = ["lcp-breakdown-insight", "largest-contentful-paint-element", "lcp-discovery-insight"].map((id) => psi.audits[id]).find((a) => firstSnippet(a));
+  return firstSnippet(lcpAudit);
+}
+
 function elementType(snippet: string | null): "image" | "video" | "text" | "unknown" {
   if (!snippet) return "unknown";
   if (/^<(img|picture|image|svg)\b/i.test(snippet)) return "image";
@@ -87,7 +93,17 @@ export function htmlFacts(ctx: PageContext): Fact[] {
     .map((el) => $(el).attr("href") ?? "")
     .filter((h) => !/[?&]display=(swap|optional|fallback)/.test(h));
   const chain = [...ctx.redirects.map((r) => r.url), ctx.finalUrl];
+  const encoding = ctx.headers["content-encoding"] ?? "";
   return [
+    // shortcut: bytes are counted on the decoded text, so a legacy-charset page is off by a few percent; count raw bytes in safeFetch if the figure must be exact.
+    ...(ctx.htmlTruncated ? [] : [{ id: "speed.html_bytes", value: Buffer.byteLength(ctx.html), source: "html" as const, label: "Size of the page HTML before compression (bytes)" }]),
+    {
+      id: "speed.html_compressed",
+      value: /\b(gzip|br|deflate|zstd)\b/i.test(encoding),
+      source: "headers",
+      label: "The server sent the page HTML compressed",
+      evidence: encoding ? clip(`content-encoding: ${encoding}`, 300) : "no content-encoding header",
+    },
     { id: "speed.script_count", value: ctx.resources.scripts.length, source: "html", label: "Script files the page loads" },
     { id: "speed.third_party_script_hosts", value: thirdParty.slice(0, 20), source: "html", label: "Other companies' servers the page loads scripts from" },
     {
@@ -140,8 +156,7 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     });
   if (breakdown.length) facts.push({ id: "psi.score_breakdown", value: breakdown, source: "psi", label: "How Lighthouse weighs each lab metric" });
 
-  const lcpAudit = ["lcp-breakdown-insight", "largest-contentful-paint-element", "lcp-discovery-insight"].map((id) => psi.audits[id]).find((a) => firstSnippet(a));
-  const snippet = firstSnippet(lcpAudit);
+  const snippet = lcpSnippet(psi);
   if (snippet) {
     facts.push(
       { id: "psi.lcp_element", value: clip(snippet, 300), source: "psi", label: "The element Lighthouse timed as the main content", evidence: clip(snippet, 300) },
@@ -162,9 +177,23 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
       const urls = (a.items ?? []).map((r) => r.url).filter((u): u is string => typeof u === "string" && !!u);
       if (urls.length) value.urls = urls.slice(0, 10).map((u) => clip(u, 200));
     }
-    const ev = a.displayValue || firstSnippet(a) || String(Object.values(a.items?.[0] ?? {}).find((v) => typeof v === "string") ?? "");
+    // Lighthouse's own checklist of the parts that failed (the document check: noRedirects,
+    // serverResponseIsFast, usesCompression), when the result carries it.
+    const parts = (a.items ?? []).filter((r) => typeof r.part === "string" && typeof r.passed === "boolean");
+    const failedParts = parts.filter((r) => !r.passed);
+    if (parts.length) value.failedParts = failedParts.map((r) => r.part as string);
+    const partLabels = failedParts.map((r) => r.label).filter((l): l is string => typeof l === "string" && !!l).join("; ");
+    const ev =
+      [a.displayValue, partLabels].filter(Boolean).join(". ") || firstSnippet(a) || (parts.length ? "" : String(Object.values(a.items?.[0] ?? {}).find((v) => typeof v === "string") ?? ""));
     facts.push({ id: `psi.audit_${snake(id)}`, value, source: "psi", label: a.title, ...(ev ? { evidence: clip(ev, 300) } : {}) });
   }
+  const doc = psi.audits["document-latency-insight"];
+  if (typeof doc?.score === "number" && !SKIP_MODES.has(doc.scoreDisplayMode))
+    facts.push({ id: "psi.document_test", value: doc.score >= 0.9 ? "pass" : "fail", source: "psi", label: "Google's check of the page's own request: redirects, first byte, compression" });
+  // The protocol Google's Chrome used for the page itself (the app's own fetch always speaks HTTP/1.1).
+  const page = (psi.audits["network-requests"]?.items ?? []).find((r) => r.resourceType === "Document" && typeof r.statusCode === "number" && r.statusCode >= 200 && r.statusCode < 300);
+  if (typeof page?.protocol === "string" && page.protocol)
+    facts.push({ id: "psi.document_protocol", value: page.protocol, source: "psi", label: "HTTP version Google's test browser used for the page", evidence: clip(`${page.protocol} ${page.url ?? ""}`.trim(), 300) });
   if (psi.runWarnings.length) facts.push({ id: "psi.run_warnings", value: psi.runWarnings.map((w) => clip(w, 200)), source: "psi", label: "Warnings from Google's test run" });
   return facts;
 }
@@ -191,7 +220,34 @@ function draft(target: Target, severity: Severity, factIds: string[], over: Part
 }
 
 const num = (v: FactValue | undefined) => (typeof v === "number" ? v : null);
+
+// The page HTML sent uncompressed, with its size when the whole page was read.
+function compressionDraft(F: Record<string, Fact>, confidence: Draft["confidence"], line?: string): Draft {
+  const bytes = num(F["speed.html_bytes"]?.value);
+  const severity: Severity = (bytes ?? 0) >= 100_000 ? "medium" : "low";
+  // The app's own request got it compressed while Google's browser did not (a host or CDN that
+  // answers browsers differently): say whose request it was, and cite only what agrees.
+  const ownCompressed = F["speed.html_compressed"]?.value === true;
+  const size = bytes !== null && bytes >= 1000 ? `${Math.round(bytes / 1000)} KB` : null;
+  return draft("compression", severity, ["psi.audit_document_latency_insight", "speed.html_bytes", ...(ownCompressed ? [] : ["speed.html_compressed"])].filter((x) => F[x]), {
+    title: ownCompressed
+      ? "Google's test browser received the page's HTML uncompressed"
+      : size
+        ? `The page's HTML is ${size} to download because it is sent uncompressed`
+        : "The page's HTML is sent uncompressed",
+    confidence: ownCompressed ? "likely" : confidence,
+    impact: severity,
+    effort: "hours",
+    evidence: [line ?? F["speed.html_compressed"]?.evidence].filter((e): e is string => !!e),
+  });
+}
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+const HTTP_SOME_FILES = {
+  title: "Some of the page's files are still served over HTTP/1.1",
+  recommendation:
+    "The page itself loads over a newer HTTP version, but some of its files come from a server that still uses HTTP/1.1. Serve them from your main host or a CDN that provides HTTP/2, or ask their provider to turn it on.",
+};
 
 // Lighthouse 13 insight audits carry their estimate only in the display text, such as
 // "Est savings of 1,100 ms" or "Est savings of 16 KiB" (the space may be a no-break space).
@@ -244,13 +300,40 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
           title: `The page is busy for ${Math.round(tbt)} ms and slow to respond to taps (lab)`,
         }),
       );
+    const docProtocol = F["psi.document_protocol"]?.value;
     for (const [id, rule] of Object.entries(AUDIT_RULES)) {
       const f = F[`psi.audit_${snake(id)}`];
       if (!f) continue;
-      const raw = (f.value ?? {}) as { savingsMs?: number; savingsBytes?: number; urls?: string[] };
+      const raw = (f.value ?? {}) as { savingsMs?: number; savingsBytes?: number; urls?: string[]; failedParts?: string[] };
       const v = raw.savingsMs === undefined && raw.savingsBytes === undefined ? parseSavings(f.evidence) : raw;
       const banded = v.savingsMs !== undefined || v.savingsBytes !== undefined;
       const severity = savingsSeverity(v.savingsMs, v.savingsBytes, rule.severity);
+      // Google's document check bundles redirects, first byte and compression: name the part that
+      // failed. Lighthouse's own checklist says which; without it, a byte saving means compression,
+      // and a time saving is the redirect or the first byte, so with a redirect both stay, as likely.
+      if (id === "document-latency-insight") {
+        const parts = Array.isArray(raw.failedParts) ? raw.failedParts : null;
+        const bytesSaved = (v.savingsBytes ?? 0) > 0;
+        const uncompressed = parts ? parts.includes("usesCompression") : bytesSaved;
+        const redirected = parts ? parts.includes("noRedirects") : (num(F["speed.redirect_count"]?.value) ?? 0) >= 1 || !!F["psi.audit_redirects"];
+        const slow = parts ? parts.includes("serverResponseIsFast") : !bytesSaved;
+        const line = clip(`${f.label}${f.evidence ? `: ${f.evidence}` : ""}`, 200);
+        if (uncompressed) add(compressionDraft(F, "confirmed", line));
+        if (redirected)
+          add(
+            draft("redirects", severity, [f.id, ...["speed.redirect_count", "psi.audit_redirects"].filter((x) => F[x])], {
+              title: "A redirect adds a wait before the page starts to load",
+              confidence: parts ? "confirmed" : "likely",
+              evidence: [F["speed.redirect_count"]?.evidence ?? F["psi.audit_redirects"]?.evidence ?? line].map((e) => clip(e, 200)),
+            }),
+          );
+        if (!slow) continue;
+        // Below: the first byte, as the generic draft. Inferred beside a redirect, it is only likely.
+        if (!parts && redirected) {
+          add(draft("server_response", severity, [f.id], { evidence: [line], confidence: "likely", ...(banded && severity !== "high" ? { impact: severity === "medium" ? "medium" : "low" } : {}) }));
+          continue;
+        }
+      }
       add(
         draft(rule.target, severity, [f.id], {
           evidence: [clip(`${f.label}${f.evidence ? `: ${f.evidence}` : ""}`, 200)],
@@ -260,9 +343,13 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
           ...(rule.target === "render_blocking" && raw.urls?.length && raw.urls.every((u) => /\.css(?:$|[?#])/i.test(u)) ? { recommendation: RENDER_BLOCKING_CSS } : {}),
           // Script size audits on a quiet main thread (lab Total Blocking Time at or under 200 ms).
           ...(SCRIPT_SIZE_AUDITS.has(id) && tbt !== null && tbt <= TBT_MS.good ? { title: "Scripts are larger than they need to be (Google's lab test measured little blocking)" } : {}),
+          // The page itself came over a newer HTTP version: the audit is about some of its files.
+          ...(rule.target === "http_version" && typeof docProtocol === "string" && !/^http\/1/i.test(docProtocol) ? { ...HTTP_SOME_FILES, factIds: [f.id, "psi.document_protocol"] } : {}),
         }),
       );
     }
+    if (typeof docProtocol === "string" && /^http\/1/i.test(docProtocol))
+      add(draft("http_version", "low", ["psi.document_protocol"], { evidence: [clip(F["psi.document_protocol"].evidence ?? docProtocol, 200)] }));
     notes.push(
       "Lab data from one Lighthouse run on Google's test phone, not from real visitors. After a fix, do not expect real-visitor figures to change at once.",
       "Interaction speed for real visitors (INP) needs field data; Total Blocking Time is the lab stand-in.",
@@ -320,6 +407,17 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
     if (Array.isArray(fonts) && fonts.length) add(draft("font_loading", "low", ["speed.google_fonts_without_swap"], { confidence: "likely" }));
     notes.push("Google's lab test was unavailable, so these causes come from the page HTML alone, before any script runs.");
   }
+
+  // The app's own fetch asked for compression and got none; skipped when Google's document check
+  // passed, or its checklist says compression passed.
+  const docParts = (F["psi.audit_document_latency_insight"]?.value as { failedParts?: string[] } | undefined)?.failedParts;
+  if (
+    F["speed.html_compressed"]?.value === false &&
+    (num(F["speed.html_bytes"]?.value) ?? 0) >= 20_000 &&
+    F["psi.document_test"]?.value !== "pass" &&
+    (!Array.isArray(docParts) || docParts.includes("usesCompression"))
+  )
+    add(compressionDraft(F, "likely"));
 
   const hops = num(F["speed.redirect_count"]?.value) ?? 0;
   if (hops >= 2)

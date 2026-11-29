@@ -33,6 +33,13 @@ const RENDER_DEPENDENT = new Set<Target>([
 
 export type Bucket = 0 | 1 | 2; // now, next, later
 
+// A measured fault that stops this page being listed in search: within one severity it goes first (order by damage).
+// Keyed on the finding, not its target: only rules on this page that tell search engines to leave it
+// out (noindex, a robots.txt rule that blocks it, a canonical naming another page). canonical_elsewhere
+// is confirmed only when the page is shown to be an inner page pointed at the home page.
+const LISTING_BLOCKERS = new Set(["searchability.noindex", "searchability.robots_blocks_page", "searchability.canonical_elsewhere"]);
+export const blocksListing = (s: Scheduled) => s.rank <= 1 && s.f.confidence === "confirmed" && LISTING_BLOCKERS.has(s.f.id);
+
 export interface Scheduled {
   f: Finding;
   rank: number; // severity rank after the critic's rulings (0 critical .. 4 info)
@@ -149,6 +156,7 @@ export function schedule(input: ChairInput): Schedule {
   const sorted = [...items].sort(
     (x, y) =>
       x.urgency - y.urgency ||
+      Number(blocksListing(y)) - Number(blocksListing(x)) ||
       IMPACT_RANK[x.f.impact] - IMPACT_RANK[y.f.impact] ||
       EFFORT_RANK[x.f.effort] - EFFORT_RANK[y.f.effort] ||
       unblocks(y) - unblocks(x) ||

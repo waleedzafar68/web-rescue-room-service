@@ -8,6 +8,7 @@ import { load, type CheerioAPI } from "cheerio";
 import { z } from "zod";
 import type { Confidence, Fact, FactValue, Finding, PageContext, PsiAudit, Room, RoomResult, ScoreLine, Severity, Target } from "@/lib/contracts";
 import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
+import { blankAlt } from "@/lib/collect/alt";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
 import { jsShellSignals } from "../content/signals";
@@ -22,7 +23,7 @@ import {
   GENERIC_LINK_TEXT,
   GROUP_TARGETS,
   LH_AUDITS,
-  NOT_TESTED,
+  notTested,
   PRINCIPLE,
   SEVERITY_WEIGHT,
   THIN_HTML,
@@ -66,6 +67,28 @@ function hasName($: CheerioAPI, el: El): boolean {
   );
 }
 
+const TOGGLE_VERB = /^(toggle|show|hide|expand|collapse|open|close)\b/i;
+// Words that make an image link's alt text a call to act (an advert line), not a long product name.
+const SENTENCE_VERB = /\b(sign up|subscribe|register|join|book|buy|order|get|find out|learn|discover|download|apply|call|click|try|visit|claim|donate|now)\b/i;
+
+// The longest run of leading words that four or more show/hide button names share, leaving at
+// least one word that differs. Names of four or more words, grouped by their first three.
+export function sharedOpening(names: string[]): { words: string; count: number } | null {
+  const groups = new Map<string, string[][]>();
+  for (const name of names) {
+    const w = name.split(" ");
+    if (w.length < 4 || !TOGGLE_VERB.test(name)) continue;
+    const key = w.slice(0, 3).join(" ").toLowerCase();
+    groups.set(key, [...(groups.get(key) ?? []), w]);
+  }
+  const best = [...groups.values()].sort((a, b) => b.length - a.length)[0];
+  if (!best || best.length < 4) return null;
+  const max = Math.min(...best.map((w) => w.length)) - 1;
+  let k = 3;
+  while (k < max && best.every((w) => w[k].toLowerCase() === best[0][k].toLowerCase())) k++;
+  return { words: best[0].slice(0, k).join(" "), count: best.length };
+}
+
 // The plan's static rule list, read from server HTML (no JavaScript ran).
 export function htmlFacts(html: string): Fact[] {
   const $ = load(html, { sourceCodeLocationInfo: true });
@@ -97,6 +120,11 @@ export function htmlFacts(html: string): Fact[] {
   );
   const alts = [...new Set(imgs.map((el) => norm($(el).attr("alt") ?? "")).filter(Boolean))].slice(0, 20).map((a) => clip(a, 120));
   push("alt_text_sample", alts, "Alt texts on the page (first 20)");
+  const blank = blankAlt($, imgs);
+  push("img_described", blank.described, "Images with a description (non-empty alt)");
+  push("img_empty_alt", blank.blank.length, "Images marked as decoration (alt=\"\")", blank.blank[0] ? tagOf(html, blank.blank[0]) : undefined);
+  push("img_empty_alt_in_links", blank.inLinks, "Images marked as decoration inside links");
+  push("img_all_empty_alt", blank.allBlank, "Every image is marked as decoration and none has a description");
 
   const labelFor = new Set($("label[for]").toArray().map((l) => $(l).attr("for")));
   const fields = $("input, select, textarea")
@@ -120,9 +148,70 @@ export function htmlFacts(html: string): Fact[] {
   push("generic_link_texts", generic.slice(0, 10), "Links whose text does not say where they go");
   push("link_text_sample", [...new Set(linkTexts.filter((t) => t && t.length <= 80))].slice(0, 30), "Link texts on the page (first 30)");
 
+  push("link_count", links.length, "Links on the page");
+
   const controls = [...links, ...$("button, [role=button]").toArray().filter(visible)];
   const nameless = controls.filter((el) => !hasName($, el));
   push("nameless_controls", nameless.length, "Buttons and links with no accessible name", nameless[0] ? tagOf(html, nameless[0]) : undefined);
+
+  // Image links: when the image is the whole link, its alt text is the link's name. Left out when
+  // another link shows the same words (a card's picture and its title): that alt is a name, not a line.
+  const textCount = new Map<string, number>();
+  for (const t of linkTexts) if (t) textCount.set(t.toLowerCase(), (textCount.get(t.toLowerCase()) ?? 0) + 1);
+  const imageLinks = links.flatMap((el) => {
+    const pics = $(el).find("img").toArray().filter(visible);
+    const alt = pics.length === 1 ? norm($(pics[0]).attr("alt") ?? "") : "";
+    const own = norm($(el).text());
+    const named = ["aria-label", "aria-labelledby"].some((a) => ($(el).attr(a) ?? "").trim()); // the aria name wins over the alt
+    const shown = (textCount.get(alt.toLowerCase()) ?? 0) - (own ? 1 : 0) > 0;
+    return alt && !named && !shown && (!own || own.toLowerCase() === alt.toLowerCase()) ? [`${clip(alt, 120)} -> ${clip(($(el).attr("href") ?? "").trim(), 100)}`] : [];
+  });
+  push("image_links", [...new Set(imageLinks)].slice(0, 10), "Image links: alt text and where the link goes (first 10)");
+
+  // Button names, as a screen reader would announce them.
+  const buttons = $("button, [role=button], input[type=button i], input[type=submit i]").toArray().filter(visible);
+  const buttonName = (el: El) => norm($(el).attr("aria-label") ?? "") || norm($(el).text()) || norm($(el).attr("value") ?? "");
+  const names = [...new Set(buttons.map(buttonName).filter(Boolean))];
+  push("button_name_sample", names.slice(0, 30).map((t) => clip(t, 120)), "Button names on the page (first 30)");
+  // Only buttons that show or hide something (aria-expanded or aria-controls): their state already says so.
+  const toggleNames = [...new Set(buttons.filter((el) => $(el).is("[aria-expanded], [aria-controls]")).map(buttonName).filter(Boolean))];
+  const opening = sharedOpening(toggleNames);
+  push("button_shared_opening", opening?.words ?? null, "Words that several show/hide buttons all start with");
+  push("button_shared_opening_count", opening?.count ?? 0, "Show/hide buttons that start with the same words");
+
+  // Tabs built as links: a tab-script data attribute on two or more links in one container, each
+  // opening part of this page (an in-page or empty address, or a panel the attribute names). A strip
+  // of links to separate pages that marks the current one (aria-current) is navigation, not tabs.
+  const tabAttr = (el: El) => Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).filter(([a]) => /^data-tabs?(-|$)/i.test(a));
+  const toggled = (el: El) => /^(tab|pill)$/i.test($(el).attr("data-toggle") ?? "");
+  const inPage = (el: El) => /^(#|javascript:|$)/i.test(($(el).attr("href") ?? "").trim());
+  const panelNamed = (el: El) => tabAttr(el).some(([, v]) => { const id = v.trim().replace(/^#/, ""); return !!id && /^[\w-]+$/.test(id) && $(`[id="${id}"]`).length > 0; });
+  const tabby = links.filter((el) => toggled(el) || (tabAttr(el).length > 0 && (inPage(el) || panelNamed(el))));
+  const strips = new Map<unknown, El[]>();
+  for (const el of tabby) {
+    const box = $(el).parent().closest("ul, ol, nav, div, section")[0]; // from the parent: the link's own class must not make it its own group
+    strips.set(box, [...(strips.get(box) ?? []), el]);
+  }
+  const tabLinks = [...strips.values()].filter((s) => s.length >= 2 && !s.some((el) => $(el).is("[aria-current]:not([aria-current='false' i])"))).flat();
+  push("tab_links", tabLinks.length, "Links coded as tabs (tab-script attributes, two or more together)", tabLinks[0] ? tagOf(html, tabLinks[0]) : undefined);
+  push("tab_link_texts", [...new Set(tabLinks.map((el) => norm($(el).text())).filter(Boolean))].slice(0, 10).map((t) => clip(t, 80)), "Texts of the links coded as tabs (first 10)");
+  push("tab_roles", $("[role=tab], [role=tablist], [role=tabpanel], [aria-selected]").length, "Elements with tab roles or aria-selected");
+  push("live_regions", $('[aria-live]:not([aria-live="off" i]), [role=status], [role=alert], [role=log], output').length, "Live regions that announce changes");
+
+  // Widgets whose behaviour a scan of the HTML cannot test.
+  // A menu button (aria-haspopup) is counted once, as a drop-down menu.
+  const toggles = new Set([...$("[aria-expanded]").toArray(), ...buttons.filter((el) => TOGGLE_VERB.test(buttonName(el)))].filter((el) => visible(el) && !$(el).is('[aria-haspopup]:not([aria-haspopup="false" i])')));
+  // Carousel roots by whole class name, so "carousel-item" or "no-carousel" is not a second carousel.
+  const carousel = (el: El) => /^carousel$/i.test($(el).attr("aria-roledescription") ?? "") || ($(el).attr("class") ?? "").split(/\s+/).some((c) => /^(carousel|owl-carousel|swiper|swiper-container|slick-slider|splide)$/i.test(c));
+  const carousels = $("[aria-roledescription], [class]").toArray().filter((el) => carousel(el) && visible(el) && !$(el).parents().toArray().some(carousel)).length;
+  const widgets: [number, string, string][] = [
+    [toggles.size, "show/hide button", "show/hide buttons"],
+    [tabLinks.length || $("[role=tab]").length, "tab link", "tab links"],
+    [carousels, "carousel", "carousels"],
+    [$("dialog, [role=dialog], [role=alertdialog]").length, "pop-up dialog", "pop-up dialogs"],
+    [$('[aria-haspopup]:not([aria-haspopup="false" i])').toArray().filter(visible).length, "drop-down menu", "drop-down menus"],
+  ];
+  push("widgets", widgets.filter(([k]) => k > 0).map(([k, one, many]) => plural(k, one, many)), "Interactive widgets in the server HTML");
 
   const auto = $("video[autoplay], audio[autoplay]").toArray().filter((el) => $(el).attr("controls") === undefined);
   const unmuted = auto.filter((el) => $(el).attr("muted") === undefined);
@@ -171,6 +260,12 @@ function lhFacts(cat: { score: number | null; auditRefs: { id: string; weight: n
   facts.push(
     { id: "a11y.lh_checks_passed", value: passed, source: "psi", label: "Lighthouse accessibility checks passed" },
     { id: "a11y.lh_weight", value: { total, passed: passedWeight }, source: "psi", label: "Lighthouse check weights (all, passed)" },
+    {
+      id: "a11y.lh_not_applicable",
+      value: cat.auditRefs.filter((r) => audits[r.id]?.scoreDisplayMode === "notApplicable").map((r) => r.id),
+      source: "psi",
+      label: "Lighthouse accessibility checks that found nothing to test on the page",
+    },
   );
   return facts;
 }
@@ -180,18 +275,23 @@ interface Fail {
   confidence: Confidence;
   title: string;
   evidence?: string[];
+  recommendation?: string; // replaces the target's ADVICE wording
+  advisory?: boolean; // this failure is shown as an advisory, never scored
 }
 interface StaticCheck {
   target: Target;
+  slug?: string; // finding id access.<slug>, kept apart from the target's own finding
   check: string;
   factIds: string[];
   inLighthouse: boolean; // Lighthouse runs the same check, so its result wins when PSI worked
   advisory?: boolean; // shown, never scored (the plan's keyboard smells)
   absence?: boolean; // fails on something missing: skipped when the server HTML is an empty shell
+  extra?: true; // added after the plan's list: a pass is not counted or listed, so scores of pages it passes are unchanged
   run(F: Record<string, Fact>): Fail | null;
 }
 
 const n = (F: Record<string, Fact>, id: string) => (typeof F[id]?.value === "number" ? (F[id].value as number) : 0);
+const strs = (F: Record<string, Fact>, id: string) => (Array.isArray(F[id]?.value) ? (F[id].value as string[]) : []);
 const ev = (F: Record<string, Fact>, id: string) => (F[id]?.evidence ? [clip(F[id].evidence!, 200)] : undefined);
 const plural = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
 
@@ -314,6 +414,108 @@ export const STATIC_CHECKS: StaticCheck[] = [
           }
         : null,
   },
+  {
+    target: "image_alt",
+    check: "Images that show something have a description",
+    factIds: ["a11y.img_count", "a11y.img_described", "a11y.img_empty_alt", "a11y.img_empty_alt_in_links", "a11y.img_all_empty_alt"],
+    inLighthouse: false,
+    extra: true,
+    run: (F) => {
+      if (F["a11y.img_all_empty_alt"]?.value !== true) return null;
+      const count = n(F, "a11y.img_count");
+      const blank = n(F, "a11y.img_empty_alt");
+      const inLinks = n(F, "a11y.img_empty_alt_in_links");
+      return {
+        severity: "medium",
+        confidence: "likely",
+        title: `None of the ${count} images has a description: ${blank === count ? "every one is" : `${blank} are`} marked as decoration`,
+        recommendation: `An empty alt (alt="") tells screen readers and search engines to skip an image. That is right for decoration, but unlikely to be right for all ${blank}${inLinks ? `, and ${inLinks} of them are inside links` : ""}. Give each image that shows something a visitor needs (a product, a screenshot, a person, a chart) a short description, and keep alt="" only for decoration.`,
+        evidence: ev(F, "a11y.img_empty_alt"),
+      };
+    },
+  },
+  {
+    target: "button_names",
+    slug: "wordy_button_names",
+    check: "Show/hide buttons lead with the words that differ",
+    factIds: ["a11y.button_shared_opening", "a11y.button_shared_opening_count", "a11y.button_name_sample"],
+    inLighthouse: false,
+    extra: true,
+    run: (F) => {
+      const k = n(F, "a11y.button_shared_opening_count");
+      const opening = F["a11y.button_shared_opening"]?.value;
+      if (k < 4 || typeof opening !== "string") return null;
+      // The page's own words stay in the evidence: title and advice reach the model's task text.
+      const words = opening.split(" ").length;
+      return {
+        severity: "low",
+        confidence: "likely",
+        title: `${k} show/hide buttons all start with the same ${words} words, so the useful words come last`,
+        recommendation: `Put the words that differ first and drop the repeated opening: the open or closed state a show/hide button announces (aria-expanded) already says it shows or hides something. A screen-reader user moving from button to button then hears the topic at once, not the same ${words} words ${k} times.`,
+        evidence: strs(F, "a11y.button_name_sample").filter((t) => t.toLowerCase().startsWith(opening.toLowerCase())).slice(0, 3),
+      };
+    },
+  },
+  {
+    target: "aria_usage",
+    slug: "tabs_as_links",
+    check: "Tabs are announced as tabs",
+    factIds: ["a11y.tab_links", "a11y.tab_roles", "a11y.live_regions", "a11y.lh_not_applicable"],
+    inLighthouse: false,
+    extra: true,
+    run: (F) => {
+      const k = n(F, "a11y.tab_links");
+      if (k < 2 || n(F, "a11y.tab_roles") !== 0) return null;
+      // Google's browser found no element whose role needs a parent or children (as role="tab" and
+      // role="tablist" do), so no script added tab roles after the HTML arrived.
+      const na = strs(F, "a11y.lh_not_applicable");
+      const rendered = na.includes("aria-required-parent") && na.includes("aria-required-children");
+      const evidence = [...(ev(F, "a11y.tab_links") ?? []), ...strs(F, "a11y.tab_link_texts").slice(0, 2)];
+      if (!rendered)
+        return {
+          severity: "low",
+          confidence: "hypothesis",
+          advisory: true,
+          title: `${k} tabs look like plain links in the page code: check a screen reader calls them tabs`,
+          recommendation: `The HTML the server sends has no tab roles on these links. A script may add them when the page loads, which this check could not confirm. Open the page with a screen reader and move to the tabs: it should say "tab, 1 of ${k}, selected". If it says "link", ask your developer to add tab roles or turn each tab into a normal link.`,
+          evidence,
+        };
+      return {
+        severity: "medium",
+        confidence: "likely",
+        title: `${k} tabs are built as plain links, so screen readers do not announce them as tabs`,
+        recommendation: `Today a screen reader hears ${k} ordinary links: it is not told they are tabs or which one is open${n(F, "a11y.live_regions") === 0 ? ", and nothing on the page announces that the content below changed" : ""}. Mark them up as tabs (role="tablist" on the list, role="tab" with aria-selected on each tab, role="tabpanel" on each panel, arrow keys to move between tabs), or make each one a normal link to its own page.`,
+        evidence,
+      };
+    },
+  },
+  {
+    target: "link_text",
+    slug: "image_link_names",
+    check: "Image links have short names",
+    factIds: ["a11y.image_links"],
+    inLighthouse: false,
+    advisory: true, // a long name is not a failure (WCAG sets no length): shown, never scored
+    extra: true,
+    run: (F) => {
+      // A sentence, not a long name: eight words or more with a call to act or end punctuation.
+      const sentence = (alt: string) => alt.split(/\s+/).filter(Boolean).length >= 8 && (/[.!?]$/.test(alt) || SENTENCE_VERB.test(alt));
+      const wordy = strs(F, "a11y.image_links")
+        .filter((e) => sentence(e.slice(0, e.lastIndexOf(" -> ")).trim()))
+        .sort((a, b) => b.length - a.length);
+      const k = wordy.length;
+      return k
+        ? {
+            severity: "low",
+            confidence: "likely",
+            title: `${k} image link${k === 1 ? " reads" : "s read"} out a whole sentence instead of a short name`,
+            recommendation:
+              'When an image is the whole link, a screen reader reads its alt text as the link\'s name. Start with the name of the page or service the link opens and keep it short, such as "[service name]: sign up", instead of repeating the wording on the picture.',
+            evidence: wordy.slice(0, 3).map((x) => clip(x, 200)),
+          }
+        : null;
+    },
+  },
 ];
 
 type Draft = Omit<Finding, "id" | "room">;
@@ -332,7 +534,7 @@ function draft(target: Target, fail: Fail, factIds: string[], over: Partial<Draf
     effort: adv.effort,
     // Impact follows the severity, so a low finding never outranks a medium one on impact alone.
     impact: fail.severity === "critical" || fail.severity === "high" ? "high" : fail.severity === "medium" ? "medium" : "low",
-    recommendation: adv.recommendation,
+    recommendation: fail.recommendation ?? adv.recommendation,
     ...(fail.evidence?.length ? { evidence: fail.evidence } : {}),
     ...(adv.learnMoreUrl ? { learnMoreUrl: adv.learnMoreUrl } : {}),
     ...over,
@@ -343,10 +545,11 @@ function draft(target: Target, fail: Fail, factIds: string[], over: Partial<Draf
 export function analyse(facts: Fact[]) {
   const F = Object.fromEntries(facts.map((f) => [f.id, f]));
   const psiOk = F["a11y.psi_status"]?.value === "ok";
-  const byTarget = new Map<Target, Draft>();
-  const add = (d: Draft) => {
-    const prev = byTarget.get(d.target);
-    if (!prev) return void byTarget.set(d.target, d);
+  // Keyed on the finding's slug (its target unless a check names its own).
+  const byTarget = new Map<string, Draft>();
+  const add = (d: Draft, key: string = d.target) => {
+    const prev = byTarget.get(key);
+    if (!prev) return void byTarget.set(key, d);
     prev.factIds = [...new Set([...prev.factIds, ...d.factIds])];
     prev.evidence = [...new Set([...(prev.evidence ?? []), ...(d.evidence ?? [])])].slice(0, 3);
     // The more severe problem names the finding, so its title and advice match its severity.
@@ -374,6 +577,7 @@ export function analyse(facts: Fact[]) {
   }
 
   const failed: { check: StaticCheck; fail: Fail }[] = [];
+  const advised: StaticCheck[] = []; // extra checks that failed as an advisory
   let passed = 0;
   for (const check of STATIC_CHECKS) {
     if (psiOk && check.inLighthouse) continue;
@@ -381,34 +585,38 @@ export function analyse(facts: Fact[]) {
     if (!check.factIds.some((id) => F[id])) continue; // facts missing: the check did not run
     const fail = check.run(F);
     if (!fail) {
-      if (!check.advisory) passed++;
+      if (!check.advisory && !check.extra) passed++;
       continue;
     }
-    if (!check.advisory) failed.push({ check, fail });
-    add(draft(check.target, fail, check.factIds.filter((id) => F[id]), check.advisory ? { kind: "advisory" } : {}));
+    const advisory = check.advisory || fail.advisory;
+    if (!advisory) failed.push({ check, fail });
+    else if (check.extra) advised.push(check);
+    add(draft(check.target, fail, check.factIds.filter((id) => F[id]), advisory ? { kind: "advisory" } : {}), check.slug ?? check.target);
   }
 
   // Always one coverage advisory: what did not run on this page, then what no scan can test.
-  if (F["a11y.psi_status"])
+  if (F["a11y.psi_status"]) {
+    const untested = psiOk ? notTested(F) : null;
     byTarget.set("audit_coverage", {
       kind: "advisory",
-      title: psiOk ? NOT_TESTED.title : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
+      title: untested ? untested.title : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
       severity: "info",
       status: "not-measured",
       confidence: "confirmed",
-      factIds: ["a11y.psi_status", ...(F["a11y.lh_checks_passed"] ? ["a11y.lh_checks_passed"] : []), ...(thin ? ["a11y.html_text_words", "a11y.js_shell"] : [])],
+      factIds: [...(untested ? untested.factIds : ["a11y.psi_status"]), ...(thin ? ["a11y.html_text_words", "a11y.js_shell"] : [])],
       target: "audit_coverage",
       action: "change",
       effort: "hours",
       impact: "low",
       recommendation: [
         ...(thin ? [psiOk ? THIN_HTML.psiOk : THIN_HTML.psiDown] : []),
-        psiOk ? NOT_TESTED.recommendation : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
+        untested ? untested.recommendation : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
       ].join(" "),
     });
+  }
 
-  const findings: Finding[] = [...byTarget.values()]
-    .map(({ evidence, ...d }) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `access.${d.target}`, room: "access" as const }))
+  const findings: Finding[] = [...byTarget.entries()]
+    .map(([key, { evidence, ...d }]) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `access.${key}`, room: "access" as const }))
     .sort(byKindAndSeverity());
 
   let score: number | null = null;
@@ -460,11 +668,13 @@ export function analyse(facts: Fact[]) {
     const fin = finalScore(r.raw, scored);
     score = fin.score;
     gradeLetter = grade(score);
-    const lines: ScoreLine[] = STATIC_CHECKS.filter((c) => !c.advisory && c.factIds.some((id) => F[id])).map((c) => {
+    // An extra check is listed only when it failed, so pages it passes keep their lines.
+    const listed = (c: StaticCheck) => !c.extra || advised.includes(c) || failed.some((x) => x.check === c);
+    const lines: ScoreLine[] = STATIC_CHECKS.filter((c) => !c.advisory && c.factIds.some((id) => F[id]) && listed(c)).map((c) => {
       const hit = failed.find((x) => x.check === c);
       return {
         check: c.check,
-        result: hit ? "fail" : "pass",
+        result: hit ? "fail" : advised.includes(c) ? "advisory" : "pass",
         points: hit ? -round1((SEVERITY_WEIGHT[hit.fail.severity] * CONFIDENCE_FACTOR[hit.fail.confidence] * 20) / r.checks) : 0,
         factIds: c.factIds.filter((id) => F[id]),
       };
@@ -490,12 +700,10 @@ export function analyse(facts: Fact[]) {
   return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin };
 }
 
+// No length limits here: one over-long item would void the whole answer. Code clips and slices.
 const AnswerSchema = z.object({
-  top: z.array(z.object({ findingId: z.string(), why: z.string().min(1).max(400) })).max(3),
-  review: z
-    .array(z.object({ target: z.enum(["image_alt", "link_text"]), quote: z.string().min(1).max(200), note: z.string().min(1).max(300) }))
-    .max(3)
-    .default([]),
+  top: z.array(z.object({ findingId: z.string(), why: z.string() })),
+  review: z.array(z.object({ target: z.enum(["image_alt", "link_text"]), quote: z.string(), note: z.string() })).default([]),
 });
 
 export const room: Room = {
@@ -526,25 +734,27 @@ export const room: Room = {
     const list = (id: string) => (Array.isArray(F[id]?.value) ? (F[id].value as string[]) : []);
     const alts = list("a11y.alt_text_sample");
     const linkTexts = list("a11y.link_text_sample");
+    const buttonNames = list("a11y.button_name_sample");
+    const imageLinks = list("a11y.image_links");
     if (llm && (issues.length || alts.length || linkTexts.length)) {
       const r = await llm.json({
         system: ACCESS_SYSTEM,
         task: `1. Pick up to three of these findings that block the most visitors, most serious first, and say in one plain sentence why each matters. Your order is used only between findings of the same severity. In "why", first say what was measured for that finding (a count, an element or a check named in its row or its evidence), then who it affects. State an effect (cannot reach content, cannot use a form) only when a fact shows it.
 Findings (id | severity | title | fix):
 ${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n") || "(none)"}
-2. Optionally flag up to three alt texts or link texts from the page evidence that look unhelpful (a file name, "image", "click here"). Quote each exactly.
+2. Optionally flag up to three alt texts or link texts from the page evidence that look unhelpful (a file name, "image", "click here"). Quote each exactly. For an image link, flag alt text that repeats an advert line or describes the picture instead of naming where the link goes.
 Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"target":"image_alt","quote":"...","note":"..."}]}. Examples show the shape and tone only; take every detail from this page's findings. Example 1: {"top":[{"findingId":"access.example_one","why":"Two photos have no description, so screen-reader users hear only that an image is there."}],"review":[]}. Example 2: {"top":[],"review":[{"target":"link_text","quote":"Read more","note":"Out of context, a screen-reader user cannot tell where this link goes."}]}`,
         facts: promptFacts(facts),
         evidence: `${issues
           .filter((f) => f.evidence?.length)
           .map((f) => `${f.id}: ${f.evidence!.map((q) => `"${q}"`).join(" | ")}`)
-          .join("\n")}\n\nImage alt texts:\n${alts.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nLink texts:\n${linkTexts.map((t) => `- ${t}`).join("\n") || "(none)"}`.trim(),
+          .join("\n")}\n\nImage alt texts:\n${alts.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nLink texts:\n${linkTexts.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nImage links (alt text -> address):\n${imageLinks.map((t) => `- ${t}`).join("\n") || "(none)"}\n\nButton names:\n${buttonNames.map((t) => `- ${t}`).join("\n") || "(none)"}`.trim(),
         schema: AnswerSchema,
         maxTokens: 700,
       });
       if (r.ok) {
         const ids = new Set(issues.map((f) => f.id));
-        const top = r.data.top.filter((t) => ids.has(t.findingId)).slice(0, 3);
+        const top = r.data.top.filter((t) => ids.has(t.findingId) && t.why.trim()).slice(0, 3);
         const why = new Map(top.map((t) => [t.findingId, t.why.trim()]));
         const order = top.map((t) => t.findingId);
         findings = findings
@@ -552,7 +762,9 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"
           .sort(byKindAndSeverity(order));
         // Suggested review: quoted, labelled, advisory, never scored. Invented quotes are dropped.
         // Checked per item, so a quote cannot stitch two alt or link texts together.
-        const reviews = r.data.review.filter((v) => (v.target === "image_alt" ? alts : linkTexts).some((t) => isVerbatim(v.quote, t))).slice(0, 3);
+        const reviews = r.data.review
+          .filter((v) => v.quote.trim() && v.note.trim() && (v.target === "image_alt" ? alts : linkTexts).some((t) => isVerbatim(v.quote, t)))
+          .slice(0, 3);
         for (const v of reviews)
           findings.push({
             id: `access.review_${v.target}`,

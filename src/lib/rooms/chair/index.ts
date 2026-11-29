@@ -9,7 +9,7 @@
 import { z } from "zod";
 import { ROOM_TITLES, SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib/contracts";
 import { NOW_LIMIT } from "@/lib/deliberation";
-import { assemble, codePlanFor, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
+import { assemble, blocksListing, codePlanFor, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
 
 const OFFERED = 15; // items shown to the model; the rest keep their code bucket and wording
 const MAX_TEXT = 400;
@@ -24,6 +24,7 @@ const ChairAnswer = z.object({
 
 const SYSTEM = `You are the Chair. The specialist rooms' findings are merged and the critic has ruled on their conflicts. Turn them into a repair plan a non-technical owner can follow.
 NOW is this week and holds at most three items; NEXT is within a month; LATER is the backlog. Order the top tier by damage, not effort: fix what blocks visitors first, polish later. Within a severity prefer high impact and low effort, and do first whatever unblocks other items. Never put an item before an item it depends on.
+An item marked "stops this page being listed in search" goes before other items of the same severity: a page search engines are told to skip gets no search visitors, however fast or accessible it is.
 Before keeping an item, ask: would it make the page worse for a human reader, and is it realistic for a small team to ship? Follow the critic's rulings.
 Each item's row and its quotes in <page_evidence> are all you know about this site. Name a file, number, tool or page element only when it appears there; otherwise describe it generally ("the stylesheet Google's test flagged"). If an item's row and quotes do not show what its title claims, say in its why what they do show; measured rows need no quote, so never move an item down for lacking one. A room score means "passed the automated checks that ran", never "is accessible" or "is secure".
 The owner reads why, checkIt and the summary: short sentences, everyday words, and a technical name only with a few plain words after it in brackets. Refer to items by what to do, never by id.
@@ -38,7 +39,7 @@ function rulingLine(r: Ruling): string {
 function task(sched: Schedule, input: ChairInput): string {
   const rows = sched.order.slice(0, OFFERED).map((s) => {
     const deps = s.deps.length ? ` | do after: ${s.deps.join(", ")}` : "";
-    return `- ${s.f.id} | ${ROOM_TITLES[s.f.room]} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}`;
+    return `- ${s.f.id} | ${ROOM_TITLES[s.f.room]} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}${blocksListing(s) ? " | stops this page being listed in search" : ""}`;
   });
   const gaps = input.results.filter((r) => r.degraded).map((r) => ROOM_TITLES[r.room]);
   return `Site type (the classifier's guess, not a fact): ${input.siteType.type}. Verdict (computed in code; use it): ${sched.verdict}.
@@ -91,7 +92,7 @@ export const chair: ChairStage = {
     });
     for (const s of sched.order) {
       if (!bucket.has(s.f.id)) bucket.set(s.f.id, sched.bucket.get(s.f.id)!);
-      if (s.rank === 0) bucket.set(s.f.id, 0); // critical goes first: order by damage, not effort
+      if (s.rank === 0 || blocksListing(s)) bucket.set(s.f.id, 0); // critical, then what stops the page being listed, go first: order by damage, not effort
     }
     // Nothing goes before what it depends on: a prerequisite moves up to its dependent's bucket.
     for (let changed = true, guard = 0; changed && guard <= sched.order.length; guard++) {
@@ -117,7 +118,9 @@ export const chair: ChairStage = {
       for (const d of s.deps) if (byId.has(d)) visit(byId.get(d)!);
       order.push(s);
     };
-    [...sched.order].sort((x, y) => Number(x.rank !== 0) - Number(y.rank !== 0) || at(x) - at(y)).forEach(visit);
+    // shortcut: deliberation.ts codePlan keeps its own sort; add the same key there if that path ever matters.
+    const tier = (s: Scheduled) => (s.rank === 0 ? 0 : blocksListing(s) ? 1 : 2);
+    [...sched.order].sort((x, y) => tier(x) - tier(y) || at(x) - at(y)).forEach(visit);
     // NOW holds three; that order decides who stays.
     order.filter((s) => bucket.get(s.f.id) === 0).slice(NOW_LIMIT).forEach((s) => bucket.set(s.f.id, 1));
 

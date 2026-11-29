@@ -346,7 +346,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
       const summary = r.data.summary.trim();
       const cites = [...new Set(r.data.summary_fact_ids.filter((id) => promptFacts.some((f) => f.id === id)))];
       if (summary && !/\b(score[sd]?|grade[sd]?|\d+\s*(\/|out of)\s*100)\b|\b(made|built|generated|written|created) (by|with|using) (an? )?(AI|LLM|ChatGPT|language model)\b|\bAI[- ](made|built|generated|written)\b/i.test(summary)) {
-        // As an advisory finding the reader and the plan's judge see it; it is never scored and
+        // As an advisory finding the reader and the chair see it; it is never scored and
         // never in a conflict. Without a fact to cite it stays a note.
         if (cites.length)
           findings.push(

@@ -241,12 +241,29 @@ export const COVERAGE_NOTE =
   "Automated checks catch the most common problems only: in published studies they found just over half of all issues by volume but could test only about a third of the accessibility rules (Deque), so a clean result does not mean the page works for everyone (WebAIM).";
 
 // What a passive scan cannot test, said as an advisory finding so the room card and the reader see it
-// (general WCAG practice; never page-specific). Shown whatever the score, never scored.
-export const NOT_TESTED = {
-  title: "Not tested here: keyboard use, focus, menus and sliders, and pop-up content",
-  recommendation:
-    "No automated scan can check that every link and button works with a keyboard in a sensible order with a visible focus outline, that custom controls such as menus, tabs, sliders and carousels announce their names and state, that content appearing on hover or focus can be reached and dismissed, or that moving content can be paused. Try it once: put the mouse away and press Tab through the whole page; every control should light up in turn and work with Enter.",
-};
+// (general WCAG practice), with this page's own counts from code. Shown whatever the score, never scored.
+export function notTested(F: Record<string, { value: unknown }>): { title: string; recommendation: string; factIds: string[] } {
+  const num = (id: string) => (typeof F[id]?.value === "number" ? (F[id].value as number) : 0);
+  const list = (id: string) => (Array.isArray(F[id]?.value) ? (F[id].value as string[]) : []);
+  const widgets = list("a11y.widgets");
+  const links = num("a11y.link_count");
+  const fields = num("a11y.form_field_count");
+  const linkCheckIdle = list("a11y.lh_not_applicable").includes("link-in-text-block");
+  const joined = widgets.length > 1 ? `${widgets.slice(0, -1).join(", ")} and ${widgets.at(-1)}` : widgets[0];
+  return {
+    title: "Not tested here: keyboard order, screen-reader announcements, zoom, hover and outlines",
+    recommendation: [
+      "Keyboard: press Tab from the top of the page. Every link, button and field should be reached in a sensible order with a visible outline, and focus should never vanish into a closed menu or section.",
+      widgets.length
+        ? `Screen reader: this page has ${joined}. Whether each says its name and state when used (open or closed, which tab or slide is selected) was not tested.`
+        : "Screen reader: what menus, tabs and sliders announce when used was not tested.",
+      "Zoom: at 200% text size and 400% zoom nothing should be cut off, hidden or need sideways scrolling.",
+      "Hover: anything that appears under the mouse should also appear on keyboard focus and close with Esc.",
+      `Colour: Google's test measures text contrast only. Whether ${links === 1 ? "the one link is" : links ? `the ${links} links are` : "links are"} underlined or told apart by colour alone${linkCheckIdle ? " (its link check did not apply to this page)" : ""}${fields ? `, whether the outline${fields === 1 ? " of the one form field stands" : `s of the ${fields} form fields stand`} out (3:1)` : ""}, and whether the page still reads in greyscale or a high-contrast mode were not tested.`,
+    ].join(" "),
+    factIds: ["a11y.psi_status", "a11y.lh_checks_passed", "a11y.widgets", "a11y.link_count", "a11y.form_field_count", ...(linkCheckIdle ? ["a11y.lh_not_applicable"] : [])].filter((id) => F[id]),
+  };
+}
 export const THIN_HTML = {
   psiOk: "This page's HTML is almost empty until its scripts run, so the heading and main-landmark checks on it were skipped; Google's test, which loads the page in a browser, still stands.",
   psiDown: "This page's HTML is almost empty until its scripts run, so the heading and main-landmark checks on it were skipped, and with Google's test unavailable too no accessibility score is shown.",

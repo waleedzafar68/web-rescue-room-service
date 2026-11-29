@@ -143,6 +143,7 @@ export const TARGETS = {
   server_response: "Server response time",
   caching: "Cache headers on static files",
   compression: "Text compression (gzip, brotli)",
+  http_version: "The HTTP version the server speaks (HTTP/1.1, HTTP/2, HTTP/3)",
   layout_shift: "Layout shift while the page loads",
   dom_size: "Number of elements on the page",
   console_errors: "Browser console errors and deprecated browser APIs",

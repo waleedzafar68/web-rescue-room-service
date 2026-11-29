@@ -306,3 +306,29 @@ describe("coach phrasing call", () => {
     expect(result.score).not.toBe(result.outOf);
   });
 });
+
+describe("coach strengths that measure a stand-in", () => {
+  const FILL = "Clients pick a slot from your diary and pay a deposit. A text goes out the day before, and no-shows drop. ";
+  const PAWBOOK = page(
+    `<header><nav><a href="/pricing">Pricing</a><a href="/help">Help</a></nav></header>
+   <main><h1>Fill your week without<br>the phone calls</h1>
+   <p>Clients book and pay online. Reminders go out by text.</p>
+   <a class="btn" href="/start">Get started</a>
+   <p class="small">For independent dog groomers.</p>
+   <h2>How it works</h2><p>${FILL.repeat(4)}</p></main>`,
+    `<title>Pawbook – Online diary for dog groomers</title><meta name="description" content="An online booking diary for independent dog groomers, set up in an afternoon.">`,
+  );
+
+  it("names what a headline pass proves, and keeps the usual wording elsewhere", async () => {
+    const { result } = await run(PAWBOOK, SAAS, undefined, "https://pawbook.example/");
+    const strength = (id: string) => result.findings.find((f) => f.kind === "strength" && f.id === id)!;
+    const notes = result.notes.join(" ");
+    expect(strength("coach.saas_h1_length").title).toMatch(/^Your headline is 7 words/);
+    expect(strength("coach.saas_h1_length").recommendation).toMatch(/measures only that/);
+    expect(strength("coach.saas_h1_length").recommendation).not.toMatch(/Keep it/);
+    expect(strength("coach.saas_h1_not_brand_only").title).toBe("Your headline is more than your name or a greeting");
+    expect(strength("coach.saas_primary_cta_verb").title).toMatch(/^Already done/);
+    expect(strength("coach.saas_primary_cta_verb").recommendation).toMatch(/Keep it/);
+    expect(notes).not.toMatch(/say what the product does in a headline/i);
+  });
+});

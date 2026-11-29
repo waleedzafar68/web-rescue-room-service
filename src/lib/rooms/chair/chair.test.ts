@@ -231,3 +231,33 @@ describe("chair, with the LLM", () => {
     expect(ids(plan.now)).toEqual(["searchability.desc"]);
   });
 });
+
+describe("chair: a fault that stops the page being listed", () => {
+  const hi = (id: string, room: Finding["room"], target: Finding["target"]) => finding({ id, room, target, severity: "high", impact: "high", action: "change" });
+  const canon = { ...hi("searchability.canonical_elsewhere", "searchability", "canonical"), confidence: "confirmed" as const };
+  const rest = [hi("speed.hero", "speed", "hero_image"), hi("access.buttons", "access", "button_names"), hi("access.headings", "access", "headings")];
+
+  it("puts a confirmed fault that stops the page being listed first among items of the same severity", async () => {
+    expect(ids((await chair.plan(input([crit, ...rest, canon]))).now)).toEqual(["shield.secret", "searchability.canonical_elsewhere", "speed.hero"]);
+    expect(ids((await chair.plan(input([crit, ...rest, { ...canon, confidence: "likely" }]))).now)).toEqual(["shield.secret", "speed.hero", "access.buttons"]);
+  });
+
+  it("keeps it in NOW when the chair model lists it later", async () => {
+    const llm = fakeLlm(() => ({ now: ["speed.hero", "access.buttons", "access.headings"], next: ["searchability.canonical_elsewhere"], later: [], items: [], summary: "" }));
+    expect(ids((await chair.plan(input([...rest, canon]), llm)).now)).toEqual(["searchability.canonical_elsewhere", "speed.hero", "access.buttons"]);
+    expect(llm.calls[0].task).toContain("stops this page being listed in search");
+  });
+
+  it.each([
+    ["searchability.client_rendered", "client_rendering"],
+    ["searchability.child_canonical_home", "canonical"],
+    ["searchability.robots_server_error", "robots_txt"],
+  ] as const)("does not label or lift %s, which does not keep this page out of search", async (id, target) => {
+    const other = { ...hi(id, "searchability", target), confidence: "confirmed" as const };
+    // Targets that do not wait on the rendering fix, so only the listing rule could move it.
+    const three = [hi("speed.hero", "speed", "hero_image"), hi("access.buttons", "access", "button_names"), hi("shield.hsts", "shield", "hsts_header")];
+    const llm = fakeLlm(() => ({ now: ["speed.hero", "access.buttons", "shield.hsts"], next: [id], later: [], items: [], summary: "" }));
+    expect(ids((await chair.plan(input([...three, other]), llm)).now)).toEqual(["speed.hero", "access.buttons", "shield.hsts"]);
+    expect(llm.calls[0].task).not.toContain("stops this page being listed in search");
+  });
+});

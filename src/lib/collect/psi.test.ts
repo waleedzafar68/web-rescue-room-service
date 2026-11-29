@@ -44,6 +44,21 @@ describe("trimPsi", () => {
     expect(r.audits["final-screenshot"]).toBeUndefined();
     expect(r.audits["screenshot-thumbnails"]).toBeUndefined();
   });
+  it("keeps a checklist's parts (the document check) as rows", () => {
+    const checklist = {
+      noRedirects: { label: "Avoid 1 redirect", value: false },
+      serverResponseIsFast: { label: "Server responds quickly", value: true },
+      usesCompression: { label: "Applies text compression", value: true },
+    };
+    const doc = { id: "document-latency-insight", title: "Document request latency", score: 0, scoreDisplayMode: "metricSavings", details: { type: "checklist", items: checklist } };
+    const r = trimPsi({ lighthouseResult: { ...raw.lighthouseResult, audits: { ...raw.lighthouseResult.audits, "document-latency-insight": doc } } }, "https://shop.example/");
+    if (!r.ok) throw new Error("expected ok");
+    expect(r.audits["document-latency-insight"].items).toEqual([
+      { part: "noRedirects", label: "Avoid 1 redirect", passed: false },
+      { part: "serverResponseIsFast", label: "Server responds quickly", passed: true },
+      { part: "usesCompression", label: "Applies text compression", passed: true },
+    ]);
+  });
   it("reports a Lighthouse runtime error as blocked", () => {
     const r = trimPsi({ lighthouseResult: { runtimeError: { code: "FAILED_DOCUMENT_REQUEST" } } }, "https://shop.example/");
     expect(r).toMatchObject({ ok: false, reason: "blocked" });

@@ -7,7 +7,8 @@
 import { load, type CheerioAPI } from "cheerio";
 import robotsParser from "robots-parser";
 import { gunzipSync } from "node:zlib";
-import type { Fact, FactSource, FactValue, PageContext, PsiResult } from "@/lib/contracts";
+import type { Fact, FactSource, FactValue, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
+import { blankAlt } from "@/lib/collect/alt";
 import { sameSite } from "@/lib/guard";
 
 export function fact(id: string, value: FactValue, source: FactSource, label: string, evidence?: string | null): Fact {
@@ -48,6 +49,41 @@ export function canonicalStatus(canonical: string, pageUrl: string): "self" | "v
   if (stripWww(c.hostname) !== stripWww(p.hostname)) return "other_site";
   const path = (u: URL) => (u.pathname.replace(/\/+$/, "") || "/") + u.search;
   return path(c) === path(p) ? "variant" : "other_page";
+}
+
+// The home page under another address: the root, a language or region home (/fr, /en-gb, /us/en,
+// /eng), or a home or index file under either (/home, /Home.aspx, /index.html, /en/default.aspx).
+// One test for the canonical, hreflang and inner-page checks. A three-letter page such as /faq also
+// matches; that only ever makes a check quieter.
+const HOME_FILE = /\/(?:home|index|default|welcome|main|start)(?:\.[a-z0-9]{2,5})?$/i;
+export function homeLike(u: string): boolean {
+  const path = new URL(u).pathname.replace(/\/+$/, "").replace(HOME_FILE, "");
+  return /^(?:\/[a-z]{2,3}(?:[-_][a-z]{2,4})?){0,2}$/i.test(path);
+}
+
+// Host without www and path without trailing slashes or a home file name; protocol, query and
+// fragment ignored. /en/index.html and /en/ are one address.
+const loose = (u: string) => {
+  const x = new URL(u);
+  return `${stripWww(x.hostname)}${x.pathname.replace(/\/+$/, "").replace(HOME_FILE, "") || "/"}`;
+};
+
+// Where the language alternates point: one is this page (see loose), all are home pages (this
+// site's root or a language-code root such as /fr), or other pages. Null with fewer than two
+// alternates that have an address.
+export function hreflangPointsTo(alternates: { lang: string; href: string | null }[], pageUrl: string): "this_page" | "home_pages" | "other_pages" | null {
+  const hrefs = alternates.flatMap((a) => (a.href ? [a.href] : []));
+  if (hrefs.length < 2) return null;
+  if (hrefs.some((h) => loose(h) === loose(pageUrl))) return "this_page";
+  const codes = new Set(alternates.flatMap((a) => [a.lang.toLowerCase(), a.lang.toLowerCase().split("-")[0]]));
+  const host = stripWww(new URL(pageUrl).hostname);
+  const home = (u: string) => {
+    const x = new URL(u);
+    const segs = x.pathname.split("/").filter(Boolean);
+    return stripWww(x.hostname) === host && (segs.length === 0 || (segs.length === 1 && codes.has(segs[0].toLowerCase())));
+  };
+  // On a home page, language homes are the right alternates; they only leave this one out.
+  return hrefs.every(home) && !homeLike(pageUrl) ? "home_pages" : "other_pages";
 }
 
 // Robots directives that take a value after a colon; the word before the colon is not a crawler name.
@@ -150,16 +186,12 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   const canonical = canonHrefs[0] ?? null;
   add("seo.canonical", canonical, "Canonical URL", canonEls.length ? $.html(canonEls.first()) : null);
   add("seo.canonical_count", canonEls.length, "Number of canonical tags");
-  add(
-    "seo.canonical_status",
-    !canonical ? "missing" : canonHrefs.length > 1 ? "multiple" : canonical === "invalid" ? "invalid" : canonicalStatus(canonical, pageUrl),
-    "Where the canonical tag points",
-    null,
-    "derived",
-  );
+  const canonStatus = !canonical ? "missing" : canonHrefs.length > 1 ? "multiple" : canonical === "invalid" ? "invalid" : canonicalStatus(canonical, pageUrl);
+  add("seo.canonical_status", canonStatus, "Where the canonical tag points", null, "derived");
 
   // hreflang alternates.
-  const alternates = $('link[rel="alternate"][hreflang]').toArray().map((el) => ({
+  const altEls = $('link[rel="alternate"][hreflang]').toArray();
+  const alternates = altEls.map((el) => ({
     lang: clean($(el).attr("hreflang")),
     href: abs($(el).attr("href"), base),
   }));
@@ -169,6 +201,7 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
     alternates.filter((a) => !HREFLANG.test(a.lang) || !a.href).map((a) => a.lang || "(empty)").slice(0, 10),
     "hreflang tags with an invalid code or address",
   );
+  add("seo.hreflang_points_to", hreflangPointsTo(alternates, pageUrl), "Where the language alternates point", altEls[0] ? $.html(altEls[0]) : null, "derived");
 
   // Open Graph and Twitter.
   const prop = (p: string) => clean($("meta[property], meta[name]").filter((_, el) => ($(el).attr("property") ?? $(el).attr("name") ?? "").toLowerCase() === p).first().attr("content")) || null;
@@ -176,6 +209,14 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.open_graph", og, "Open Graph tags");
   add("seo.og_image", og.image ? abs(og.image, base) : null, "Share image (og:image)", og.image ? `<meta property="og:image" content="${og.image}">` : null);
   add("seo.twitter_card", prop("twitter:card"), "Twitter card type");
+
+  // A canonical to the home page on a page that names its own inner address elsewhere (og:url or a
+  // language tag): shown to be an inner page, not the home page under another address.
+  const ogHref = og.url ? abs(og.url, base) : null;
+  const altSelf = altEls.find((_, i) => !!alternates[i].href && loose(alternates[i].href!) === loose(pageUrl));
+  const ownTag = ogHref && loose(ogHref) === loose(pageUrl) ? `<meta property="og:url" content="${og.url}">` : altSelf ? $.html(altSelf) : null;
+  const toRoot = canonStatus === "other_page" && new URL(canonical!).pathname.replace(/\/+$/, "") === "";
+  add("seo.canonical_to_home", toRoot && !homeLike(pageUrl) && !!ownTag, "The canonical tag points at the home page, while the page's og:url or a language tag names its own inner address", ownTag, "derived");
 
   // Headings.
   const h1s = $("h1").toArray().map((el) => clean($(el).text()));
@@ -210,6 +251,9 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.image_count", imgs.length, "Images in the server HTML");
   add("seo.images_missing_alt", missing.length, "Images with no alt attribute", missing[0] ? $.html(missing[0]).slice(0, 300) : null);
   add("seo.images_poor_alt", poor.length, "Images whose alt text is a filename, under 10 or over 125 characters",poor[0] ? $.html(poor[0]).slice(0, 300) : null);
+  const blank = blankAlt($, imgs);
+  add("seo.images_empty_alt", blank.blank.length, "Images marked as decoration (alt=\"\")", blank.blank[0] ? $.html(blank.blank[0]).slice(0, 300) : null);
+  add("seo.images_all_empty_alt", blank.allBlank, "Every image is marked as decoration and none has alt text", null, "derived");
 
   // Structured data: JSON-LD blocks that parse and carry a schema.org @type, plus microdata types.
   const types = new Set<string>();
@@ -343,15 +387,23 @@ const UNSAFE_LINK = /[?&](add-to-cart|add_to_cart|action|logout|delete|remove)=|
 const FILE_LINK = /\.(pdf|zip|jpe?g|png|gif|webp|svg|mp4|mp3|docx?|xlsx?|pptx?)$/i;
 export const LINK_SAMPLE = 20;
 
-export function sampleLinks(links: string[], pageUrl: string): string[] {
-  const self = pageKey(pageUrl);
+// This page under any of its addresses: host without www, path without a trailing slash, query.
+const selfKey = (u: string) => {
+  const x = new URL(u);
+  return `${stripWww(x.hostname)}${x.pathname.replace(/\/+$/, "")}${x.search}`;
+};
+
+// alsoThisPage: other addresses of this page (the submitted one, its canonical, its og:url), so the
+// inner page sampled is never this page again.
+export function sampleLinks(links: string[], pageUrl: string, alsoThisPage: string[] = []): string[] {
+  const self = new Set([pageUrl, ...alsoThisPage].map(selfKey));
   const seen = new Set<string>();
   const out: string[] = [];
   for (const l of links) {
     if (out.length >= LINK_SAMPLE) break;
     if (!sameSite(l, pageUrl) || UNSAFE_LINK.test(l)) continue;
     const k = pageKey(l);
-    if (k === self || seen.has(k)) continue;
+    if (self.has(selfKey(l)) || seen.has(k)) continue;
     seen.add(k);
     out.push(l);
   }
@@ -433,9 +485,11 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null): Promi
   return facts;
 }
 
-async function linkSample(ctx: PageContext): Promise<Fact[]> {
-  const sample = sampleLinks(ctx.resources.links, ctx.finalUrl);
-  const child = sample.find((l) => !FILE_LINK.test(new URL(l).pathname));
+async function linkSample(ctx: PageContext, alsoThisPage: string[]): Promise<Fact[]> {
+  const sample = sampleLinks(ctx.resources.links, ctx.finalUrl, alsoThisPage);
+  // The inner page compared with this one: never a home-page address (/home, /index.html, /en/),
+  // which is most often this page again.
+  const child = sample.find((l) => !FILE_LINK.test(new URL(l).pathname) && !homeLike(l));
   const [results, childRes] = await Promise.all([
     Promise.all(sample.map((l) => ctx.fetcher.get(l, { kind: "page", method: "HEAD" }).then((r) => [l, r] as const))),
     child ? ctx.fetcher.get(child, { kind: "page" }) : Promise.resolve(null),
@@ -459,13 +513,22 @@ async function linkSample(ctx: PageContext): Promise<Fact[]> {
     fact("seo.links_unverified", unverified, "linked-page", "Sampled links that could not be verified"),
     fact("seo.links_cap_reached", capped, "linked-page", "The per-run fetch limit cut the link sample short"),
   ];
-  if (childRes?.ok && childRes.res.status === 200 && /html/i.test(childRes.res.headers["content-type"] ?? "html")) {
+  // A link that redirected back to this page is not an inner page: no comparison.
+  const backHere = childRes?.ok && [ctx.finalUrl, ...alsoThisPage].some((u) => selfKey(u) === selfKey(childRes.res.url));
+  if (childRes?.ok && !backHere && childRes.res.status === 200 && /html/i.test(childRes.res.headers["content-type"] ?? "html")) {
     const $c = load(childRes.res.text());
     const t = clean($c("title").filter((_, el) => $c(el).parents("svg").length === 0).first().text());
     const canon = $c('link[rel="canonical"]').first();
     const c = abs(canon.attr("href"), childRes.res.url);
+    const d = clean($c("meta[name]").filter((_, el) => ($c(el).attr("name") ?? "").trim().toLowerCase() === "description").first().attr("content"));
     facts.push(
-      fact("seo.child_page", { url: childRes.res.url, title: t || null, canonical: c, canonical_status: c ? canonicalStatus(c, childRes.res.url) : "missing" }, "linked-page", "One inner page: its title and canonical", canon.length ? $c.html(canon) : t),
+      fact(
+        "seo.child_page",
+        { url: childRes.res.url, title: t || null, description: d || null, canonical: c, canonical_status: c ? canonicalStatus(c, childRes.res.url) : "missing" },
+        "linked-page",
+        "One inner page: its title, description and canonical",
+        canon.length ? $c.html(canon) : t,
+      ),
     );
   }
   return facts;
@@ -509,13 +572,26 @@ function psiFacts(psi: PsiResult, html: Fact[]): Fact[] {
     fact("seo.lighthouse_seo_score", seo?.score ?? null, "psi", "Google Lighthouse SEO score (mobile, unmodified)"),
     fact("seo.lighthouse_failed", failed.map((a) => a.title).slice(0, 10), "psi", "Lighthouse SEO audits that did not pass"),
     fact("seo.client_rendered_tags", clientOnly, "derived", "Tags that appear only after JavaScript runs"),
+    headingOrderFact(psi.audits["heading-order"]),
   ];
+}
+
+// Google's heading-order check runs on the finished page, after scripts have added their headings.
+function headingOrderFact(a: PsiAudit | undefined): Fact {
+  const score = typeof a?.score === "number" ? a.score : null;
+  const value = score === null ? "not_applicable" : score < 1 ? "fail" : "pass";
+  const snippet = value === "fail" ? Object.entries(a?.items?.[0] ?? {}).find(([k, v]) => /snippet$/.test(k) && typeof v === "string")?.[1] : null;
+  return fact("seo.rendered_heading_order", value, "psi", "Heading order on the finished page (Google Lighthouse)", typeof snippet === "string" ? snippet : null);
 }
 
 export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   const html = htmlFacts(ctx.html, ctx.finalUrl, ctx.headers, ctx.resources.scripts);
-  const ogImage = (html.find((f) => f.id === "seo.og_image")?.value as string | null) ?? null;
-  const [site, links, variant, psi] = await Promise.all([robotsAndSitemap(ctx, ogImage), linkSample(ctx), hostVariant(ctx), ctx.psi]);
+  const val = (id: string) => html.find((f) => f.id === id)?.value;
+  const ogImage = (val("seo.og_image") as string | null) ?? null;
+  const canonical = val("seo.canonical");
+  const ogUrl = abs((val("seo.open_graph") as { url?: string | null } | undefined)?.url ?? undefined, ctx.finalUrl);
+  const alsoThisPage = [ctx.url, ...(typeof canonical === "string" && canonical !== "invalid" ? [canonical] : []), ...(ogUrl ? [ogUrl] : [])];
+  const [site, links, variant, psi] = await Promise.all([robotsAndSitemap(ctx, ogImage), linkSample(ctx, alsoThisPage), hostVariant(ctx), ctx.psi]);
   if (ctx.htmlTruncated) html.push(fact("seo.html_truncated", true, "html", "The page HTML was cut at 3 MB before parsing"));
   return [...html, ...site, ...links, ...variant, ...psiFacts(psi, html)];
 }

@@ -98,6 +98,31 @@ describe("prepass", () => {
     );
     expect(r.findings).toHaveLength(1);
   });
+
+  it("does not raise confidence when two rooms ran the same shared check", () => {
+    const known = new Set(["a11y.img_all_empty_alt", "seo.images_all_empty_alt", "f.1"]);
+    const r = prepass(
+      [
+        finding({ id: "access.image_alt", room: "access", target: "image_alt", action: "change", factIds: ["a11y.img_all_empty_alt"] }),
+        finding({ id: "searchability.image_alt_all_empty", room: "searchability", target: "image_alt", action: "add", factIds: ["seo.images_all_empty_alt"] }),
+      ],
+      known,
+    );
+    expect(r.findings).toHaveLength(1);
+    expect(r.findings[0]).toMatchObject({ confidence: "likely", mergedFrom: ["access", "searchability"] });
+  });
+
+  it("keeps an hreflang finding apart from a lang-attribute finding on html_lang", () => {
+    const known = new Set(["a11y.html_lang", "seo.hreflang_points_to", "seo.hreflang"]);
+    const r = prepass(
+      [
+        finding({ id: "access.html_lang", room: "access", target: "html_lang", action: "change", severity: "high", factIds: ["a11y.html_lang"] }),
+        finding({ id: "searchability.hreflang_wrong_page", room: "searchability", target: "html_lang", action: "change", factIds: ["seo.hreflang_points_to", "seo.hreflang"] }),
+      ],
+      known,
+    );
+    expect(r.findings.map((f) => f.id)).toEqual(["access.html_lang", "searchability.hreflang_wrong_page"]);
+  });
 });
 
 describe("detectConflicts", () => {

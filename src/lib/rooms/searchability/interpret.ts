@@ -234,6 +234,13 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       findings.push(finding({ slug: "canonical_conflict", severity: "medium", target: "canonical", impact: "medium",
         title: status === "multiple" ? "The page has several canonical tags that disagree" : "The canonical tag does not hold a valid web address",
         recommendation: "Keep exactly one canonical tag with the page's full preferred address.", factIds: fIds, evidence: evid, learnMoreUrl: LEARN.canonical }));
+    } else if (status === "other_page" && v("seo.canonical_to_home") === true) {
+      // Shown to be an inner page (its og:url or a language tag gives its own address): an inner page
+      // can be a real copy of a sibling, but hardly ever of the home page. Unproven, it stays medium.
+      findings.push(finding({ slug: "canonical_elsewhere", severity: "high", target: "canonical", impact: "high", confidence: "confirmed",
+        title: "The canonical tag tells search engines this page is a copy of the home page",
+        recommendation: `Point the canonical tag at this page's own address instead of the home page (${canon}); as it stands search engines are told to list the home page and leave this page out.`,
+        factIds: [...fIds, ...ids("seo.canonical_to_home")], evidence: evid, learnMoreUrl: LEARN.canonical }));
     } else if (status === "other_page" || status === "other_site") {
       findings.push(finding({ slug: "canonical_elsewhere", severity: status === "other_site" ? "high" : "medium", target: "canonical", impact: "high", confidence: "likely",
         title: status === "other_site" ? "The canonical tag hands this page's credit to another site" : "The canonical tag says this page is a copy of a different page",
@@ -271,7 +278,14 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: `Heading levels are skipped (${skips.slice(0, 2).join(", ")})`,
         recommendation: "Use heading levels in order (H1, then H2, then H3) so the outline makes sense.", factIds: ids("seo.heading_skips") }));
     }
-    line("Heading levels in order", 4, num("seo.heading_count") === 0 ? null : skips.length ? 0.5 : 1, ids("seo.heading_skips", "seo.heading_count"));
+    // Google's check of the finished page can see a skip the server HTML does not have yet.
+    const rendered = str("seo.rendered_heading_order");
+    line(
+      rendered === "fail" && !skips.length ? "Heading levels in order in the HTML; Google found a skipped level on the finished page" : "Heading levels in order",
+      4,
+      skips.length || rendered === "fail" ? 0.5 : num("seo.heading_count") === 0 ? null : 1,
+      ids("seo.heading_skips", "seo.heading_count", "seo.rendered_heading_order"),
+    );
   }
 
   // 7. Language: html lang and hreflang.
@@ -291,7 +305,16 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: `${bad.length} language alternate tag${bad.length > 1 ? "s have" : " has"} an invalid code or address`,
         recommendation: "Use codes like en, en-GB or x-default, each with a full address.", factIds: ids("seo.hreflang_invalid", "seo.hreflang"), evidence: bad.slice(0, 3), learnMoreUrl: LEARN.hreflang }));
     }
-    if (alts.length) line("Language alternates (hreflang) valid", 3, bad.length ? 0 : 1, ids("seo.hreflang", "seo.hreflang_invalid"));
+    const pointsTo = str("seo.hreflang_points_to");
+    if (pointsTo === "home_pages" || pointsTo === "other_pages") {
+      const home = pointsTo === "home_pages";
+      findings.push(finding({ slug: "hreflang_wrong_page", severity: home ? "medium" : "low", target: "html_lang", impact: home ? "medium" : "low",
+        title: home ? "The other-language links on this page all lead to home pages, not to this page" : "The other-language links on this page do not include the page itself",
+        recommendation: "In each language tag (hreflang), give the address of this same page in that language, and add one for this page itself. If the page exists in one language only, remove the tags from it.",
+        factIds: ids("seo.hreflang_points_to", "seo.hreflang"), evidence: alts.slice(0, 3), learnMoreUrl: LEARN.hreflang }));
+    }
+    if (alts.length)
+      line("Language alternates (hreflang) are valid and point to this page", 3, bad.length || pointsTo === "home_pages" ? 0 : pointsTo === "other_pages" ? 0.5 : 1, ids("seo.hreflang", "seo.hreflang_invalid", "seo.hreflang_points_to"));
     else line("Language alternates (hreflang): none declared, needed only for multi-language sites", 0, null, ids("seo.hreflang"), true);
   }
 
@@ -311,7 +334,16 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: `${poor} image${poor > 1 ? "s have" : " has"} alt text that is a filename, too short or too long`,
         recommendation: "Describe what each image shows in 10 to 125 characters, not a filename.", factIds: fIds, evidence: [ev("seo.images_poor_alt") ?? ""], learnMoreUrl: LEARN.images }));
     }
-    line("Images have useful alt text", 8, total ? Math.max(0, 1 - (missing + poor) / total) : null, fIds);
+    // alt="" is right for decoration, but not for every one of several real pictures.
+    const allEmpty = v("seo.images_all_empty_alt") === true && missing === 0;
+    const empty = num("seo.images_empty_alt");
+    if (allEmpty) {
+      findings.push(finding({ slug: "image_alt_all_empty", severity: "medium", target: "image_alt", action: "add", confidence: "likely",
+        title: `None of the ${total} images has alt text: all are marked as decoration`,
+        recommendation: "Add short alt text to images that show something; keep alt=\"\" only for decoration.",
+        factIds: ids("seo.image_count", "seo.images_empty_alt", "seo.images_all_empty_alt"), evidence: [ev("seo.images_empty_alt") ?? ""], learnMoreUrl: LEARN.images }));
+    }
+    line("Images have useful alt text", 8, total ? Math.max(0, 1 - (missing + poor + (allEmpty ? empty : 0)) / total) : null, [...fIds, ...(allEmpty ? ids("seo.images_empty_alt", "seo.images_all_empty_alt") : [])]);
   }
 
   // 9. Structured data: JSON-LD that parses and carries a schema.org @type.
@@ -481,9 +513,17 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
 
   // 17. One inner page: its own title and canonical (competitive-website-audit).
   {
-    const child = (v("seo.child_page") ?? null) as { url: string; title: string | null; canonical: string | null; canonical_status: string } | null;
+    const child = (v("seo.child_page") ?? null) as { url: string; title: string | null; description?: string | null; canonical: string | null; canonical_status: string } | null;
     if (child) {
       const sameTitle = !!child.title && child.title === str("seo.title");
+      const flat = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const sameDesc = !!flat(child.description) && flat(child.description) === flat(str("seo.meta_description"));
+      if (sameDesc) {
+        findings.push(finding({ slug: "duplicate_descriptions", severity: "low", target: "meta_description", impact: "medium",
+          title: "An inner page reuses this page's meta description",
+          recommendation: "Write a description for each page that says what that page offers; a shared default makes every page look the same in search results.",
+          factIds: ids("seo.child_page", "seo.meta_description"), evidence: [child.description!] }));
+      }
       const toHome = child.canonical_status === "other_page" && !!child.canonical && new URL(child.canonical).pathname === "/" && new URL(child.url).pathname !== "/";
       if (sameTitle) {
         findings.push(finding({ slug: "duplicate_titles", severity: "low", target: "title_tag", impact: "medium",
@@ -495,7 +535,9 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
           title: "An inner page tells search engines it is a copy of the home page",
           recommendation: "Make each page's canonical tag point to its own address; a site-wide canonical to the home page hides the inner pages.", factIds: ids("seo.child_page"), evidence: [ev("seo.child_page") ?? ""], learnMoreUrl: LEARN.canonical }));
       }
-      line("An inner page has its own title and canonical", 3, sameTitle && toHome ? 0 : sameTitle || toHome ? 0.5 : 1, ids("seo.child_page"));
+      // A shared title and description are one cause (a default head on every page), not two.
+      const same = Number(sameTitle || sameDesc) + Number(toHome);
+      line("An inner page has its own title, description and canonical", 3, same === 0 ? 1 : same === 1 ? 0.5 : 0, ids("seo.child_page"));
     }
   }
 

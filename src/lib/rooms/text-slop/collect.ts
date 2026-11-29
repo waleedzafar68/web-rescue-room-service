@@ -383,7 +383,9 @@ async function sitemapFacts(ctx: PageContext, add: Add): Promise<void> {
         path !== home &&
         !LISTING_PATH.test(path) &&
         !/\/\d+$/.test(path) &&
-        !/\.(?:pdf|jpe?g|png|gif|webp|svg|xml|zip|docx?)$/i.test(path)
+        !/\.(?:pdf|jpe?g|png|gif|webp|svg|xml|zip|docx?)$/i.test(path) &&
+        // Signed-in areas and source-tree routes that leak into generated sitemaps are not landing pages
+        !/\/(?:_[^/]*|dashboard|admin|account|login|signin|sign-in|register|cart|checkout)(?:\/|$)/i.test(path)
       );
     } catch {
       return false;
@@ -394,16 +396,28 @@ async function sitemapFacts(ctx: PageContext, add: Add): Promise<void> {
 
   const sample = pages.length >= 2 ? chooseSample(pages) : [];
   const problems: string[] = [];
-  const fetched: { url: string; text: string }[] = [];
+  const all: { url: string; text: string; finalUrl: string; names: string }[] = [];
   await Promise.all(
     sample.map(async (u) => {
       const r = await ctx.fetcher.get(u, { kind: "page" });
       if (!r.ok) return void problems.push(r.error);
       if (r.res.status !== 200 || !/html/i.test(r.res.headers["content-type"] ?? "text/html")) return void problems.push(`http_${r.res.status}`);
-      fetched.push({ url: u, text: pageText(r.res.text(), r.res.url).body.join("\n") });
+      const t = pageText(r.res.text(), r.res.url);
+      all.push({ url: u, text: t.body.join("\n"), finalUrl: r.res.url, names: t.exact.join("\n").toLowerCase() });
     }),
   );
-  fetched.sort((a, b) => sample.indexOf(a.url) - sample.indexOf(b.url));
+  all.sort((a, b) => sample.indexOf(a.url) - sample.indexOf(b.url));
+  // One page behind several addresses (a sign-in wall, an app shell, a soft 404): the same final
+  // address, or the same title, headings, link texts and body. Templated pages differ at least in
+  // their title or headline, so they are still compared.
+  const seen = new Set<string>();
+  const fetched = all.filter((f) => {
+    const keys = [`url ${f.finalUrl}`, `text ${f.names}\n${words(f.text.toLowerCase()).join(" ")}`];
+    if (keys.some((k) => seen.has(k))) return false;
+    keys.forEach((k) => seen.add(k));
+    return true;
+  });
+  add("pages_same_text", all.length - fetched.length, "derived", "Sampled sitemap addresses that returned the same page as another one (same final address, or same title, headings and text)");
   add("pages_sampled", fetched.map((f) => f.url.slice(0, 200)), "linked-page", "Sitemap pages fetched for the near-duplicate check");
   add("page_fetch_problems", problems, "linked-page", "Sitemap page fetches that did not complete");
 
