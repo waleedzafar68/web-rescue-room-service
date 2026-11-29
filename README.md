@@ -39,14 +39,15 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000. Every key is optional, and every key is server-only (never a `NEXT_PUBLIC_` variable):
+Open http://localhost:3000. Every key is optional, and every key is server-only except `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, which Clerk puts in the browser by design:
 
-- Live audits and comparisons need a signed-in user. No auth provider is wired in yet (see `src/lib/auth.ts`), so for local development set `DEV_AUTH_USER` to any id, for example `DEV_AUTH_USER=dev-owner`. It is honoured only when `NODE_ENV` is `development` or `test` (`next dev`, the tests), so a production build answers 401 to every live request until a provider is added. When one is added, gate account creation (invite list, verified email or payment), or the per-user caps mean nothing. The recorded example needs no sign-in.
+- Live audits and comparisons need a signed-in user. Sign-in is Clerk: set `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` from a Clerk application. Without them the app renders and makes no Clerk request; for local development set `DEV_AUTH_USER` to any id (for example `DEV_AUTH_USER=dev-owner`) to act as that user, and `DEV_ADMIN=1` to make it an admin. Both are honoured only when `NODE_ENV` is `development` or `test` (`next dev`, the tests). The recorded example needs no sign-in.
+- `ADMIN_USER_IDS` lists the Clerk user ids allowed into the admin dashboard. An admin also needs two-factor authentication turned on in Clerk unless `ADMIN_REQUIRE_MFA=false`.
 - With no provider keys the app still runs every audit in code-only mode: real measurements, scores computed in code and a plan ordered by code rules, with no AI debate.
 - `DEEPSEEK_API_KEY` and `ANTHROPIC_API_KEY` turn on the AI specialists, the critic and the chair. `SERVICE_DEFAULT_ROOMS_MODEL` and `SERVICE_DEFAULT_JUDGE_MODEL` choose the default models (DeepSeek Flash for the rooms and Claude Sonnet 5.5 for the critic and chair unless set).
-- `SERVICE_AUDITS_PER_USER_PER_DAY` (default 5), `SERVICE_USER_DAILY_USD` (default 1.00) and `SERVICE_DAILY_USD` (default 10.00) cap use per user and for the whole service. Each run reserves its worst-case cost first and is settled with its real cost afterwards. Comparing all four models reserves about $2.77, so raise `SERVICE_USER_DAILY_USD` to compare them all.
+- Spend caps are set in the admin dashboard and stored in Postgres: audits and USD per user per day, USD per user per month and a daily USD pool, each per model or for all models, globally and per group of users, plus a switch that turns all AI off. The seed allows 5 audits, $1.00 a day and $10.00 a month per user and $10.00 a day in total, with Claude Opus off for the default Free group and on for Trusted. Each run reserves its worst-case cost first and is settled with its real cost afterwards. Comparing all four models reserves about $2.77, so raise the group's per-user daily cap to compare them all.
 - `PSI_API_KEY` turns on Google's PageSpeed Insights lab results for Speed and Access. Without it those rooms say Google's data is unavailable and Access falls back to static checks.
-- `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` make the quotas and the result cache shared across instances. Without them they live in one instance's memory, which is not a real daily cap, so in production no live run can reserve AI spend without them (runs are code-only). If Upstash is configured but unreachable, live runs are code-only too.
+- `DATABASE_URL` is the Postgres database (on Railway, the Postgres service's `DATABASE_URL`) that holds users, groups, limits, the spend ledger, the audit log and the result cache. Migrations in `db/migrations/` run when the server starts, or with `npm run db:migrate`. Without it no run can reserve AI spend (live audits are code-only, comparisons are refused), and if it is configured but unreachable the same happens. For local development and tests `DATABASE_URL=pglite:memory` (or `pglite:<directory>` to keep the data) runs an in-process Postgres with no server.
 - `RECORDED_ONLY=1` serves only the recorded example and makes no live calls.
 
 Fill in `.env.local` with your own values. It is ignored by git and must never be committed. When deployed, set the same variables in the host's settings.
@@ -78,12 +79,12 @@ npm run dev
 npm run record -- https://example.org
 ```
 
-Run the app with `DEV_AUTH_USER` set, since live audits need a signed-in user. The second command runs the audit through the app's own `/api/audit` route, saves `src/data/recorded/<site>-<timestamp>.json` with a labelled banner, and regenerates `src/data/recorded/index.ts` so the newest real recording is the one replayed. Use `--base http://localhost:3123` if the app runs on another port. Run `npm test` afterwards: it checks every recording.
+Run the app with `DEV_AUTH_USER` and `DATABASE_URL` set (`pglite:memory` is enough), since live audits need a signed-in user and a ledger to reserve spend in. The second command runs the audit through the app's own `/api/audit` route, saves `src/data/recorded/<site>-<timestamp>.json` with a labelled banner, and regenerates `src/data/recorded/index.ts` so the newest real recording is the one replayed. Use `--base http://localhost:3123` if the app runs on another port. Run `npm test` afterwards: it checks every recording.
 
 ## Documents
 
 - `docs/PLAN.md`: the implementation plan, including what was borrowed from prior work and why
-- `docs/ARCHITECTURE.md`: the contracts every room codes against, and the service's models, cost, quotas, auth seam and comparison stream
+- `docs/ARCHITECTURE.md`: the contracts every room codes against, and the service's models, cost and comparison stream, and the accounts, limits and audit log contracts the admin dashboard and account page build on
 - `docs/research/`: the research behind the plan, with sources
 - `docs/exemplars/`: the ten category playbooks used by the benchmark coach
 
@@ -101,7 +102,7 @@ Verified on 28 November 2026, with no AI key and no PageSpeed key (code-only):
 Not yet verified:
 
 - Any run with a real DeepSeek or Anthropic key, or a PageSpeed key. The AI paths are covered by tests with a stubbed DeepSeek API and a fake Claude client only, and the PageSpeed path only by a sample response.
-- A sign-in provider: none is wired in yet.
+- Sign-in with a real Clerk application, its two-factor check for admins, and the ledger on a real Postgres server. Both are covered by tests with a fake Clerk directory and an in-process PGlite database only. The ledger's locks, its lock timeout and the restricted database role were checked once by hand on a local Postgres 16 server (docs/ARCHITECTURE.md, "Tests"), not on Railway's.
 - A deployment on Vercel, including the five-minute streamed response and the third-party lookups (DNS over HTTPS, hstspreload.org) from Vercel's network.
 - The recorded example is still the made-up placeholder until a real run is recorded.
 

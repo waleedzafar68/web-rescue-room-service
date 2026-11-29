@@ -798,6 +798,7 @@ export type ErrorCode =
   | "contract_violation" // a room returned facts or findings outside the contract; they were dropped
   | "deadline" // the run deadline cut some work short
   | "unauthorized" // no signed-in user (sent with HTTP 401)
+  | "forbidden" // the signed-in account is suspended, or a cross-site POST (HTTP 403 before a run, or a fatal error in one)
   | "quota_exceeded" // a comparison was refused by the per-user or global daily quota
   | "model_unavailable" // a requested model is unknown, has no key configured, or its provider balance is used up
   | "internal";

@@ -157,7 +157,7 @@ export function Notes({ notes }: { notes: string[] }) {
   );
 }
 
-// Shown when the API answers 401. shortcut: /sign-in is a placeholder until an auth provider is chosen.
+// Shown when the API answers 401: /sign-in is Clerk's sign-in form.
 export function SignInPanel({ what }: { what: string }) {
   return (
     <section role="alert" aria-labelledby="signin-h" className="rounded-[4px] border-2 border-ink bg-sheet p-5">

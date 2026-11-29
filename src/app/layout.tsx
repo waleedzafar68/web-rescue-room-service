@@ -1,5 +1,7 @@
+import { ClerkProvider } from "@clerk/nextjs";
 import type { Metadata, Viewport } from "next";
 import { Archivo, Atkinson_Hyperlegible_Next } from "next/font/google";
+import { clerkAppearance, clerkKeyConfigured } from "./_ui/auth-shell";
 import "./globals.css";
 
 // Archivo at a condensed width for signage-style headings; Atkinson Hyperlegible Next, drawn for
@@ -18,7 +20,16 @@ export const viewport: Viewport = { themeColor: "#F6F7F4", colorScheme: "light" 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" className={`${display.variable} ${body.variable}`}>
-      <body>{children}</body>
+      <body>
+        {/* Without a publishable key Clerk is not rendered at all, so it makes no network calls. */}
+        {clerkKeyConfigured() ? (
+          <ClerkProvider appearance={clerkAppearance} signInUrl="/sign-in" signUpUrl="/sign-up">
+            {children}
+          </ClerkProvider>
+        ) : (
+          children
+        )}
+      </body>
     </html>
   );
 }

@@ -8,6 +8,8 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ROOM_TITLES, type CompareStreamEvent, type PlanItem } from "@/lib/contracts";
 import { MODEL_IDS, MODELS, runEstimateUsd, type ModelId } from "@/lib/models";
+import { compareChoices, type Me } from "./account";
+import { AccountNav, BlockNotice, useMe } from "./account-nav";
 import { SignInPanel, UsageStrip } from "./bits";
 import { StatusMark } from "./board";
 import { deriveCompare, type CompareColumn } from "./compare-view";
@@ -15,7 +17,6 @@ import { postStream } from "./stream";
 import { AUDIT_ROOM_COUNT, auditCostRange, isAuditRoom, reportedCount, roughUsd, scoreParts, usageLine, VERDICT_NAMES, type RunView } from "./view";
 
 const MIN = 2;
-const MAX = 4;
 
 function host(url: string): string {
   try {
@@ -34,13 +35,19 @@ function columnState(c: CompareColumn): string {
   return `${reportedCount(v)} of ${AUDIT_ROOM_COUNT} specialists reported.`;
 }
 
-function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, models: ModelId[]) => void }) {
+function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: string, models: ModelId[]) => void; me: Me | null; at: Date }) {
   const [url, setUrl] = useState("");
-  const [picked, setPicked] = useState<ModelId[]>(["deepseek-flash", "claude-sonnet-5-5"]);
+  const [wanted, setPicked] = useState<ModelId[]>(["deepseek-flash", "claude-sonnet-5-5"]);
   const [tried, setTried] = useState(false);
+  // Only models enabled for the user's group, each disabled when it would not fit what is left.
+  const c = compareChoices(me, wanted, at);
+  const picked = c.picked;
+  const MAX = c.max;
   const problem = !url.trim() ? "Type a website address first, such as yourbusiness.com." : picked.length < MIN ? `Choose at least ${MIN} models.` : null;
   const reserve = picked.reduce((n, m) => n + runEstimateUsd({ rooms: m, judge: m }), 0);
   return (
+    <>
+    {c.block && <BlockNotice text={c.block} />}
     <form
       className="space-y-5"
       noValidate
@@ -48,7 +55,7 @@ function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, model
         e.preventDefault();
         setTried(true);
         // Keep the registry's order so columns read the same way every time.
-        if (!problem) onStart(url.trim(), MODEL_IDS.filter((m) => picked.includes(m)));
+        if (!problem && !c.block) onStart(url.trim(), MODEL_IDS.filter((m) => picked.includes(m)));
       }}
     >
       <div className="max-w-[38rem]">
@@ -72,22 +79,24 @@ function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, model
       </div>
       <fieldset aria-describedby="cmp-models-help">
         <legend className="font-bold">
-          Models to compare ({MIN} to {MAX})
+          Models to compare ({MIN} to {Math.max(MIN, MAX)})
         </legend>
         <p id="cmp-models-help" className="text-sm text-ink-soft">
           Each model runs every specialist, the critic and the chair. Each one counts as one of your daily audits.
+          {MAX < 4 && MAX >= MIN ? ` Comparisons are limited to ${MAX} models right now.` : ""}
         </p>
         <div className="mt-2 grid gap-2 sm:grid-cols-2">
-          {MODEL_IDS.map((m) => {
+          {c.options.map(({ modelId: m, disabled, why }) => {
             const on = picked.includes(m);
             const r = auditCostRange({ rooms: m, judge: m });
             return (
-              <label key={m} className={`flex cursor-pointer items-start gap-3 rounded-[4px] border-2 bg-sheet p-3 ${on ? "border-ink" : "border-rule"}`}>
+              <label key={m} className={`flex items-start gap-3 rounded-[4px] border-2 bg-sheet p-3 ${on ? "border-ink" : "border-rule"} ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
                 <input
                   type="checkbox"
                   className="mt-1 size-5 shrink-0 accent-ink"
                   checked={on}
-                  disabled={!on && picked.length >= MAX}
+                  disabled={disabled}
+                  aria-describedby={why ? `cmp-why-${m}` : undefined}
                   onChange={() => setPicked(on ? picked.filter((x) => x !== m) : [...picked, m])}
                 />
                 <span className="min-w-0">
@@ -95,6 +104,12 @@ function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, model
                   <span className="block text-sm text-ink-soft">
                     About {roughUsd(r.low)} to {roughUsd(r.high)} per audit{MODELS[m].images ? "" : ". Reads no screenshots"}
                   </span>
+                  {why && (
+                    <span id={`cmp-why-${m}`} className="mt-1 block text-sm">
+                      <span className="font-bold">Not available: </span>
+                      {why}
+                    </span>
+                  )}
                 </span>
               </label>
             );
@@ -102,11 +117,11 @@ function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, model
         </div>
       </fieldset>
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <button type="submit" className="btn btn-ink" disabled={busy}>
+        <button type="submit" className="btn btn-ink" disabled={busy || !!c.block}>
           Compare {picked.length} {picked.length === 1 ? "model" : "models"}
         </button>
         <p className="text-sm" aria-live="polite">
-          Holds up to {roughUsd(reserve)} of your daily AI allowance while it runs; you are charged what it really costs.
+          {picked.length > 0 && `Holds up to ${roughUsd(reserve)} of your daily AI allowance while it runs; you are charged what it really costs.`}
         </p>
       </div>
       {tried && problem && (
@@ -115,6 +130,7 @@ function Picker({ busy, onStart }: { busy: boolean; onStart: (url: string, model
         </p>
       )}
     </form>
+    </>
   );
 }
 
@@ -285,6 +301,7 @@ export function CompareRoom() {
   const [error, setError] = useState<string | null>(null);
   const [signedOut, setSignedOut] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const account = useMe();
   const cv = useMemo(() => deriveCompare(events, models), [events, models]);
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -305,6 +322,7 @@ export function CompareRoom() {
       if (!ac.signal.aborted) setError("The connection dropped before the comparison finished. Try again.");
     } finally {
       if (abortRef.current === ac) setBusy(false);
+      account.refresh();
     }
   }
 
@@ -315,14 +333,15 @@ export function CompareRoom() {
 
   return (
     <div className="mx-auto w-full max-w-[84rem] px-4 sm:px-6 lg:px-8">
-      <header className="flex items-center justify-between gap-4 border-b-2 border-ink py-3">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b-2 border-ink py-3">
         <Link href="/" className="sign text-2xl text-red sm:text-3xl">
           Web Rescue Room
         </Link>
-        <nav aria-label="Main" className="text-sm font-bold">
+        <nav aria-label="Main" className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-bold">
           <Link href="/" className="underline">
             Audit one site
           </Link>
+          <AccountNav state={account.state} />
         </nav>
       </header>
 
@@ -335,7 +354,7 @@ export function CompareRoom() {
           </p>
         </div>
 
-        <Picker busy={busy} onStart={start} />
+        <Picker busy={busy} onStart={start} me={account.me} at={account.at} />
 
         {signedOut && <SignInPanel what="A comparison" />}
         {refused && !signedOut && (

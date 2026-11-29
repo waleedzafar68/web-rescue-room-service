@@ -166,10 +166,18 @@ const CALLS_PER_RUN: Record<Role, number> = { rooms: 16, judge: 3 };
 // attempt. It is also the run's spend ceiling: the run client admits a call only if that call's
 // worstCallUsd (refusal fallback included) still fits, so a run never costs more than this.
 export function runEstimateUsd(profile: ModelProfile): number {
-  return ROLES.reduce((sum, role) => {
+  return Object.values(estimateByModel(profile)).reduce((a, b) => a + b, 0);
+}
+
+// runEstimateUsd split by the model each role uses (one entry when both roles use the same model):
+// what the ledger reserves against each model's caps.
+export function estimateByModel(profile: ModelProfile): Partial<Record<ModelId, number>> {
+  const out: Partial<Record<ModelId, number>> = {};
+  for (const role of ROLES) {
     const model = profile[role];
-    return sum + CALLS_PER_RUN[role] * attemptUsd(model, ASSUMED_INPUT_TOKENS, MODELS[model].roles[role].maxTokens);
-  }, 0);
+    out[model] = (out[model] ?? 0) + CALLS_PER_RUN[role] * attemptUsd(model, ASSUMED_INPUT_TOKENS, MODELS[model].roles[role].maxTokens);
+  }
+  return out;
 }
 
 // SERVICE_DEFAULT_ROOMS_MODEL / SERVICE_DEFAULT_JUDGE_MODEL, else deepseek-flash rooms and a

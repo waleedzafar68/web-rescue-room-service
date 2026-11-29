@@ -128,7 +128,7 @@ Archivo (Omnibus-Type) and Atkinson Hyperlegible Next (Braille Institute of Amer
 
 ### Runtime libraries
 
-Installed from npm under their own licences and not modified: cheerio, robots-parser, defuddle, nspell, exifr, quantize, culori, flesch, gunning-fog, syllable, zod, postcss, @upstash/redis and @upstash/ratelimit (MIT); linkedom and jsonrepair (ISC); jpeg-js (BSD-3-Clause); dictionary-en (MIT and BSD).
+Installed from npm under their own licences and not modified: cheerio, robots-parser, defuddle, nspell, exifr, quantize, culori, flesch, gunning-fog, syllable, zod, postcss, @clerk/nextjs and server-only (MIT); linkedom and jsonrepair (ISC); jpeg-js (BSD-3-Clause); dictionary-en (MIT and BSD); postgres (Unlicense). The tests and local development also use @electric-sql/pglite (Apache-2.0).
 
 ### Cited, not copied
 

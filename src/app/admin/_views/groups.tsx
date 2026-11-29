@@ -1,0 +1,141 @@
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { getLimitsMatrix, InputError, listGroups } from "@/lib/admin";
+import { getDb } from "@/lib/db";
+import { timeText } from "../_lib/format";
+import { adminPage } from "../_lib/gate";
+import { CreateGroupForm, DeleteGroupForm, RenameGroupForm } from "../_ui/forms";
+import { AdminFrame, NoDatabase, Notice, TableRegion, td, th } from "../_ui/frame";
+import { LimitsTable } from "../_ui/matrix";
+import type { SearchParams } from "./users";
+
+export async function GroupsBody({ searchParams }: { searchParams: SearchParams }) {
+  const a = await adminPage("/admin/groups");
+  const who = a.user.email ?? a.user.id;
+  const db = getDb();
+  if (!db)
+    return (
+      <AdminFrame section="groups" who={who} title="Groups">
+        <NoDatabase />
+      </AdminFrame>
+    );
+  const [groups, sp] = await Promise.all([listGroups(db), searchParams]);
+  const moved = typeof sp.moved === "string" && /^\d{1,9}$/.test(sp.moved) ? Number(sp.moved) : null;
+  const def = groups.find((g) => g.isDefault);
+
+  return (
+    <AdminFrame section="groups" who={who} title="Groups">
+      {moved !== null && (
+        <Notice tone="ok">
+          Group deleted. {moved} {moved === 1 ? "member" : "members"} moved to {def?.name ?? "the default group"}.
+        </Notice>
+      )}
+      <TableRegion id="groups-caption" caption={`${groups.length} groups`} note="Open a group to rename it, delete it or set its limits.">
+        <thead>
+          <tr>
+            <th scope="col" className={th}>
+              Group
+            </th>
+            <th scope="col" className={th}>
+              Description
+            </th>
+            <th scope="col" className={`${th} text-right`}>
+              Members
+            </th>
+            <th scope="col" className={th}>
+              Role
+            </th>
+            <th scope="col" className={th}>
+              Created
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {groups.map((g) => (
+            <tr key={g.id}>
+              <th scope="row" className={`${td} whitespace-nowrap`}>
+                <Link href={`/admin/groups/${g.id}`} className="font-bold">
+                  {g.name}
+                </Link>
+              </th>
+              <td className={`${td} min-w-[14rem]`}>{g.description || "—"}</td>
+              <td className={`${td} figures text-right text-lg`}>{g.members}</td>
+              <td className={td}>
+                {[g.isDefault && "Default", g.isNewUserGroup && "New users join"].filter(Boolean).join(", ") || "—"}
+              </td>
+              <td className={`${td} whitespace-nowrap`}>{timeText(g.createdAt)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </TableRegion>
+
+      <section aria-labelledby="new-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+        <h2 id="new-h" className="sign text-2xl">
+          New group
+        </h2>
+        <p className="mt-1 text-sm text-ink-soft">A new group inherits every limit from the global level until you set its own.</p>
+        <CreateGroupForm />
+      </section>
+    </AdminFrame>
+  );
+}
+
+export async function GroupBody({ params }: { params: Promise<{ id: string }> }) {
+  const a = await adminPage("/admin/groups/[id]");
+  const who = a.user.email ?? a.user.id;
+  const db = getDb();
+  if (!db)
+    return (
+      <AdminFrame section="groups" who={who} title="Group">
+        <NoDatabase />
+      </AdminFrame>
+    );
+  const { id } = await params;
+  const matrix = await getLimitsMatrix(db, "group", id).catch((err) => {
+    if (err instanceof InputError) return null;
+    throw err;
+  });
+  if (!matrix) notFound();
+  const groups = await listGroups(db);
+  const group = groups.find((g) => g.id === id);
+  if (!group) notFound();
+  const def = groups.find((g) => g.isDefault)!;
+
+  return (
+    <AdminFrame section="groups" who={who} title={group.name}>
+      <p className="mt-2">
+        <Link href="/admin/groups">Back to groups</Link> · <Link href={`/admin/users?group=${group.id}`}>{group.members} {group.members === 1 ? "member" : "members"}</Link>
+        {group.isDefault && " · the default group"}
+        {group.isNewUserGroup && " · new users join it"}
+      </p>
+
+      <section aria-labelledby="limits-h" className="mt-6">
+        <h2 id="limits-h" className="sign text-2xl">
+          Limits
+        </h2>
+        <p className="mt-1 max-w-3xl text-sm text-ink-soft">
+          This group&apos;s own levels. A model turned off at the global level stays off unless this group turns it on for that model. The $ total per day is the group&apos;s shared pool.
+        </p>
+        <LimitsTable matrix={matrix} />
+      </section>
+
+      <section aria-labelledby="rename-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+        <h2 id="rename-h" className="sign text-2xl">
+          Name and description
+        </h2>
+        <RenameGroupForm group={group} />
+      </section>
+
+      <section aria-labelledby="delete-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+        <h2 id="delete-h" className="sign text-2xl">
+          Delete
+        </h2>
+        {group.isDefault ? (
+          <p className="mt-2">The default group cannot be deleted: everyone without another group is in it.</p>
+        ) : (
+          <DeleteGroupForm group={group} defaultName={def.name} />
+        )}
+      </section>
+    </AdminFrame>
+  );
+}

@@ -14,7 +14,7 @@ import {
   zTarget,
   type ClaudeClient,
 } from "./llm";
-import { costUsd } from "./models";
+import { costUsd, estimateByModel, MODELS, runEstimateUsd } from "./models";
 
 const schema = z.object({ verdict: z.enum(["yes", "no"]), quote: z.string() });
 const SATURDAY = new Date("2026-11-28T12:00:00Z"); // DeepSeek off-peak
@@ -468,6 +468,32 @@ describe("createLlmClient", () => {
     expect(await ask("a".repeat(15_000))).toMatchObject({ ok: true });
     expect(await ask("漢".repeat(15_000))).toMatchObject({ ok: false, reason: "budget_exceeded" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each model within its own share of the reservation, not just the run's total", async () => {
+    const profile = { rooms: "deepseek-v4-pro", judge: "deepseek-flash" } as const;
+    const share = estimateByModel(profile)["deepseek-v4-pro"]!;
+    const total = runEstimateUsd(profile);
+    // The first room call bills between the rooms model's share and the run's total.
+    const outputTokens = Math.round((((share + total) / 2) * 1e6) / MODELS["deepseek-v4-pro"].price.output);
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"verdict":"yes","quote":"q"}' }, finish_reason: "stop" }], usage: { prompt_cache_miss_tokens: 0, completion_tokens: outputTokens } }),
+        { headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createLlmClient({ profile, now });
+    expect(await client.forRoom("content").json({ system: "s", task: "t", schema })).toMatchObject({ ok: true });
+    const spent = client.summary().totalUsd;
+    expect(spent).toBeGreaterThan(share - 0.005);
+    expect(spent).toBeLessThan(total - 0.015);
+    // Under the run's total, but past the rooms model's share: refused before sending.
+    expect(await client.forRoom("speed").json({ system: "s", task: "t", schema })).toMatchObject({ ok: false, reason: "budget_exceeded" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The judge's model still has its own share.
+    expect(await client.forRoom("critic").json({ system: "s", task: "t", schema, tier: "main" })).toMatchObject({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("refuses a call that could take the run past its budget, before sending it", async () => {

@@ -1,14 +1,15 @@
 // POST /api/compare: the same audit run once per model on identical facts, streamed as
 // newline-delimited JSON CompareStreamEvents (src/lib/contracts.ts): every event of one model's run
 // carries "model". Body: { "url": "example.com", "models": ["deepseek-flash", "claude-sonnet-5-5"] }
-// (1 to 4 distinct ModelIds). Refusals before streaming: 400 for a bad body, URL or model list,
-// 401 without a signed-in user. A quota or availability refusal arrives as one fatal error event
-// without a model. No result cache: every comparison runs fresh.
+// (1 to 4 distinct ModelIds). Refusals before streaming: 403 for a cross-site browser POST, 400 for a bad body, URL or model list,
+// 401 without a signed-in user, 403 for a suspended account. A quota or availability refusal
+// arrives as one fatal error event without a model. No result cache: every comparison runs fresh.
 
+import { actorFor } from "@/lib/audit-log";
 import { getUser } from "@/lib/auth";
 import { parseModels, runComparison } from "@/lib/compare";
 import type { CompareStreamEvent, ErrorCode } from "@/lib/contracts";
-import { normalizeUrl, readBody } from "@/lib/guard";
+import { crossOrigin, normalizeUrl, readBody } from "@/lib/guard";
 import { redactSecrets } from "@/lib/secrets";
 
 export const maxDuration = 300;
@@ -32,6 +33,7 @@ function oneShot(status: number, message: string, code: ErrorCode = "invalid_url
 }
 
 export async function POST(request: Request): Promise<Response> {
+  if (crossOrigin(request)) return oneShot(403, "Start comparisons from this site.", "forbidden");
   const raw = await readBody(request, MAX_BODY_BYTES);
   if (raw === null) return oneShot(413, "The request is too large.");
   let body: { url?: unknown; models?: unknown } = {};
@@ -44,6 +46,7 @@ export async function POST(request: Request): Promise<Response> {
   if (!norm.ok) return oneShot(400, norm.reason);
   const user = await getUser(request);
   if (!user) return oneShot(401, "Sign in to compare models.", "unauthorized");
+  if (user.status === "suspended") return oneShot(403, "This account is suspended, so it cannot run comparisons.", "forbidden");
   const models = parseModels(body.models);
   if (!models) return oneShot(400, "Choose one to four different models to compare.", "model_unavailable");
 
@@ -61,7 +64,7 @@ export async function POST(request: Request): Promise<Response> {
         }
       };
       try {
-        await runComparison({ url: norm.url, models, userId: user.id, signal: abort.signal, emit });
+        await runComparison({ url: norm.url, models, userId: user.id, signal: abort.signal, emit, actor: actorFor("user", user.id, request) });
       } catch (err) {
         console.error(`[compare] ${(err as Error)?.name ?? "error"}`);
         emit({ type: "error", t: 0, code: "internal", message: "Something went wrong while running the comparison.", fatal: true });

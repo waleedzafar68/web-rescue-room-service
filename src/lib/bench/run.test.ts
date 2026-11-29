@@ -43,7 +43,7 @@ describe("estimate (dry run)", () => {
   it("prints the matrix, the worst case and the quotas the app needs", () => {
     const text = planText(config({ judges: ["claude-opus-5-5"] }));
     expect(text).toContain("2 comparisons");
-    expect(text).toContain("SERVICE_AUDITS_PER_USER_PER_DAY >= 4");
+    expect(text).toContain("audits per user per day >= 4");
     expect(text).toContain("ANTHROPIC_API_KEY");
     expect(text).toContain("set --max-usd");
   });

@@ -1,28 +1,22 @@
 // POST /api/audit: one streamed response of newline-delimited JSON events (StreamEvent in
 // src/lib/contracts.ts). Body: { "url": "example.com", "profile"?: { "rooms": ModelId, "judge":
 // ModelId } } for an audit (profile defaults from the environment), or { "sample": true } for the
-// recorded run, which stays public. Guard order, cheapest first: RECORDED_ONLY, URL normalisation
-// and the forgery rules, a signed-in user (401 without one), the model profile, the cache for this
-// URL and profile, then the provider balance flag and the per-user and global daily quotas
-// (reserved at the run's worst-case cost, settled with its real cost), and only then PSI and the
-// providers.
+// recorded run, which stays public. Guard order, cheapest first: a cross-site browser POST (403),
+// RECORDED_ONLY, URL normalisation
+// and the forgery rules, a signed-in user (401 without one, 403 when suspended), the model profile,
+// the cache for this URL and profile (only when every model in it is enabled for the user's group), then the provider balance flag and the ledger's reservation
+// against the admin-configured limits (src/lib/ledger.ts: reserved at the run's worst-case cost,
+// settled with what the run client reports), and only then PSI and the providers.
 
+import { actorFor } from "@/lib/audit-log";
 import { getUser } from "@/lib/auth";
 import type { ErrorCode, RecordedMeta, StreamEvent } from "@/lib/contracts";
-import {
-  budgetExhausted,
-  flagBudgetExhausted,
-  normalizeUrl,
-  quotaLimits,
-  readBody,
-  readCache,
-  recordedOnly,
-  reserve,
-  settle,
-  writeCache,
-} from "@/lib/guard";
+import { getDb } from "@/lib/db";
+import { budgetExhausted, crossOrigin, flagBudgetExhausted, normalizeUrl, readBody, readCache, recordedOnly, writeCache } from "@/lib/guard";
+import { modelsEnabled, reserveRun, settleRun, settlementOf } from "@/lib/ledger";
+import { refusalText } from "@/lib/limits";
 import { createLlmClient } from "@/lib/llm";
-import { defaultProfile, parseProfile, providersOf, runEstimateUsd } from "@/lib/models";
+import { defaultProfile, estimateByModel, parseProfile, providersOf, ROLES } from "@/lib/models";
 import { runAudit } from "@/lib/pipeline";
 import { defaultRecordedRun, replay } from "@/lib/recorded";
 import { redactSecrets } from "@/lib/secrets";
@@ -62,6 +56,7 @@ function replayRecorded(emit: (e: StreamEvent) => void, signal: AbortSignal, not
 }
 
 export async function POST(request: Request): Promise<Response> {
+  if (crossOrigin(request)) return oneShot(403, "Start audits from this site.", "forbidden");
   const raw = await readBody(request, MAX_BODY_BYTES);
   if (raw === null) return oneShot(413, "The request is too large.");
   let body: { url?: unknown; sample?: unknown; profile?: unknown } = {};
@@ -76,6 +71,7 @@ export async function POST(request: Request): Promise<Response> {
   if (norm && !norm.ok) return oneShot(400, norm.reason);
   const user = norm ? await getUser(request) : null;
   if (norm && !user) return oneShot(401, "Sign in to run a live audit.", "unauthorized");
+  if (user?.status === "suspended") return oneShot(403, "This account is suspended, so it cannot run live audits.", "forbidden");
   const profile = !norm || body.profile === undefined ? defaultProfile() : parseProfile(body.profile);
   if (!profile) return oneShot(400, "Choose a known model for the rooms and for the judge.");
 
@@ -104,7 +100,11 @@ export async function POST(request: Request): Promise<Response> {
           return;
         }
 
-        const cached = await readCache(norm.url, profile);
+        // A replay makes no reservation, so it must not hand out a model the user's group has off.
+        const db = getDb();
+        const models = [...new Set(ROLES.map((r) => profile[r]))];
+        const replayable = !db || (user!.groupId !== undefined && (await modelsEnabled(db, user!.groupId, models)));
+        const cached = replayable ? await readCache(norm.url, profile) : null;
         if (cached) {
           await replay(cached.events, emit, {
             maxDurationMs: CACHED_REPLAY_MS,
@@ -124,34 +124,39 @@ export async function POST(request: Request): Promise<Response> {
           mode = "code-only";
           notice = "The AI provider's balance is used up, so this audit shows code-only results: real scores, no AI debate.";
         }
-        // The reservation is the run's worst case; the run client never spends past it.
-        let quota = await reserve(user!.id, 1, mode === "live" ? runEstimateUsd(profile) : 0);
-        let userCapped = false;
-        if (!quota.ok && quota.reason !== "audits") {
-          userCapped = quota.reason === "user_spend";
-          mode = "code-only";
-          const l = quotaLimits();
-          notice = userCapped
-            ? `This audit could cost up to $${runEstimateUsd(profile).toFixed(2)}, more than is left of your $${l.userUsd.toFixed(2)} daily AI allowance, so it shows code-only results: real scores, no AI debate. A cheaper model may still fit.`
-            : quota.reason === "store"
-              ? "The service cannot check its usage limits right now, so this audit shows code-only results: real scores, no AI debate."
-              : `The service's $${l.globalUsd.toFixed(2)} daily AI budget is used up, so this audit shows code-only results: real scores, no AI debate.`;
-          quota = await reserve(user!.id, 1, 0);
-        }
+        // The reservation is the run's worst case; the run client never spends past it. A spend
+        // refusal (kill switch, a cap, the ledger unavailable) makes the run code-only instead.
+        const quota = await reserveRun(db, {
+          userId: user!.id,
+          kind: "audit",
+          url: norm.url,
+          models,
+          estimateUsd: mode === "live" ? estimateByModel(profile) : {},
+          codeOnlyFallback: true,
+          actor: actorFor("user", user!.id, request),
+        });
         if (!quota.ok) {
-          emit({
-            type: "error",
-            t: 0,
-            code: "rate_limited",
-            message: `You have used today's ${quotaLimits().auditsPerUser} live audits. Here is a recorded run of an example site instead.`,
-            fatal: false,
-          });
-          await replayRecorded(emit, abort.signal, "Daily live-audit limit reached. This is a recorded run of an example site, not your URL.");
+          const r = quota.refusal;
+          if (r.reason === "audits") {
+            emit({ type: "error", t: 0, code: "rate_limited", message: `${refusalText(r)} Here is a recorded run of an example site instead.`, fatal: false });
+            await replayRecorded(emit, abort.signal, "Daily live-audit limit reached. This is a recorded run of an example site, not your URL.");
+          } else {
+            const code: ErrorCode = r.reason === "suspended" ? "forbidden" : "model_unavailable";
+            emit({ type: "error", t: 0, code, message: `${refusalText(r)} Choose another model, or try the recorded example.`, fatal: true });
+          }
           return;
         }
+        const down = quota.reservation.downgradedBy;
+        if (down) {
+          mode = "code-only";
+          notice = `${refusalText(down)} This audit shows code-only results: real scores, no AI debate.${down.reason === "user_spend" || down.reason === "user_month" ? " A cheaper model may still fit." : ""}`;
+        }
+        // A downgraded run is not cached: not for others (a user's or group's own limit), and not
+        // past the kill switch, a pool or the store coming back.
 
         const events: StreamEvent[] = [];
         const startedAt = new Date().toISOString();
+        let failed: string | null = "internal";
         try {
           await runAudit({
             url: norm.url,
@@ -164,16 +169,17 @@ export async function POST(request: Request): Promise<Response> {
               emit(e);
             },
           });
+          const fatal = events.find((e) => e.type === "error" && e.fatal);
+          failed = abort.signal.aborted ? "aborted" : fatal?.type === "error" ? fatal.code : null;
         } finally {
           // Settle even when the visitor left mid-run: what was spent is spent. close() stops any
           // call still queued and counts the ones in flight at their worst case.
-          await settle(quota.reservation, llm.close());
+          llm.close();
+          await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]) });
         }
         const run = events[0];
         const finished = events.at(-1)?.type === "done";
-        const unreachable = events.some((e) => e.type === "error" && e.fatal);
-        // A run downgraded by one user's own spend limit is not cached for other users.
-        if (finished && !unreachable && !userCapped && !abort.signal.aborted && run?.type === "run") {
+        if (finished && !failed && !down && run?.type === "run") {
           await writeCache(norm.url, profile, { at: startedAt, mode: run.mode, events });
         }
       } catch (err) {

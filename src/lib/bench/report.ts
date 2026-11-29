@@ -128,11 +128,11 @@ export function planText(config: BenchConfig): string {
     ...config.judges.map((j) => `  judge ${j}: up to ${e.judgeCalls[j]} calls = ${usd(e.judgeUsd[j])}`),
     `  total worst case ${usd(e.totalUsd)}; ceiling ${Number.isFinite(config.maxUsd) ? usd(config.maxUsd) : "none (set --max-usd for a real run)"}`,
     "",
-    "The running app must allow (server environment):",
-    `  DEV_AUTH_USER set (next dev) or a signed-in user`,
-    `  SERVICE_AUDITS_PER_USER_PER_DAY >= ${e.audits}`,
-    `  SERVICE_USER_DAILY_USD >= ${e.perCompareUsd.toFixed(2)} per comparison reservation (and the day's real spend)`,
-    `  SERVICE_DAILY_USD above the day's real spend`,
+    "The running app must allow (a database, and the benchmark user's limits in the admin dashboard):",
+    `  DEV_AUTH_USER set (next dev) or a signed-in user, and DATABASE_URL set`,
+    `  audits per user per day >= ${e.audits}`,
+    `  USD per user per day >= ${e.perCompareUsd.toFixed(2)} per comparison reservation (and the day's real spend), and the month to match`,
+    `  every compared model enabled, and the group's and the service's USD per day above the day's real spend`,
     ...(config.judges.length ? [`The judge runs in this script: it needs ${[...new Set(config.judges.map((j) => (MODELS[j].provider === "anthropic" ? "ANTHROPIC_API_KEY" : "DEEPSEEK_API_KEY")))].join(" and ")} in this process.`] : []),
   ];
   return lines.join("\n");

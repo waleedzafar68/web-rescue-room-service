@@ -6,7 +6,9 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { StreamEvent } from "@/lib/contracts";
-import { isModelId, MODEL_IDS, MODELS, type ModelId, type ModelProfile } from "@/lib/models";
+import { isModelId, MODELS, type ModelId, type ModelProfile } from "@/lib/models";
+import { auditChoices, type Me } from "./account";
+import { AccountNav, BlockNotice, useMe } from "./account-nav";
 import { SignInPanel, UsageStrip } from "./bits";
 import { Board } from "./board";
 import { Disagreements } from "./disagreements";
@@ -44,18 +46,34 @@ interface IntakeProps {
   setUrl: (u: string) => void;
   model: Choice;
   setModel: (m: Choice) => void;
+  me: Me | null; // null: signed out or not known yet
+  at: Date;
 }
 
-function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, setModel }: IntakeProps & { compact: boolean }) {
+function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, setModel, me, at }: IntakeProps & { compact: boolean }) {
   const [empty, setEmpty] = useState(false);
   const shown = error ?? (empty && !url.trim() ? "Type a website address first, such as yourbusiness.com." : null);
+  const c = auditChoices(me, at);
+  const open = c.options.filter((o) => !o.disabled);
+  // A pick that is no longer allowed falls back to the default, or to the first model still open.
+  const chosen: Choice = open.some((o) => o.modelId === model) ? model : c.defaultDisabled ? (open[0]?.modelId ?? "default") : "default";
+  const liveOff = c.defaultDisabled && open.length === 0;
+  const notes = [
+    ...(c.defaultNote ? [{ key: "default", name: "Service default", why: c.defaultNote }] : []),
+    ...c.options.filter((o) => o.why).map((o) => ({ key: o.modelId, name: MODELS[o.modelId].displayName, why: o.why! })),
+  ];
   return (
     <>
+    {c.block && (
+      <div className="mb-4">
+        <BlockNotice text={c.block} />
+      </div>
+    )}
     <form
       className={compact ? "flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-end" : "flex flex-col gap-3"}
       onSubmit={(e) => {
         e.preventDefault();
-        if (url.trim()) onStart(model === "default" ? { url: url.trim() } : { url: url.trim(), profile: { rooms: model, judge: model } });
+        if (url.trim()) onStart(chosen === "default" ? { url: url.trim() } : { url: url.trim(), profile: { rooms: chosen, judge: chosen } });
         else setEmpty(true);
       }}
     >
@@ -86,18 +104,29 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
         <select
           id="model"
           name="model"
-          value={model}
+          value={chosen}
           onChange={(e) => setModel(isModelId(e.target.value) ? e.target.value : "default")}
-          aria-describedby="model-help"
+          aria-describedby={notes.length ? "model-help model-limits" : "model-help"}
           className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base"
         >
-          <option value="default">Service default (its standard mix)</option>
-          {MODEL_IDS.map((m) => (
-            <option key={m} value={m}>
-              {MODELS[m].displayName}: {costText(m)}
+          <option value="default" disabled={c.defaultDisabled}>
+            Service default (its standard mix){c.defaultDisabled ? ": not available now" : ""}
+          </option>
+          {c.options.map((o) => (
+            <option key={o.modelId} value={o.modelId} disabled={o.disabled}>
+              {MODELS[o.modelId].displayName}: {o.disabled ? "not available now" : costText(o.modelId)}
             </option>
           ))}
         </select>
+        {notes.length > 0 && (
+          <ul id="model-limits" className="mt-1 space-y-1 text-sm">
+            {notes.map((n) => (
+              <li key={n.key}>
+                <span className="font-bold">{n.name}:</span> {n.why}
+              </li>
+            ))}
+          </ul>
+        )}
         {/* Hidden beside the compact form so its fields line up; still read as the select's description. */}
         <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
           Cost per audit: a typical run, up to the most one can cost. The model runs every specialist, the critic and the chair. Scores are computed by code, so they do
@@ -105,7 +134,7 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
-        <button type="submit" className="btn btn-ink" disabled={busy}>
+        <button type="submit" className="btn btn-ink" disabled={busy || liveOff}>
           Examine this site
         </button>
         <button type="button" className="btn btn-plain" disabled={busy} onClick={() => onStart({ sample: true })}>
@@ -272,6 +301,7 @@ export function RescueRoom() {
   const [now, setNow] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const v = useMemo(() => deriveView(events), [events]);
+  const account = useMe();
 
   useEffect(() => {
     if (!busy) return;
@@ -299,15 +329,17 @@ export function RescueRoom() {
       if (!ac.signal.aborted) setError(`The connection dropped before the audit finished${(err as Error)?.name === "SyntaxError" ? " (a garbled reply)" : ""}. Try again, or open the recorded example.`);
     } finally {
       if (abortRef.current === ac) setBusy(false);
+      account.refresh(); // what is left changed, or the refusal changed it
     }
   }
 
+  const intake = { busy, onStart: start, error, signedOut, url, setUrl, model, setModel, me: account.me, at: account.at };
   const known = useMemo(() => new Set(v.rooms.flatMap((r) => r.result?.findings.map((f) => f.id) ?? [])), [v.rooms]);
   const progress = `${reportedCount(v)} of ${AUDIT_ROOM_COUNT} specialists have reported.`;
 
   return (
     <div className="mx-auto w-full max-w-[84rem] px-4 sm:px-6 lg:px-8">
-      <header className="flex items-center justify-between gap-4 border-b-2 border-ink py-3">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b-2 border-ink py-3">
         <button
           type="button"
           className="sign cursor-pointer text-left text-2xl text-red sm:text-3xl"
@@ -320,22 +352,23 @@ export function RescueRoom() {
         >
           Web Rescue Room
         </button>
-        <nav aria-label="Main" className="flex items-center gap-5 text-sm font-bold">
+        <nav aria-label="Main" className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-bold">
           <span className="hidden md:inline">An emergency room for websites</span>
           <Link href="/compare" className="underline">
             Compare models
           </Link>
+          <AccountNav state={account.state} />
         </nav>
       </header>
 
       {!v.run ? (
         <main>
-          <Landing busy={busy} onStart={start} error={error} signedOut={signedOut} url={url} setUrl={setUrl} model={model} setModel={setModel} />
+          <Landing {...intake} />
         </main>
       ) : (
         <main className="space-y-8 py-6">
           <div className="border-b border-rule pb-5">
-            <Intake busy={busy} compact onStart={start} error={error} signedOut={signedOut} url={url} setUrl={setUrl} model={model} setModel={setModel} />
+            <Intake {...intake} compact />
           </div>
           <ModeBanner v={v} />
           {v.notices.map((n, i) => (

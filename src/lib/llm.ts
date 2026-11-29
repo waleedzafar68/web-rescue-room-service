@@ -35,11 +35,13 @@ import { createLimiter, type Limiter } from "./limit";
 import {
   costUsd,
   defaultProfile,
+  estimateByModel,
   MODELS,
   providersOf,
   ROLES,
   runEstimateUsd,
   worstCallUsd,
+  type ModelId,
   type ModelProfile,
   type ModelSpec,
   type Provider,
@@ -442,8 +444,12 @@ interface RunState {
   transports: Partial<Record<Provider, Transport>>;
   calls: number;
   budgetUsd: number;
+  // Each model's share of the budget, what the ledger reserved against that model's caps; null when
+  // the caller set budgetUsd itself (one ceiling for the run).
+  budgetByModel: Partial<Record<ModelId, number>> | null;
   spentUsd: number;
   pendingUsd: number; // worst case of the calls in flight
+  pendingByModel: Map<ModelId, number>; // the same, per model
   records: LlmCallRecord[];
   exhausted: Set<Provider>; // providers that answered "insufficient balance" this run
   limiter: Limiter;
@@ -473,7 +479,12 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
     // Never start a call that could take the run past its budget, counting calls in flight.
     const worst = worstCallUsd(spec.id, tokensOf(system + turns.map((t) => t.text).join("")) + (image ? IMAGE_TOKENS : 0), maxTokens);
     if (state.spentUsd + state.pendingUsd + worst > state.budgetUsd) return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
+    const share = state.budgetByModel?.[spec.id];
+    const spentOnModel = state.records.reduce((n, r) => (r.model === spec.id ? n + r.costUsd : n), 0);
+    if (share !== undefined && spentOnModel + (state.pendingByModel.get(spec.id) ?? 0) + worst > share)
+      return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
     state.pendingUsd += worst;
+    state.pendingByModel.set(spec.id, (state.pendingByModel.get(spec.id) ?? 0) + worst);
     state.calls++;
     const at = state.now();
     const started = Date.now();
@@ -485,6 +496,7 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
       out = { type: "error" };
     } finally {
       state.pendingUsd -= worst;
+      state.pendingByModel.set(spec.id, state.pendingByModel.get(spec.id)! - worst);
     }
     const record = (outcome: LlmCallOutcome) => {
       const billed = ("billed" in out && out.billed) || [];
@@ -581,13 +593,17 @@ export interface LlmRunClient {
   // End the run: no further call or retry starts. Returns what to settle the quota with: the spend
   // so far plus the worst case of calls still in flight, which may finish (and bill) later.
   close(): number;
+  // close()'s amount split by model (spend per requested model plus its calls in flight), for the
+  // ledger's per-model rows. Call it after close().
+  settlement(): Partial<Record<ModelId, number>>;
 }
 
 export interface LlmClientOptions {
   profile?: ModelProfile; // default: defaultProfile() from the environment
   signal?: AbortSignal;
   concurrency?: number;
-  // The run's spend ceiling. Default runEstimateUsd(profile), the reservation the guard makes.
+  // The run's spend ceiling. Default runEstimateUsd(profile), the reservation the guard makes, and
+  // then also each model's estimateByModel share, so one model cannot spend another's reservation.
   budgetUsd?: number;
   // A provider answered "insufficient balance".
   onBudgetExceeded?: (provider: Provider) => void | Promise<void>;
@@ -595,6 +611,9 @@ export interface LlmClientOptions {
   anthropic?: ClaudeClient;
   now?: () => Date; // prices each call (DeepSeek peak hours); tests pin it
 }
+
+// Whether the server has the provider's key: without it a run with that provider is code-only.
+export const providerConfigured = (p: Provider): boolean => Boolean((p === "deepseek" ? process.env.DEEPSEEK_API_KEY : process.env.ANTHROPIC_API_KEY)?.trim());
 
 export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
   const profile = opts.profile ?? defaultProfile();
@@ -611,8 +630,10 @@ export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
     transports,
     calls: 0,
     budgetUsd: opts.budgetUsd ?? runEstimateUsd(profile),
+    budgetByModel: opts.budgetUsd === undefined ? estimateByModel(profile) : null,
     spentUsd: 0,
     pendingUsd: 0,
+    pendingByModel: new Map(),
     records: [],
     exhausted: new Set(),
     limiter: createLimiter(opts.concurrency ?? 3),
@@ -628,6 +649,13 @@ export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
     close() {
       state.closed = true;
       return state.spentUsd + state.pendingUsd;
+    },
+    settlement() {
+      const out: Partial<Record<ModelId, number>> = {};
+      for (const r of state.records) out[r.model] = (out[r.model] ?? 0) + r.costUsd;
+      // Float residue from adding and removing the same worst cases is not money in flight.
+      for (const [m, usd] of state.pendingByModel) if (usd > 1e-9) out[m] = (out[m] ?? 0) + usd;
+      return out;
     },
     summary(): RunUsageSummary {
       const byRole = Object.fromEntries(

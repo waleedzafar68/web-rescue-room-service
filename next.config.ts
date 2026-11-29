@@ -3,7 +3,8 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   cacheComponents: true,
   // exifr lazy-loads node:zlib for compressed PNG metadata; bundled, that import fails silently.
-  serverExternalPackages: ["exifr"],
+  // PGlite (DATABASE_URL=pglite: under next dev) loads its WASM and data files from its own folder.
+  serverExternalPackages: ["exifr", "@electric-sql/pglite"],
   partialPrefetching: true,
   turbopack: {
     rules: {

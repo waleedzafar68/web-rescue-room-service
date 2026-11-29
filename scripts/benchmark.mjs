@@ -2,8 +2,8 @@
 // Benchmark the models on real sites through the running app's POST /api/compare.
 //
 //   node scripts/benchmark.mjs --dry-run                         (plan and worst-case cost; calls nothing)
-//   npm run dev                                                  (another terminal; DEV_AUTH_USER and the
-//                                                                 raised SERVICE_* caps the dry run prints)
+//   npm run dev                                                  (another terminal; DEV_AUTH_USER, DATABASE_URL
+//                                                                 and the raised limits the dry run prints)
 //   node --env-file=.env.local scripts/benchmark.mjs --max-usd 20 (judge keys come from this process)
 //
 // Options: --base http://localhost:3000, --sites a.com,b.org, --models id,id, --repeats 1,

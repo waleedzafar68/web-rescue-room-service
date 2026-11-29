@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { CompareStreamEvent, Fact, Room, RoomResult } from "./contracts";
+import type { Db } from "./db";
+import { testDb } from "./db/testing";
 import { parseModels, runComparison } from "./compare";
 import { createLlmClient, type ClaudeClient } from "./llm";
 import type { ModelId } from "./models";
@@ -45,6 +47,12 @@ const fakeClaude: ClaudeClient = {
 
 describe("runComparison", () => {
   const env = { ...process.env };
+  let t: { db: Db; close: () => Promise<void> };
+  beforeAll(async () => {
+    t = await testDb();
+  });
+  afterAll(() => t.close());
+  const setGlobal = (sql: string) => t.db.unsafe(`update limits set ${sql} where scope = 'global' and model_id is null`);
   beforeEach(() => {
     process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
     vi.stubGlobal(
@@ -90,6 +98,7 @@ describe("runComparison", () => {
         userId,
         signal: new AbortController().signal,
         emit: (e) => events.push(e),
+        db: t.db,
         deps,
         llmFor: (profile, signal) => createLlmClient({ profile, signal, anthropic: fakeClaude }),
       });
@@ -98,11 +107,11 @@ describe("runComparison", () => {
 
   it("fetches once, collects once per room, and gives every model identical facts", async () => {
     // Worst case of these three is about $1.14, over the default $1.00 a user may reserve a day.
-    vi.stubEnv("SERVICE_USER_DAILY_USD", "5");
+    await setGlobal("usd_per_user_day = 5");
     const models: ModelId[] = ["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5"];
     const { run, events, collects, pages, psi } = setup(models, "compare-user-1");
     const result = await run();
-    vi.unstubAllEnvs();
+    await setGlobal("usd_per_user_day = 1");
     expect(result.ok).toBe(true);
     expect(pages.n).toBe(1);
     expect(psi.n).toBe(1);
@@ -125,17 +134,39 @@ describe("runComparison", () => {
       expect(usage.usage.totalUsd).toBeGreaterThan(0);
       expect(result.usage[m]?.totalUsd).toBe(usage.usage.totalUsd);
     }
+
+    // The ledger holds one settled comparison: three audits, each model's real cost.
+    const [row] = await t.db`select kind, units, status, cost_usd::text as cost from runs where user_id = 'compare-user-1'`;
+    expect(row).toMatchObject({ kind: "compare", units: 3, status: "done" });
+    expect(Number(row.cost)).toBeCloseTo(result.totalUsd, 5);
+    const perModel = await t.db`select c.model_id, c.calls from run_model_costs c join runs r on r.id = c.run_id where r.user_id = 'compare-user-1' order by model_id`;
+    expect(perModel.map((p) => p.model_id)).toEqual([...models].sort());
+    expect(perModel.every((p) => p.calls >= 3)).toBe(true);
   });
 
   it("refuses before any run when the user's audits would run out, a comparison of N counting N", async () => {
-    vi.stubEnv("SERVICE_AUDITS_PER_USER_PER_DAY", "3");
+    await setGlobal("audits_per_user_day = 2");
     try {
-      const { run, events, pages } = setup(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5", "claude-opus-5-5"], "compare-user-2");
+      const { run, events, pages } = setup(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5"], "compare-user-2");
       expect(await run()).toMatchObject({ ok: false, totalUsd: 0 });
-      expect(events).toEqual([{ type: "error", t: 0, code: "quota_exceeded", message: expect.stringMatching(/audits/), fatal: true }]);
+      expect(events).toEqual([{ type: "error", t: 0, code: "quota_exceeded", message: expect.stringMatching(/limit is 2 a day.*needs 3/), fatal: true }]);
       expect(pages.n).toBe(0);
     } finally {
-      vi.unstubAllEnvs();
+      await setGlobal("audits_per_user_day = 5");
+    }
+  });
+
+  it("refuses a model the user's group has off, and more models than the setting allows", async () => {
+    const opus = setup(["deepseek-flash", "claude-opus-5-5"], "compare-user-4"); // Free: Opus off
+    expect(await opus.run()).toMatchObject({ ok: false });
+    expect(opus.events).toEqual([{ type: "error", t: 0, code: "model_unavailable", message: expect.stringMatching(/Claude Opus 5.5 is not available/), fatal: true }]);
+    await t.db`update settings set value = '1' where key = 'compare_max_models'`;
+    try {
+      const two = setup(["deepseek-flash", "deepseek-v4-pro"], "compare-user-4");
+      expect(await two.run()).toMatchObject({ ok: false });
+      expect(two.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limited to 1 model right now/) });
+    } finally {
+      await t.db`update settings set value = '4' where key = 'compare_max_models'`;
     }
   });
 

@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { budgetExhausted, flagBudgetExhausted, normalizeUrl, readCache, reserve, sameSite, settle, writeCache } from "./guard";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Db } from "./db";
+import { testDb } from "./db/testing";
+import { budgetExhausted, crossOrigin, flagBudgetExhausted, normalizeUrl, readCache, sameSite, writeCache } from "./guard";
 
 describe("normalizeUrl", () => {
   it("adds https, lower-cases the host, drops the fragment and default port", () => {
@@ -22,6 +24,20 @@ describe("normalizeUrl", () => {
   );
 });
 
+describe("crossOrigin", () => {
+  const post = (h: Record<string, string>) => new Request("http://internal:3000/api/audit", { method: "POST", headers: h });
+  it("refuses a browser POST from another origin, a sibling subdomain included", () => {
+    expect(crossOrigin(post({ host: "rescue.example", origin: "https://rescue.example" }))).toBe(false);
+    expect(crossOrigin(post({ host: "internal:3000", "x-forwarded-host": "rescue.example", origin: "https://rescue.example" }))).toBe(false);
+    expect(crossOrigin(post({ host: "rescue.example", origin: "https://evil.example" }))).toBe(true);
+    expect(crossOrigin(post({ host: "rescue.example", origin: "https://blog.rescue.example" }))).toBe(true);
+    expect(crossOrigin(post({ host: "rescue.example", origin: "null" }))).toBe(true);
+  });
+  it("lets a request without Origin through (a script, not a browser)", () => {
+    expect(crossOrigin(post({ host: "rescue.example" }))).toBe(false);
+  });
+});
+
 describe("sameSite", () => {
   it("treats apex, www and scheme changes as the same site and anything else as off-site", () => {
     expect(sameSite("https://example.com/", "http://www.example.com/a")).toBe(true);
@@ -29,52 +45,6 @@ describe("sameSite", () => {
     expect(sameSite("https://shop.example.com/", "https://example.com/")).toBe(false);
     expect(sameSite("https://example.co.uk/", "https://example.com/")).toBe(false);
     expect(sameSite("not a url", "https://example.com/")).toBe(false);
-  });
-});
-
-// Each test uses its own UTC day: the in-memory store starts every counter at zero on a new day.
-const day = (d: string) => new Date(`${d}T12:00:00Z`);
-
-describe("per-user quotas (in-memory, no Upstash configured)", () => {
-  afterEach(() => vi.unstubAllEnvs());
-
-  it("counts audits per user per day, a comparison of N models as N", async () => {
-    const at = day("2030-01-01");
-    expect(await reserve("user-a", 4, 0, at)).toMatchObject({ ok: true });
-    expect(await reserve("user-a", 2, 0, at)).toEqual({ ok: false, reason: "audits" }); // default 5 a day
-    expect(await reserve("user-a", 1, 0, at)).toMatchObject({ ok: true });
-    expect(await reserve("user-a", 1, 0, at)).toEqual({ ok: false, reason: "audits" });
-    expect(await reserve("user-b", 1, 0, at)).toMatchObject({ ok: true });
-    expect(await reserve("user-a", 1, 0, day("2030-01-02"))).toMatchObject({ ok: true }); // a new day
-  });
-
-  it("reserves the worst case against the user's daily spend and settles the real cost", async () => {
-    const at = day("2030-01-03");
-    const first = await reserve("user-c", 1, 0.6, at);
-    if (!first.ok) throw new Error("expected a reservation");
-    expect(await reserve("user-c", 1, 0.6, at)).toEqual({ ok: false, reason: "user_spend" }); // 1.20 > $1.00
-    await settle(first.reservation, 0.05); // the run cost 5 cents: 55 cents come back
-    const second = await reserve("user-c", 1, 0.6, at);
-    expect(second).toMatchObject({ ok: true });
-    expect(await reserve("user-c", 1, 0.36, at)).toEqual({ ok: false, reason: "user_spend" }); // 0.05 + 0.60 + 0.36 > 1.00
-    expect(await reserve("user-c", 1, 0.35, at)).toMatchObject({ ok: true }); // exactly 1.00
-  });
-
-  it("caps the whole service's daily spend across users", async () => {
-    vi.stubEnv("SERVICE_DAILY_USD", "1.5");
-    const at = day("2030-01-04");
-    expect(await reserve("user-d", 1, 0.9, at)).toMatchObject({ ok: true });
-    expect(await reserve("user-e", 1, 0.9, at)).toEqual({ ok: false, reason: "global_spend" });
-    expect(await reserve("user-e", 1, 0.6, at)).toMatchObject({ ok: true });
-  });
-
-  it("reads the limits from the environment", async () => {
-    vi.stubEnv("SERVICE_AUDITS_PER_USER_PER_DAY", "1");
-    vi.stubEnv("SERVICE_USER_DAILY_USD", "0.10");
-    const at = day("2030-01-05");
-    expect(await reserve("user-f", 1, 0.2, at)).toEqual({ ok: false, reason: "user_spend" });
-    expect(await reserve("user-f", 1, 0.1, at)).toMatchObject({ ok: true });
-    expect(await reserve("user-f", 1, 0, at)).toEqual({ ok: false, reason: "audits" });
   });
 });
 
@@ -87,13 +57,43 @@ describe("provider balance flag", () => {
   });
 });
 
-describe("result cache (in-memory)", () => {
-  it("caches a run by URL and model profile", async () => {
-    const a = { rooms: "deepseek-flash", judge: "claude-sonnet-5-5" } as const;
-    const b = { rooms: "deepseek-flash", judge: "claude-opus-5-5" } as const;
-    expect(await readCache("https://cached.example/", a)).toBeNull();
-    await writeCache("https://cached.example/", a, { at: "2026-11-28T00:00:00.000Z", mode: "code-only", events: [] });
-    expect(await readCache("https://cached.example/", a)).toMatchObject({ mode: "code-only" });
-    expect(await readCache("https://cached.example/", b)).toBeNull();
+describe("result cache", () => {
+  const a = { rooms: "deepseek-flash", judge: "claude-sonnet-5-5" } as const;
+  const b = { rooms: "deepseek-flash", judge: "claude-opus-5-5" } as const;
+  const run = { at: "2026-11-28T00:00:00.000Z", mode: "code-only", events: [] } as const;
+
+  it("caches a run by URL and model profile in memory without a database", async () => {
+    expect(await readCache("https://cached.example/", a, null)).toBeNull();
+    await writeCache("https://cached.example/", a, { ...run, events: [] }, null);
+    expect(await readCache("https://cached.example/", a, null)).toMatchObject({ mode: "code-only" });
+    expect(await readCache("https://cached.example/", b, null)).toBeNull();
+  });
+
+  describe("in Postgres", () => {
+    let t: { db: Db; close: () => Promise<void> };
+    beforeAll(async () => {
+      t = await testDb();
+    });
+    afterAll(() => t.close());
+
+    it("stores, replaces and expires entries", async () => {
+      await writeCache("https://pg.example/", a, { ...run, events: [] }, t.db);
+      expect(await readCache("https://pg.example/", a, t.db)).toEqual(run);
+      expect(await readCache("https://pg.example/", b, t.db)).toBeNull();
+      await writeCache("https://pg.example/", a, { ...run, mode: "live", events: [] }, t.db);
+      expect(await readCache("https://pg.example/", a, t.db)).toMatchObject({ mode: "live" });
+      await t.db`update result_cache set expires_at = now() - interval '1 second'`;
+      expect(await readCache("https://pg.example/", a, t.db)).toBeNull();
+    });
+
+    it("keeps the table under its size cap, dropping the oldest entries", async () => {
+      const big = { ...run, events: [{ type: "heartbeat", t: 0, pad: "x".repeat(800_000) } as never] };
+      for (let i = 0; i < 70; i++) await writeCache(`https://big${i}.example/`, a, big, t.db);
+      const [{ total, n }] = await t.db`select coalesce(sum(bytes), 0)::bigint::text as total, count(*)::int as n from result_cache`;
+      expect(Number(total)).toBeLessThanOrEqual(50_000_000);
+      expect(n).toBeGreaterThan(50);
+      expect(await readCache("https://big69.example/", a, t.db)).not.toBeNull();
+      expect(await readCache("https://big0.example/", a, t.db)).toBeNull();
+    });
   });
 });

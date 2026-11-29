@@ -8,12 +8,12 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "record": "node scripts/record.mjs"
+    "record": "node scripts/record.mjs",
+    "db:migrate": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/migrate.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.8.0",
-    "@upstash/ratelimit": "2.2.1",
-    "@upstash/redis": "1.41.0",
+    "@clerk/nextjs": "7.10.0",
     "cheerio": "1.2.0",
     "culori": "4.0.2",
     "defuddle": "0.19.6",
@@ -29,14 +29,17 @@
     "nspell": "2.1.5",
     "parse5-htmlparser2-tree-adapter": "7.1.0",
     "postcss": "8.5.33",
+    "postgres": "4.1.1",
     "quantize": "1.0.2",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "robots-parser": "3.0.1",
+    "server-only": "0.0.1",
     "syllable": "5.0.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.5.16",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/culori": "^4.0.1",
     "@types/node": "^24.19.4",
@@ -49,5 +52,14 @@
     "tailwindcss": "4.3.3",
     "typescript": "^5",
     "vitest": "5.1.0"
+  },
+  "overrides": {
+    "@clerk/nextjs": {
+      "@clerk/backend": "3.29.0",
+      "@clerk/react": "6.18.8",
+      "@clerk/shared": "4.45.1",
+      "@tanstack/query-core": "5.107.1",
+      "standardwebhooks": "1.1.1"
+    }
   }
 }

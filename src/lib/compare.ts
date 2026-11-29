@@ -2,12 +2,17 @@
 // four models, the full interpret -> critic -> chair pipeline once per model, each model used for
 // both rooms and judge. The page fetch, PSI and every room's collect step run once and are shared,
 // so every model interprets identical facts. Runs go in parallel and every event carries its model
-// id. Quotas are reserved before any spend (a comparison of N models counts as N audits) and
-// settled with the real cost afterwards, so the route and the benchmark script get the same guard.
+// id. The ledger reserves the worst case before any spend (a comparison of N models counts as N
+// audits) and settles the real cost afterwards, so the route and the benchmark script get the same
+// guard.
 
 import type { AuditRoomId, CompareStreamEvent, Fact, RunUsageSummary } from "./contracts";
 import type { PageOutcome } from "./collect/page";
-import { budgetExhausted, flagBudgetExhausted, quotaLimits, reserve, settle, type QuotaRefusal } from "./guard";
+import type { Actor } from "./audit-log";
+import { getDb, type Db } from "./db";
+import { budgetExhausted, flagBudgetExhausted } from "./guard";
+import { refusalText, type Refusal } from "./limits";
+import { reserveRun, settleRun, settlementOf } from "./ledger";
 import { createLlmClient, type LlmRunClient } from "./llm";
 import { isModelId, MODELS, runEstimateUsd, type ModelId, type ModelProfile } from "./models";
 import { DEFAULT_DEPS, runAudit, type AuditDeps } from "./pipeline";
@@ -19,6 +24,8 @@ export interface ComparisonOptions {
   models: ModelId[]; // 1 to 4, distinct
   userId: string; // quotas are counted against this user
   signal: AbortSignal;
+  db?: Db | null; // the ledger; default getDb(). Without one the comparison is refused.
+  actor?: Actor; // request id and IP hash for audit-log rows
   emit: (e: CompareStreamEvent) => void;
   deps?: Partial<AuditDeps>;
   // Test seam: the run client for one model. Default createLlmClient with that model for both roles.
@@ -38,18 +45,16 @@ export function parseModels(v: unknown): ModelId[] | null {
 }
 
 // The refusal states the limit, so the visitor knows what to change.
-function quotaText(reason: QuotaRefusal, runs: number, estimateUsd: number): string {
-  const l = quotaLimits();
-  if (reason === "audits")
-    return `You have used today's audits: the limit is ${l.auditsPerUser} a day, and each model in a comparison counts as one, so this one needs ${runs}.`;
-  if (reason === "user_spend")
-    return `This comparison could cost up to $${estimateUsd.toFixed(2)}, more than is left of your $${l.userUsd.toFixed(2)} daily AI allowance. Compare fewer or cheaper models, or try again tomorrow.`;
-  if (reason === "store") return "The service cannot check its usage limits right now, so the comparison did not start. Try again later.";
-  return `The service's $${l.globalUsd.toFixed(2)} daily AI budget is used up. Try again tomorrow.`;
+function quotaText(r: Refusal, runs: number): string {
+  if (r.reason === "audits") return `${refusalText(r)} This comparison needs ${runs}.`;
+  if (r.reason === "user_spend" || r.reason === "user_month") return `${refusalText(r)} Compare fewer or cheaper models, or try again later.`;
+  if (r.reason === "store") return `${refusalText(r)} The comparison did not start. Try again later.`;
+  if (r.reason === "ai_disabled") return `${refusalText(r)} Comparisons need AI, so this one did not start.`;
+  return r.reason === "group_spend" || r.reason === "global_spend" ? `${refusalText(r)} Try again tomorrow.` : refusalText(r);
 }
 
 export async function runComparison(opts: ComparisonOptions): Promise<ComparisonResult> {
-  const refuse = (code: "quota_exceeded" | "model_unavailable", message: string): ComparisonResult => {
+  const refuse = (code: "quota_exceeded" | "model_unavailable" | "forbidden", message: string): ComparisonResult => {
     opts.emit({ type: "error", t: 0, code, message, fatal: true });
     return { ok: false, totalUsd: 0, usage: {} };
   };
@@ -65,9 +70,21 @@ export async function runComparison(opts: ComparisonOptions): Promise<Comparison
     if (!clients[i].available || (await budgetExhausted(MODELS[m].provider)))
       return refuse("model_unavailable", `${MODELS[m].displayName} is not available right now, so the comparison did not start.`);
   }
-  const estimate = profiles.reduce((n, p) => n + runEstimateUsd(p), 0);
-  const quota = await reserve(opts.userId, models.length, estimate);
-  if (!quota.ok) return refuse("quota_exceeded", quotaText(quota.reason, models.length, estimate));
+  const db = opts.db === undefined ? getDb() : opts.db;
+  const quota = await reserveRun(db, {
+    userId: opts.userId,
+    kind: "compare",
+    url: opts.url,
+    models,
+    estimateUsd: Object.fromEntries(profiles.map((p) => [p.rooms, runEstimateUsd(p)])),
+    actor: opts.actor,
+  });
+  if (!quota.ok) {
+    const r = quota.refusal;
+    if (r.reason === "suspended") return refuse("forbidden", refusalText(r));
+    if (r.reason === "model_disabled") return refuse("model_unavailable", `${refusalText(r)} The comparison did not start.`);
+    return refuse("quota_exceeded", quotaText(r, models.length));
+  }
 
   // Shared across every model: one PSI call, one page fetch (and with it one memoised fetcher), one
   // collect per room. Rooms' collect never reads ctx.siteType, so the first run's context serves all.
@@ -93,16 +110,19 @@ export async function runComparison(opts: ComparisonOptions): Promise<Comparison
     })),
   };
 
+  let failed: string | null = "internal";
   try {
     await Promise.all(
       models.map((model, i) =>
         runAudit({ url: opts.url, mode: "live", llm: clients[i], signal: opts.signal, emit: (e) => opts.emit({ ...e, model }), deps }),
       ),
     );
+    failed = opts.signal.aborted ? "aborted" : null;
   } finally {
     // Settle even when the visitor left mid-run: what was spent is spent. close() stops any call
     // still queued and counts the ones in flight at their worst case.
-    await settle(quota.reservation, clients.reduce((n, c) => n + c.close(), 0));
+    for (const c of clients) c.close();
+    await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf(clients) });
   }
   const usage = Object.fromEntries(models.map((m, i) => [m, clients[i].summary()]));
   return { ok: true, totalUsd: clients.reduce((n, c) => n + c.summary().totalUsd, 0), usage };
