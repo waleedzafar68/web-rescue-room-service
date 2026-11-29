@@ -79,7 +79,7 @@ describe("limits", () => {
   it("shows stored and effective values with their source, per model", async () => {
     const free = await group("Free");
     const m = await getLimitsMatrix(t.db, "group", free.id);
-    expect(m.rows.map((r) => r.label)).toEqual(["All models", "DeepSeek V4.1 Flash", "DeepSeek V4 Pro", "Claude Haiku 5.5", "Claude Sonnet 5.5", "Claude Opus 5.5"]);
+    expect(m.rows.map((r) => r.label)).toEqual(["All models", "DeepSeek V4.1 Flash", "DeepSeek V4 Pro", "Claude Haiku 5.5", "Claude Sonnet 5.5", "Claude Opus 5.5", "Claude Fable 5.2"]);
     const opus = m.rows.find((r) => r.modelId === "claude-opus-5-5")!;
     expect(opus.stored).toEqual({ enabled: false, auditsPerUserDay: null, usdPerUserDay: null, usdPerUserMonth: null, usdTotalDay: null });
     expect(opus.effective.enabled).toEqual({ value: false, source: "group+model" });
@@ -126,7 +126,7 @@ describe("settings", () => {
     const s = await updateSettings(t.db, admin, { aiEnabled: false, compareMaxModels: 2 });
     expect(s).toMatchObject({ aiEnabled: false, compareMaxModels: 2, newUserGroupId: null, updated: { aiEnabled: { by: "user_admin" } } });
     expect(await lastAudit("settings.update")).toMatchObject({ before: { aiEnabled: true, compareMaxModels: 4 }, after: { aiEnabled: false, compareMaxModels: 2 } });
-    await expect(updateSettings(t.db, admin, { compareMaxModels: 6 })).rejects.toBeInstanceOf(InputError);
+    await expect(updateSettings(t.db, admin, { compareMaxModels: 7 })).rejects.toBeInstanceOf(InputError);
     await expect(updateSettings(t.db, admin, { newUserGroupId: "00000000-0000-4000-8000-000000000000" })).rejects.toMatchObject({ status: 404 });
     await updateSettings(t.db, admin, { aiEnabled: true, compareMaxModels: 4 });
   });
@@ -251,7 +251,7 @@ describe("users and usage", () => {
     // Now $0.03 is left: Sonnet's own refusal is the user's cap, which used to hide the pool's.
     expect(free.plans["competition"]).toMatchObject({ reason: "global_spend", message: expect.stringContaining("the service's $10.00 daily AI budget") });
     expect(await reserve("user_pool_free", ["competition"])).toMatchObject({ ok: false, refusal: { reason: "global_spend" } });
-    expect(Object.keys(free.plans)).toHaveLength(30); // every set of up to compare_max_models (4) of the five configs
+    expect(Object.keys(free.plans)).toHaveLength(56); // every set of up to compare_max_models (4) of the six configs: 6 + 15 + 20 + 15
     vi.unstubAllEnvs();
     // Without a key the config is unavailable, and says so.
     expect((await getMyUsage(t.db, "user_pool_free", undefined, new Date("2030-06-02T12:00:00Z"))).plans["deepseek"]).toMatchObject({ reason: "unavailable", resets: false });

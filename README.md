@@ -71,10 +71,11 @@ The judge is the critic and the chair; the rooms are the ten specialists. A conf
 | `competition` | Sonnet + Haiku (competition mix) | Sonnet | Haiku |
 | `deepseek` | DeepSeek | DeepSeek V4 Pro | DeepSeek Flash |
 | `deepseek-opus` | Opus + DeepSeek | Opus | DeepSeek Flash |
+| `fable-opus` | Fable + Opus | Claude Fable 5.2 | Opus |
 
 Sonnet and Opus requests ask Anthropic to retry a refusal on another model. Haiku has no such fallback (the request field is an error there), so a Haiku refusal is final and that room shows its code-only result.
 
-The audit form offers the service default, the five configurations and each single model. `/api/audit` takes an optional `"profile": {"rooms": "<model id>", "judge": "<model id>"}`.
+The audit form offers the service default, the six configurations and each single model. `/api/audit` takes an optional `"profile": {"rooms": "<model id>", "judge": "<model id>"}`.
 
 To compare configurations on one site (needs a signed-in user and a key for each provider used):
 

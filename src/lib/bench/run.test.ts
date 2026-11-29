@@ -26,16 +26,16 @@ const noJudge: BenchDeps["judgeClient"] = () => {
 };
 
 describe("estimate (dry run)", () => {
-  it("prices the five configs from the price table, per config and in total", () => {
+  it("prices the six configs from the price table, per config and in total", () => {
     const e = estimate({ sites: DEFAULT_SITES, entries: [...CONFIGS], repeats: 2, judges: ["claude-opus-5-5", "deepseek-v4-pro"] });
     const perCompare = CONFIGS.reduce((n, c) => n + runEstimateUsd(c.profile), 0);
     expect(e.compares).toBe(12);
-    expect(e.audits).toBe(60);
+    expect(e.audits).toBe(72);
     expect(e.perCompareUsd).toBeCloseTo(perCompare);
     // all-opus, opus-sonnet, competition (Haiku rooms: 16 x (4,000 x $0.10 + 3,000 x $0.50) per 1M,
     // no fallback attempt; Sonnet judge: 3 attempts and one fallback), deepseek, deepseek-opus.
     expect(e.byEntry["competition"].perAuditUsd).toBeCloseTo(0.0304 + 0.204 + 0.17, 6);
-    expect(e.perCompareUsd).toBeCloseTo(2.079 + 1.471 + 0.4044 + 0.15156 + 0.6164, 4);
+    expect(e.perCompareUsd).toBeCloseTo(2.079 + 1.471 + 0.4044 + 0.15156 + 0.6164 + 2.317, 4);
     expect(e.byEntry["all-opus"]).toEqual({ perAuditUsd: expect.closeTo(2.079, 6), totalUsd: expect.closeTo(12 * 2.079, 6) });
     expect(e.auditsUsd).toBeCloseTo(12 * perCompare);
     expect(e.judgeCalls).toEqual({ "claude-opus-5-5": 288, "deepseek-v4-pro": 288 }); // 12 compares x 12 items x 2 attempts

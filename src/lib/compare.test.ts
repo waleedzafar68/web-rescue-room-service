@@ -270,9 +270,9 @@ describe("runComparison", () => {
     expect(events[0].entry).toBeUndefined();
   });
 
-  it("parses configs, or the older models list as one-model entries, one to five distinct known ids", () => {
+  it("parses configs, or the older models list as one-model entries, one to six distinct known ids", () => {
     expect(parseEntries({ configs: ["competition", "deepseek"] })).toEqual([CONFIGS[2], CONFIGS[3]]);
-    expect(parseEntries({ configs: CONFIGS.map((c) => c.id) })).toHaveLength(5);
+    expect(parseEntries({ configs: CONFIGS.map((c) => c.id) })).toHaveLength(6);
     expect(parseEntries({ configs: ["competition", "competition"] })).toBeNull();
     expect(parseEntries({ configs: ["deepseek-flash"] })).toBeNull(); // a model id is not a config id
     expect(parseEntries({ configs: [] })).toBeNull();

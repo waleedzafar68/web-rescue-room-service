@@ -4,7 +4,7 @@ import { CONFIGS, MODEL_IDS, MODELS, type ModelId } from "@/lib/models";
 import { auditChoices, compareChoices, resetText, withRemaining, type Me } from "./account";
 
 const AT = new Date("2030-05-20T18:30:00Z");
-const EST: Record<ModelId, string> = { "deepseek-flash": "0.071500", "deepseek-v4-pro": "0.261000", "claude-haiku-5-5": "0.040600", "claude-sonnet-5-5": "1.267000", "claude-opus-5-5": "2.079000" };
+const EST: Record<ModelId, string> = { "deepseek-flash": "0.071500", "deepseek-v4-pro": "0.261000", "claude-haiku-5-5": "0.040600", "claude-sonnet-5-5": "1.267000", "claude-opus-5-5": "2.079000", "claude-fable-5-2": "4.158000" };
 
 function model(modelId: ModelId, o: Partial<ModelChoice> = {}): ModelChoice {
   return {
@@ -77,7 +77,7 @@ describe("auditChoices", () => {
 
   it("hides models off for the group and disables one that would not fit, saying why and when it resets", () => {
     const c = auditChoices(me(usage({}, { "claude-opus-5-5": { enabled: false, refusal: off("Claude Opus 5.5") }, "claude-sonnet-5-5": { refusal: spend } })), AT);
-    expect(c.options.map((o) => o.modelId)).toEqual(["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5"]);
+    expect(c.options.map((o) => o.modelId)).toEqual(["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]);
     const sonnet = c.options.find((o) => o.modelId === "claude-sonnet-5-5")!;
     expect(sonnet).toMatchObject({ disabled: true, why: `${spend.message} It resets at midnight UTC, in 5 h 30 min.` });
     expect(c.options.find((o) => o.modelId === "deepseek-flash")).toMatchObject({ disabled: false, why: null });
@@ -137,6 +137,7 @@ describe("compareChoices", () => {
       ["all-opus", null],
       ["opus-sonnet", null],
       ["deepseek-opus", null],
+      ["fable-opus", null],
     ]);
     expect(compareChoices(me(usage({ compareMaxModels: 1 })), ["deepseek"], AT).block).toMatch(/limited to 1 configuration/);
     // Before /api/me answers, picks still go out in CONFIGS order, not click order.

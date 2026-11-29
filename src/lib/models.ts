@@ -3,7 +3,7 @@
 // https://api-docs.deepseek.com/quick_start/pricing, Claude from Anthropic's model docs.
 // Pure: no network, no environment reads except defaultProfile().
 
-export const MODEL_IDS = ["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] as const;
+export const MODEL_IDS = ["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"] as const;
 export type ModelId = (typeof MODEL_IDS)[number];
 export type Provider = "deepseek" | "anthropic";
 
@@ -122,6 +122,18 @@ export const MODELS: Record<ModelId, ModelSpec> = {
     price: { input: 4, cacheRead: 0.2, cacheWrite: 5, output: 20 },
     roles: CLAUDE_ROLES,
     serverFallback: true,
+  },
+  // Thinking always on, no prefill or sampling parameters (as for every Claude model here). Server-side
+  // fallback support is not documented for it, so a refusal is final rather than risking a 400.
+  "claude-fable-5-2": {
+    id: "claude-fable-5-2",
+    provider: "anthropic",
+    apiModel: "claude-fable-5-2",
+    displayName: "Claude Fable 5.2",
+    images: true,
+    price: { input: 8, cacheRead: 0.2, cacheWrite: 10, output: 40 },
+    roles: CLAUDE_ROLES,
+    serverFallback: false,
   },
 };
 
@@ -247,9 +259,9 @@ export interface ModelConfig {
 }
 
 // Five, so one comparison can run every config in CONFIGS; compare_max_models may lower it.
-export const MAX_COMPARE_ENTRIES = 5;
+export const MAX_COMPARE_ENTRIES = 6;
 
-export const CONFIG_IDS = ["all-opus", "opus-sonnet", "competition", "deepseek", "deepseek-opus"] as const;
+export const CONFIG_IDS = ["all-opus", "opus-sonnet", "competition", "deepseek", "deepseek-opus", "fable-opus"] as const;
 export type ConfigId = (typeof CONFIG_IDS)[number];
 
 export const CONFIGS: readonly (ModelConfig & { id: ConfigId })[] = [
@@ -258,6 +270,7 @@ export const CONFIGS: readonly (ModelConfig & { id: ConfigId })[] = [
   { id: "competition", label: "Sonnet + Haiku (competition mix)", profile: { rooms: "claude-haiku-5-5", judge: "claude-sonnet-5-5" } },
   { id: "deepseek", label: "DeepSeek", profile: { rooms: "deepseek-flash", judge: "deepseek-v4-pro" } },
   { id: "deepseek-opus", label: "Opus + DeepSeek", profile: { rooms: "deepseek-flash", judge: "claude-opus-5-5" } },
+  { id: "fable-opus", label: "Fable + Opus", profile: { rooms: "claude-opus-5-5", judge: "claude-fable-5-2" } },
 ];
 
 export function isConfigId(v: unknown): v is ConfigId {
