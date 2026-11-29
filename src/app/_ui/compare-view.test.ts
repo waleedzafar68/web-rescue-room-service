@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import type { ActionPlan, CompareStreamEvent, PlanItem, StreamEvent } from "@/lib/contracts";
-import type { ModelId } from "@/lib/models";
 import { RECORDED_RUNS } from "@/lib/recorded";
 import { agreedNow, deriveCompare } from "./compare-view";
 import { auditCostRange, deriveView, usageLine } from "./view";
@@ -9,17 +8,17 @@ const events = RECORDED_RUNS[0].events;
 const item = (findingId: string): PlanItem => ({ ...events.flatMap((e) => (e.type === "plan" ? e.plan.now : []))[0], findingId });
 const withNow = (ids: string[]): StreamEvent[] =>
   events.map((e) => (e.type === "plan" ? { ...e, plan: { ...e.plan, now: ids.map(item) } satisfies ActionPlan } : e));
-const tag = (model: ModelId, es: StreamEvent[]): CompareStreamEvent[] => es.map((e) => ({ ...e, model }));
+const tag = (entry: string, es: StreamEvent[]): CompareStreamEvent[] => es.map((e) => ({ ...e, entry }));
 // Interleave two streams the way parallel runs arrive: alternating lines.
 const interleave = (a: CompareStreamEvent[], b: CompareStreamEvent[]) => Array.from({ length: Math.max(a.length, b.length) }, (_, i) => [a[i], b[i]]).flat().filter(Boolean);
 
 describe("deriveCompare", () => {
-  it("demultiplexes interleaved runs into one column per model, in the order asked", () => {
-    const flash = tag("deepseek-flash", withNow(["shield.csp_missing", "speed.lcp_slow"]));
-    const sonnet = tag("claude-sonnet-5-5", withNow(["speed.lcp_slow", "access.alt_missing"]));
-    const cv = deriveCompare(interleave(sonnet, flash), ["deepseek-flash", "claude-sonnet-5-5"]);
+  it("demultiplexes interleaved runs into one column per entry, in the order asked", () => {
+    const flash = tag("deepseek", withNow(["shield.csp_missing", "speed.lcp_slow"]));
+    const sonnet = tag("competition", withNow(["speed.lcp_slow", "access.alt_missing"]));
+    const cv = deriveCompare(interleave(sonnet, flash), ["deepseek", "competition"]);
     expect(cv.refusal).toBeNull();
-    expect(cv.columns.map((c) => c.model)).toEqual(["deepseek-flash", "claude-sonnet-5-5"]);
+    expect(cv.columns.map((c) => c.entry)).toEqual(["deepseek", "competition"]);
     // Each column is exactly the single-model view of its own events.
     expect(cv.columns[0].view.rooms).toEqual(deriveView(withNow(["shield.csp_missing", "speed.lcp_slow"])).rooms);
     expect(cv.columns.every((c) => c.settled)).toBe(true);
@@ -34,7 +33,7 @@ describe("deriveCompare", () => {
     expect(cv.agreed).toBeNull();
   });
 
-  it("treats an event without a model as a refusal of the whole comparison", () => {
+  it("treats an event without an entry as a refusal of the whole comparison", () => {
     const refusal: CompareStreamEvent = { type: "error", t: 0, code: "quota_exceeded", message: "limit is 5 a day", fatal: true };
     const cv = deriveCompare([refusal], ["deepseek-flash", "claude-opus-5-5"]);
     expect(cv.refusal?.code).toBe("quota_exceeded");
@@ -67,7 +66,7 @@ describe("cost and usage", () => {
     const opus = auditCostRange({ rooms: "claude-opus-5-5", judge: "claude-opus-5-5" });
     expect(flash.low).toBeGreaterThan(0);
     expect(flash.low).toBeLessThan(flash.high);
-    expect(opus.high).toBeCloseTo(1.624, 3);
+    expect(opus.high).toBeCloseTo(2.079, 3);
     expect(opus.low).toBeGreaterThan(flash.high);
   });
 

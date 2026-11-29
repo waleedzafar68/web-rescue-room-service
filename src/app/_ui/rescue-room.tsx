@@ -6,7 +6,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { StreamEvent } from "@/lib/contracts";
-import { isModelId, MODELS, type ModelId, type ModelProfile } from "@/lib/models";
+import { CONFIGS, configProfile, isConfigId, isModelId, MODELS, type ConfigId, type ModelId, type ModelProfile } from "@/lib/models";
 import { auditChoices, type Me } from "./account";
 import { AccountNav, BlockNotice, useMe } from "./account-nav";
 import { SignInPanel, UsageStrip } from "./bits";
@@ -17,12 +17,14 @@ import { postStream } from "./stream";
 import { AUDIT_ROOM_COUNT, auditCostRange, deriveView, isAuditRoom, reportedCount, roughUsd, usageLine, type RunView } from "./view";
 
 type Body = { url: string; profile?: ModelProfile } | { sample: true };
-type Choice = "default" | ModelId; // default: no profile sent, the service's own mix applies
+type Choice = "default" | ModelId | ConfigId; // default: no profile sent, the service's own mix applies
 
-function costText(m: ModelId): string {
-  const r = auditCostRange({ rooms: m, judge: m });
+function costText(profile: ModelProfile): string {
+  const r = auditCostRange(profile);
   return `${roughUsd(r.low)} to ${roughUsd(r.high)}`;
 }
+
+const label = (id: ConfigId) => CONFIGS.find((c) => c.id === id)!.label;
 
 function host(url: string): string {
   try {
@@ -54,14 +56,17 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
   const [empty, setEmpty] = useState(false);
   const shown = error ?? (empty && !url.trim() ? "Type a website address first, such as yourbusiness.com." : null);
   const c = auditChoices(me, at);
-  const open = c.options.filter((o) => !o.disabled);
-  // A pick that is no longer allowed falls back to the default, or to the first model still open.
-  const chosen: Choice = open.some((o) => o.modelId === model) ? model : c.defaultDisabled ? (open[0]?.modelId ?? "default") : "default";
+  // Single models first, in MODEL_IDS order (DeepSeek Flash first), so a fallback is not the dearest config.
+  const open: Choice[] = [...c.options.filter((o) => !o.disabled).map((o) => o.modelId), ...c.configs.filter((o) => !o.disabled).map((o) => o.configId)];
+  // A pick that is no longer allowed falls back to the default, or to the first choice still open.
+  const chosen: Choice = open.includes(model) ? model : c.defaultDisabled ? (open[0] ?? "default") : "default";
   const liveOff = c.defaultDisabled && open.length === 0;
   const notes = [
     ...(c.defaultNote ? [{ key: "default", name: "Service default", why: c.defaultNote }] : []),
+    ...c.configs.filter((o) => o.why).map((o) => ({ key: o.configId, name: label(o.configId), why: o.why! })),
     ...c.options.filter((o) => o.why).map((o) => ({ key: o.modelId, name: MODELS[o.modelId].displayName, why: o.why! })),
   ];
+  const profileOf = (ch: ModelId | ConfigId): ModelProfile => (isConfigId(ch) ? configProfile(ch) : { rooms: ch, judge: ch });
   return (
     <>
     {c.block && (
@@ -73,7 +78,7 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
       className={compact ? "flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-end" : "flex flex-col gap-3"}
       onSubmit={(e) => {
         e.preventDefault();
-        if (url.trim()) onStart(chosen === "default" ? { url: url.trim() } : { url: url.trim(), profile: { rooms: chosen, judge: chosen } });
+        if (url.trim()) onStart(chosen === "default" ? { url: url.trim() } : { url: url.trim(), profile: profileOf(chosen) });
         else setEmpty(true);
       }}
     >
@@ -105,18 +110,27 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
           id="model"
           name="model"
           value={chosen}
-          onChange={(e) => setModel(isModelId(e.target.value) ? e.target.value : "default")}
+          onChange={(e) => setModel(isModelId(e.target.value) || isConfigId(e.target.value) ? e.target.value : "default")}
           aria-describedby={notes.length ? "model-help model-limits" : "model-help"}
           className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base"
         >
           <option value="default" disabled={c.defaultDisabled}>
             Service default (its standard mix){c.defaultDisabled ? ": not available now" : ""}
           </option>
-          {c.options.map((o) => (
-            <option key={o.modelId} value={o.modelId} disabled={o.disabled}>
-              {MODELS[o.modelId].displayName}: {o.disabled ? "not available now" : costText(o.modelId)}
-            </option>
-          ))}
+          <optgroup label="Configurations: judge and rooms">
+            {c.configs.map((o) => (
+              <option key={o.configId} value={o.configId} disabled={o.disabled}>
+                {label(o.configId)}: {o.disabled ? "not available now" : costText(configProfile(o.configId))}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="One model for everything">
+            {c.options.map((o) => (
+              <option key={o.modelId} value={o.modelId} disabled={o.disabled}>
+                {MODELS[o.modelId].displayName}: {o.disabled ? "not available now" : costText({ rooms: o.modelId, judge: o.modelId })}
+              </option>
+            ))}
+          </optgroup>
         </select>
         {notes.length > 0 && (
           <ul id="model-limits" className="mt-1 space-y-1 text-sm">
@@ -129,8 +143,8 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
         )}
         {/* Hidden beside the compact form so its fields line up; still read as the select's description. */}
         <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
-          Cost per audit: a typical run, up to the most one can cost. The model runs every specialist, the critic and the chair. Scores are computed by code, so they do
-          not change with the model.
+          Cost per audit: a typical run, up to the most one can cost. A configuration names the judge (critic and chair) and the model for the specialists; a single
+          model runs all of them. Scores are computed by code, so they do not change with the model.
         </p>
       </div>
       <div className="flex flex-wrap gap-2">

@@ -78,7 +78,7 @@ describe("limits", () => {
   it("shows stored and effective values with their source, per model", async () => {
     const free = await group("Free");
     const m = await getLimitsMatrix(t.db, "group", free.id);
-    expect(m.rows.map((r) => r.label)).toEqual(["All models", "DeepSeek V4.1 Flash", "DeepSeek V4 Pro", "Claude Sonnet 5.5", "Claude Opus 5.5"]);
+    expect(m.rows.map((r) => r.label)).toEqual(["All models", "DeepSeek V4.1 Flash", "DeepSeek V4 Pro", "Claude Haiku 5.5", "Claude Sonnet 5.5", "Claude Opus 5.5"]);
     const opus = m.rows.find((r) => r.modelId === "claude-opus-5-5")!;
     expect(opus.stored).toEqual({ enabled: false, auditsPerUserDay: null, usdPerUserDay: null, usdPerUserMonth: null, usdTotalDay: null });
     expect(opus.effective.enabled).toEqual({ value: false, source: "group+model" });
@@ -125,7 +125,7 @@ describe("settings", () => {
     const s = await updateSettings(t.db, admin, { aiEnabled: false, compareMaxModels: 2 });
     expect(s).toMatchObject({ aiEnabled: false, compareMaxModels: 2, newUserGroupId: null, updated: { aiEnabled: { by: "user_admin" } } });
     expect(await lastAudit("settings.update")).toMatchObject({ before: { aiEnabled: true, compareMaxModels: 4 }, after: { aiEnabled: false, compareMaxModels: 2 } });
-    await expect(updateSettings(t.db, admin, { compareMaxModels: 5 })).rejects.toBeInstanceOf(InputError);
+    await expect(updateSettings(t.db, admin, { compareMaxModels: 6 })).rejects.toBeInstanceOf(InputError);
     await expect(updateSettings(t.db, admin, { newUserGroupId: "00000000-0000-4000-8000-000000000000" })).rejects.toMatchObject({ status: 404 });
     await updateSettings(t.db, admin, { aiEnabled: true, compareMaxModels: 4 });
   });
@@ -216,11 +216,11 @@ describe("users and usage", () => {
       aiEnabled: true,
       today: { usd: "0.450000", audits: 3, limitUsd: "1.000000", limitAudits: 5 },
       month: { usd: "0.450000", limitUsd: "10.000000" },
-      defaultProfile: { estimateUsd: "0.242400", refusal: null },
+      defaultProfile: { estimateUsd: "0.412400", refusal: null },
     });
     expect(me).not.toHaveProperty("user.statusReason");
     const byId = Object.fromEntries(me.models.map((m) => [m.modelId, m]));
-    expect(byId["claude-opus-5-5"]).toMatchObject({ enabled: false, estimateUsd: "1.624000", refusal: { reason: "model_disabled" } });
+    expect(byId["claude-opus-5-5"]).toMatchObject({ enabled: false, estimateUsd: "2.079000", refusal: { reason: "model_disabled" } });
     expect(byId["claude-sonnet-5-5"]).toMatchObject({ enabled: true, refusal: { reason: "user_spend", message: expect.stringContaining("$1.00 daily") } });
     expect(byId["deepseek-flash"]).toMatchObject({ refusal: null, today: { usd: "0.150000", audits: 2 } });
   });

@@ -83,7 +83,7 @@ export function CompareMaxForm({ value, max }: { value: number; max: number }) {
     <form action={action} className="mt-3 flex flex-wrap items-end gap-3">
       <div>
         <label htmlFor="compare-max" className={label}>
-          Most models in one comparison
+          Most configurations in one comparison
         </label>
         <select id="compare-max" name="value" defaultValue={v(state, "value", String(value))} className={`${input} mt-1`} aria-invalid={!!err(state, "value")} aria-describedby={described(state, "value", "compare-max")}>
           {Array.from({ length: max }, (_, i) => String(i + 1)).map((n) => (

@@ -61,7 +61,7 @@ describe("GET /api/me", () => {
       remaining: { todayUsd: "0.928500", todayAudits: 4 },
       refusal: null,
     });
-    expect(body.usage.models[3]).toMatchObject({ modelId: "claude-opus-5-5", enabled: false, refusal: { reason: "model_disabled" } });
+    expect(body.usage.models[4]).toMatchObject({ modelId: "claude-opus-5-5", enabled: false, refusal: { reason: "model_disabled" } });
   });
 
   it("never returns another user's data, whatever the request asks for", async () => {

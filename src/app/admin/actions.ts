@@ -12,7 +12,7 @@ import { createGroup, deleteGroup, getLimitsMatrix, InputError, renameGroup, set
 import type { Actor } from "@/lib/audit-log";
 import { getDb, type Db } from "@/lib/db";
 import { KNOBS } from "@/lib/limits";
-import { MODEL_IDS } from "@/lib/models";
+import { MAX_COMPARE_ENTRIES, MODEL_IDS } from "@/lib/models";
 import { parseUsd } from "@/lib/money";
 import { adminAction } from "./_lib/gate";
 
@@ -81,7 +81,7 @@ export async function setAiEnabled(_: ActionState, form: FormData): Promise<Acti
 }
 
 export async function setCompareMax(_: ActionState, form: FormData): Promise<ActionState> {
-  const values = z.object({ value: z.string().regex(new RegExp(`^[1-${MODEL_IDS.length}]$`), `Choose 1 to ${MODEL_IDS.length}.`) });
+  const values = z.object({ value: z.string().regex(new RegExp(`^[1-${MAX_COMPARE_ENTRIES}]$`), `Choose 1 to ${MAX_COMPARE_ENTRIES}.`) });
   return guarded("setCompareMax", values, form, async (db, actor, v) => {
     await updateSettings(db, actor, { compareMaxModels: Number(v.value) });
     return "Saved.";

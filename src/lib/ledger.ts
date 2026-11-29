@@ -77,7 +77,7 @@ export async function touchUser(db: Db, id: string, email: () => Promise<string 
 
 export interface Settings {
   aiEnabled: boolean; // the kill switch: false makes every audit code-only and refuses comparisons
-  compareMaxModels: number; // 1 to 4
+  compareMaxModels: number; // entries one comparison may take, 1 to 5
   newUserGroupId: string | null; // null: the default group
 }
 
@@ -142,7 +142,7 @@ export async function usageSnapshot(q: Q, userId: string, groupId: string, at: D
     select c.model_id,
       coalesce(sum(coalesce(c.cost_usd, c.reserved_usd)) filter (where r.user_id = ${userId} and r.started_at >= ${day}::timestamptz), 0)::text as user_day,
       coalesce(sum(coalesce(c.cost_usd, c.reserved_usd)) filter (where r.user_id = ${userId}), 0)::text as user_month,
-      (count(*) filter (where r.user_id = ${userId} and r.started_at >= ${day}::timestamptz))::int as user_audits,
+      coalesce(sum(c.units) filter (where r.user_id = ${userId} and r.started_at >= ${day}::timestamptz), 0)::int as user_audits,
       coalesce(sum(coalesce(c.cost_usd, c.reserved_usd)) filter (where r.group_id = ${groupId}::uuid and r.started_at >= ${day}::timestamptz), 0)::text as group_day,
       coalesce(sum(coalesce(c.cost_usd, c.reserved_usd)) filter (where r.started_at >= ${day}::timestamptz), 0)::text as global_day
     from run_model_costs c join runs r on r.id = c.run_id
@@ -182,7 +182,9 @@ export interface ReserveRequest {
   userId: string;
   kind: "audit" | "compare";
   url: string;
-  models: ModelId[]; // the models the request names (an audit's profile models, or the compared ones)
+  models: ModelId[]; // the models the request uses (an audit's profile models, or every compared entry's)
+  units?: number; // compare only: the entries compared (default models.length); each counts as one audit
+  unitsByModel?: Partial<Record<ModelId, number>>; // compare only: per model, the entries that use it (default 1)
   // Worst case per model (estimateByModel, summed per model for a comparison); {} for a code-only run.
   estimateUsd: Partial<Record<ModelId, number>>;
   // Audits only: a spend refusal (kill switch, a spend cap, the store) becomes a code-only run.
@@ -217,7 +219,7 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
   if (!db) return unrecorded(live, req.codeOnlyFallback);
   const actor = req.actor ?? { type: "user", id: req.userId };
   const at = req.at ?? new Date();
-  const units = req.kind === "compare" ? req.models.length : 1;
+  const units = req.kind === "compare" ? (req.units ?? req.models.length) : 1;
   try {
     return await db.begin(async (tx): Promise<ReserveResult> => {
       // A reservation waiting this long is refused ("store") rather than holding a pool connection.
@@ -229,10 +231,10 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
       const policy: RunPolicy = { ...user, aiEnabled: settings.aiEnabled, compareMaxModels: settings.compareMaxModels, rows: await readLimitRows(tx, user.groupId) };
       const usage = await usageSnapshot(tx, req.userId, user.groupId, at);
       let reserved = Object.fromEntries(Object.entries(req.estimateUsd).map(([m, usd]) => [m, microsUp(usd)])) as Partial<Record<ModelId, Micros>>;
-      let refusal = checkRun(policy, usage, { kind: req.kind, units, reserve: reserved });
+      let refusal = checkRun(policy, usage, { kind: req.kind, units, unitsByModel: req.unitsByModel, reserve: reserved });
       let downgradedBy: Refusal | null = null;
       if (refusal && live && req.codeOnlyFallback && SPEND_REFUSALS.includes(refusal.reason)) {
-        const codeOnly = checkRun(policy, usage, { kind: req.kind, units, reserve: {} });
+        const codeOnly = checkRun(policy, usage, { kind: req.kind, units, unitsByModel: req.unitsByModel, reserve: {} });
         [downgradedBy, refusal, reserved] = codeOnly ? [null, codeOnly, reserved] : [refusal, null, {}];
       }
       const mode = live && !downgradedBy ? "live" : "code-only";
@@ -257,8 +259,9 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
       const ids = Object.keys(reserved);
       if (ids.length)
         await tx`
-          insert into run_model_costs (run_id, model_id, reserved_usd)
-          select ${run.id}::uuid, m, r::numeric from unnest(${ids}::text[], ${ids.map((m) => formatUsd(reserved[m as ModelId]!))}::text[]) as t(m, r)`;
+          insert into run_model_costs (run_id, model_id, reserved_usd, units)
+          select ${run.id}::uuid, m, r::numeric, u from unnest(${ids}::text[], ${ids.map((m) => formatUsd(reserved[m as ModelId]!))}::text[],
+                                                            ${ids.map((m) => req.unitsByModel?.[m as ModelId] ?? 1)}::int[]) as t(m, r, u)`;
       return { ok: true, reservation: { runId: run.id, mode, downgradedBy, reserved } };
     });
   } catch (err) {

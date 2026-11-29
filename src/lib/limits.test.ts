@@ -145,6 +145,9 @@ describe("checkRun", () => {
     expect(checkRun(policy([row("group", M, { enabled: false })]), none, audit({ [M]: 1 }))).toEqual({ reason: "model_disabled", modelId: M });
     const three = { kind: "compare" as const, units: 3, reserve: { "deepseek-flash": 1, "deepseek-v4-pro": 1, "claude-sonnet-5-5": 1 } };
     expect(checkRun(policy([], { compareMaxModels: 2 }), none, three)).toEqual({ reason: "compare_too_many", limit: 2 });
+    // The size counts entries (units), not the models they use: two configs over three models fit a cap of 2.
+    expect(checkRun(policy([], { compareMaxModels: 2 }), none, { ...three, units: 2 })).toBeNull();
+    expect(checkRun(policy([], { compareMaxModels: 2 }), none, { kind: "compare", units: 3, reserve: { "deepseek-flash": 1 } })).toEqual({ reason: "compare_too_many", limit: 2 });
   });
 
   it("counts a comparison of N models as N audits, and one per model against per-model caps", () => {

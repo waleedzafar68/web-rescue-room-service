@@ -22,6 +22,8 @@
 
 # misc
 .DS_Store
+# benchmark reports describe third-party sites; the script writes outside the repo
+/reports/
 *.pem
 
 # debug

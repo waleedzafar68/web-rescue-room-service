@@ -1,18 +1,23 @@
-// Deterministic benchmark metrics over one model's run in a /api/compare stream. Scores are computed
-// in code and identical across models, so these measure only what the model changes: whether its
-// answers were usable, what they cited, what they cost and how long they took. Pure: no network.
+// Deterministic benchmark metrics over one entry's run (a config, or one model for both roles) in a
+// /api/compare stream. Scores are computed in code and identical across entries, so these measure
+// only what the models change: whether their answers were usable, what they cited, what they cost
+// and how long they took. Pure: no network.
 
 import type { CompareStreamEvent, LlmCallOutcome, StreamEvent } from "../contracts";
 import { isVerbatim } from "../llm";
-import { MODEL_IDS, ROLES, type ModelId, type Role } from "../models";
+import { ROLES, type ModelProfile, type Role } from "../models";
 
 type Ev = CompareStreamEvent;
 type Of<K extends StreamEvent["type"]> = Extract<StreamEvent, { type: K }>;
 const of = <K extends StreamEvent["type"]>(events: readonly Ev[], type: K) => events.filter((e) => e.type === type) as unknown as Of<K>[];
 
 export interface RunMetrics {
-  model: ModelId;
+  entry: string; // the entry id: a ConfigId, or a ModelId for a --models run
+  profile: ModelProfile | null; // from the usage event; null when the run sent none
   completed: boolean; // the run reached done without a fatal error
+  durationMs: number | null; // the done event's time since the run started
+  degraded: string[]; // "<room>: <reason>" for rooms the models left on code (llm_unavailable, error)
+  timedOut: string[]; // rooms that did not finish before the time limit
   rooms: number; // room_finished events
   roomsAi: number; // rooms whose result used the model's answer
   calls: number; // logical LLM calls (one request and its retry)
@@ -38,15 +43,19 @@ const CONTINUES = new Set<LlmCallOutcome>(["invalid_output", "truncated", "image
 // Outcomes where the model returned text.
 const ANSWERED = new Set<LlmCallOutcome>(["ok", "invalid_output", "truncated"]);
 
-// The events of each model's run, in stream order. Events without a model (a refusal before any
-// run started) belong to no model.
-export function splitByModel(events: readonly Ev[]): Partial<Record<ModelId, Ev[]>> {
-  const out: Partial<Record<ModelId, Ev[]>> = {};
-  for (const e of events) if (e.model) (out[e.model] ??= []).push(e);
+// Degradations the models cause. psi_unavailable, low_coverage and not_built come from the site or
+// the code and are the same for every entry, so they are not counted against one.
+const MODEL_DEGRADED = new Set(["llm_unavailable", "error"]);
+
+// The events of each entry's run, in stream order. Events without an entry (a refusal before any
+// run started) belong to none.
+export function splitByEntry(events: readonly Ev[]): Record<string, Ev[]> {
+  const out: Record<string, Ev[]> = {};
+  for (const e of events) if (e.entry) (out[e.entry] ??= []).push(e);
   return out;
 }
 
-export function runMetrics(model: ModelId, events: readonly Ev[]): RunMetrics {
+export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
   const facts = of(events, "facts").flatMap((e) => e.facts);
   const factIds = new Set(facts.map((f) => f.id));
   // Every fact value and evidence string: page text reaches the rooms only through facts.
@@ -93,8 +102,12 @@ export function runMetrics(model: ModelId, events: readonly Ev[]): RunMetrics {
   }
 
   return {
-    model,
+    entry,
+    profile: usage?.profile ?? null,
     completed: of(events, "done").length > 0 && !events.some((e) => e.type === "error" && e.fatal),
+    durationMs: of(events, "done").at(-1)?.t ?? null,
+    degraded: results.flatMap((r) => (r.degraded && MODEL_DEGRADED.has(r.degraded.reason) ? [`${r.room}: ${r.degraded.reason}`] : [])),
+    timedOut: results.flatMap((r) => (r.degraded?.reason === "timeout" ? [r.room] : [])),
     rooms: results.length,
     roomsAi: results.filter((r) => r.usedLlm).length,
     calls,
@@ -134,10 +147,14 @@ export function jaccard(a: readonly string[], b: readonly string[]): number | nu
 const ratio = (a: number, b: number) => (b ? a / b : null);
 const mean = (xs: readonly number[]) => (xs.length ? xs.reduce((n, x) => n + x, 0) / xs.length : null);
 
-export interface ModelSummary {
-  model: ModelId;
+export interface EntrySummary {
+  entry: string;
   audits: number;
   completed: number;
+  totalUsd: number; // every audit of this entry, all sites and repeats
+  durationMsPerAudit: number | null;
+  degradedRooms: number; // over every audit
+  timedOutRooms: number;
   aiRoomRate: number | null; // rooms that used the model's answer / rooms
   firstTryValidRate: number | null;
   retryRate: number | null;
@@ -159,7 +176,7 @@ export interface ModelSummary {
   nowItemsPerAudit: number | null;
 }
 
-export function summarise(model: ModelId, runs: readonly RunMetrics[]): ModelSummary {
+export function summarise(entry: string, runs: readonly RunMetrics[]): EntrySummary {
   const sum = (f: (r: RunMetrics) => number) => runs.reduce((n, r) => n + f(r), 0);
   const count = (o: LlmCallOutcome) => sum((r) => r.outcomes[o] ?? 0);
   const latency = Object.fromEntries(
@@ -167,11 +184,15 @@ export function summarise(model: ModelId, runs: readonly RunMetrics[]): ModelSum
       const xs = runs.flatMap((r) => r.latencyMs[role]);
       return [role, { p50: percentile(xs, 50), p95: percentile(xs, 95) }];
     }),
-  ) as ModelSummary["latency"];
+  ) as EntrySummary["latency"];
   return {
-    model,
+    entry,
     audits: runs.length,
     completed: runs.filter((r) => r.completed).length,
+    totalUsd: sum((r) => r.costUsd),
+    durationMsPerAudit: mean(runs.flatMap((r) => (r.durationMs === null ? [] : [r.durationMs]))),
+    degradedRooms: sum((r) => r.degraded.length),
+    timedOutRooms: sum((r) => r.timedOut.length),
     aiRoomRate: ratio(sum((r) => r.roomsAi), sum((r) => r.rooms)),
     firstTryValidRate: ratio(sum((r) => r.firstTryValid), sum((r) => r.answeredCalls)),
     retryRate: ratio(sum((r) => r.retried), sum((r) => r.answeredCalls)),
@@ -194,11 +215,12 @@ export function summarise(model: ModelId, runs: readonly RunMetrics[]): ModelSum
   };
 }
 
-// Mean Jaccard of NOW finding ids for every model pair, over the site runs where both models ran.
-export function nowOverlap(siteRuns: readonly Partial<Record<ModelId, RunMetrics>>[]): Record<string, number | null> {
+// Mean Jaccard of NOW finding ids for every entry pair (in the order given), over the site runs
+// where both entries ran: how far two configs agree on what to fix first.
+export function nowOverlap(siteRuns: readonly Partial<Record<string, RunMetrics>>[], entries: readonly string[]): Record<string, number | null> {
   const out: Record<string, number | null> = {};
-  for (const [i, a] of MODEL_IDS.entries())
-    for (const b of MODEL_IDS.slice(i + 1)) {
+  for (const [i, a] of entries.entries())
+    for (const b of entries.slice(i + 1)) {
       const pairs = siteRuns.filter((s) => s[a] && s[b]);
       if (!pairs.length) continue;
       out[`${a} vs ${b}`] = mean(pairs.map((s) => jaccard(s[a]!.nowIds, s[b]!.nowIds)).filter((x): x is number => x !== null));

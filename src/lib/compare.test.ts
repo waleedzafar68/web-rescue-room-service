@@ -4,9 +4,9 @@ import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta/messages/mess
 import type { CompareStreamEvent, Fact, Room, RoomResult } from "./contracts";
 import type { Db } from "./db";
 import { testDb } from "./db/testing";
-import { parseModels, runComparison } from "./compare";
-import { createLlmClient, type ClaudeClient } from "./llm";
-import type { ModelId } from "./models";
+import { parseEntries, runComparison } from "./compare";
+import { createLlmClient, type ClaudeClient, type LlmRunClient } from "./llm";
+import { compareEstimateByModel, CONFIGS, estimateByModel, modelConfig, type ModelConfig, type ModelId, type ModelProfile } from "./models";
 import type { AuditDeps } from "./pipeline";
 import { critic, chair } from "./rooms/registry";
 import { fakePageContext, samplePsi } from "./testing";
@@ -31,12 +31,12 @@ function rooms(collects: Map<string, number>): Room[] {
 const fakeClaude: ClaudeClient = {
   beta: {
     messages: {
-      create: async () =>
+      create: async (body) =>
         ({
           id: "msg",
           type: "message",
           role: "assistant",
-          model: "claude-sonnet-5-5",
+          model: body.model,
           content: [{ type: "text", text: '{"ok":true}' }],
           stop_reason: "end_turn",
           usage: { input_tokens: 500, output_tokens: 50 },
@@ -70,7 +70,10 @@ describe("runComparison", () => {
     vi.unstubAllGlobals();
   });
 
-  function setup(models: ModelId[], userId: string) {
+  // Model ids become one-model entries, as the older { models } body does.
+  function setup(list: (ModelId | ModelConfig)[], userId: string) {
+    const entries = list.map((x) => (typeof x === "string" ? modelConfig(x) : x));
+    const clients: { profile: ModelProfile; client: LlmRunClient }[] = [];
     const collects = new Map<string, number>();
     const pages = { n: 0 };
     const psi = { n: 0 };
@@ -94,15 +97,19 @@ describe("runComparison", () => {
     const run = () =>
       runComparison({
         url: "https://shop.example/",
-        models,
+        entries,
         userId,
         signal: new AbortController().signal,
         emit: (e) => events.push(e),
         db: t.db,
         deps,
-        llmFor: (profile, signal) => createLlmClient({ profile, signal, anthropic: fakeClaude }),
+        llmFor: (profile, signal) => {
+          const client = createLlmClient({ profile, signal, anthropic: fakeClaude });
+          clients.push({ profile, client });
+          return client;
+        },
       });
-    return { run, events, collects, pages, psi };
+    return { run, events, collects, pages, psi, clients };
   }
 
   it("fetches once, collects once per room, and gives every model identical facts", async () => {
@@ -117,15 +124,15 @@ describe("runComparison", () => {
     expect(psi.n).toBe(1);
     expect([...collects.values()]).toEqual([1, 1, 1]);
 
-    const factsBy = (m: ModelId) => events.filter((e) => e.model === m && e.type === "facts").map((e) => (e.type === "facts" ? [e.room, e.facts] : null));
+    const factsBy = (m: ModelId) => events.filter((e) => e.entry === m && e.type === "facts").map((e) => (e.type === "facts" ? [e.room, e.facts] : null));
     const sortById = (x: unknown) => JSON.stringify(x);
     expect(factsBy("deepseek-flash")).toHaveLength(3);
     for (const m of models) expect(sortById(factsBy(m).sort())).toBe(sortById(factsBy("deepseek-flash").sort()));
 
-    // Every event is tagged; each model's run ends with usage then done, and was billed.
-    expect(events.every((e) => e.model && models.includes(e.model))).toBe(true);
+    // Every event is tagged with its entry (here the model id); each run ends with usage then done, and was billed.
+    expect(events.every((e) => e.entry && (models as string[]).includes(e.entry))).toBe(true);
     for (const m of models) {
-      const own = events.filter((e) => e.model === m);
+      const own = events.filter((e) => e.entry === m);
       expect(own.at(-1)?.type).toBe("done");
       const usage = own.at(-2);
       if (usage?.type !== "usage") throw new Error("no usage event");
@@ -142,6 +149,81 @@ describe("runComparison", () => {
     const perModel = await t.db`select c.model_id, c.calls from run_model_costs c join runs r on r.id = c.run_id where r.user_id = 'compare-user-1' order by model_id`;
     expect(perModel.map((p) => p.model_id)).toEqual([...models].sort());
     expect(perModel.every((p) => p.calls >= 3)).toBe(true);
+  });
+
+  it("runs configs as entries: events keyed by config id, the reservation summed per model, each client within its share", async () => {
+    await setGlobal("usd_per_user_day = 5");
+    // The Free group has Opus off, so the third entry pairs flash rooms with a Sonnet judge.
+    const flashSonnet: ModelConfig = { id: "flash-sonnet", label: "Flash + Sonnet", profile: { rooms: "deepseek-flash", judge: "claude-sonnet-5-5" } };
+    const picked = [...CONFIGS.filter((c) => c.id === "competition" || c.id === "deepseek"), flashSonnet];
+    const { run, events, clients } = setup(picked, "compare-user-5");
+    const result = await run();
+    await setGlobal("usd_per_user_day = 1");
+    expect(result.ok).toBe(true);
+    expect(Object.keys(result.usage)).toEqual(["competition", "deepseek", "flash-sonnet"]);
+    for (const c of picked) {
+      const usage = events.filter((e) => e.entry === c.id).at(-2);
+      if (usage?.type !== "usage") throw new Error("no usage event");
+      expect(usage.usage.profile).toEqual(c.profile);
+    }
+    expect(new Set(events.map((e) => e.entry))).toEqual(new Set(["competition", "deepseek", "flash-sonnet"]));
+
+    // deepseek-flash rooms appear in two entries, so its reservation is both entries' shares.
+    const want = compareEstimateByModel(picked.map((c) => c.profile));
+    expect(want["deepseek-flash"]).toBeCloseTo(2 * estimateByModel(picked[1].profile)["deepseek-flash"]!, 9);
+    const [row] = await t.db`select units, models, reserved_usd::text as reserved from runs where user_id = 'compare-user-5'`;
+    expect(row.units).toBe(3);
+    expect([...row.models].sort()).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "deepseek-flash", "deepseek-v4-pro"]);
+    const reserved = await t.db`select c.model_id, c.reserved_usd::text as r from run_model_costs c join runs r on r.id = c.run_id where r.user_id = 'compare-user-5'`;
+    for (const p of reserved) expect(Number(p.r)).toBeCloseTo(want[p.model_id as ModelId]!, 5);
+    expect(reserved).toHaveLength(4);
+
+    // Each entry's run client keeps its own per-model shares, and no model spent past them.
+    for (const { profile, client } of clients) {
+      const share = estimateByModel(profile);
+      for (const [m, usd] of Object.entries(client.settlement())) expect(usd).toBeLessThanOrEqual(share[m as ModelId]!);
+      expect(client.summary().budgetUsd).toBeCloseTo(Object.values(share).reduce((a, b) => a + b, 0), 9);
+    }
+  });
+
+  it("bounds the number of entries by compare_max_models, not the number of models they use", async () => {
+    await setGlobal("usd_per_user_day = 5");
+    await t.db`update settings set value = '2' where key = 'compare_max_models'`;
+    try {
+      // Two entries, four models: allowed.
+      const two = setup(CONFIGS.filter((c) => c.id === "competition" || c.id === "deepseek"), "compare-user-6");
+      expect(await two.run()).toMatchObject({ ok: true });
+      const flashHaiku: ModelConfig = { id: "flash-haiku", label: "Flash + Haiku", profile: { rooms: "deepseek-flash", judge: "claude-haiku-5-5" } };
+      const three = setup([...CONFIGS.filter((c) => c.id === "competition" || c.id === "deepseek"), flashHaiku], "compare-user-6");
+      expect(await three.run()).toMatchObject({ ok: false });
+      expect(three.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limited to 2 at a time/) });
+    } finally {
+      await t.db`update settings set value = '4' where key = 'compare_max_models'`;
+      await setGlobal("usd_per_user_day = 1");
+    }
+  });
+
+  it("counts every entry that uses a model against that model's audits cap", async () => {
+    await setGlobal("usd_per_user_day = 5");
+    await t.db`insert into limits (scope, group_id, model_id, audits_per_user_day, updated_by) values ('global', null, 'claude-sonnet-5-5', 2, 'test')`;
+    const sonnetJudge = (id: string, rooms: ModelId): ModelConfig => ({ id, label: id, profile: { rooms, judge: "claude-sonnet-5-5" } });
+    const competition = CONFIGS.find((c) => c.id === "competition")!;
+    try {
+      // Three entries judged by Sonnet are three Sonnet audits, over its cap of 2.
+      const three = setup([competition, sonnetJudge("flash-sonnet", "deepseek-flash"), sonnetJudge("pro-sonnet", "deepseek-v4-pro")], "compare-user-7");
+      expect(await three.run()).toMatchObject({ ok: false });
+      expect(three.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limit is 2 a day for Claude Sonnet 5.5/) });
+      // Two fit, and then the day's two Sonnet audits are used: one more is refused.
+      expect(await setup([competition, sonnetJudge("flash-sonnet", "deepseek-flash")], "compare-user-7").run()).toMatchObject({ ok: true });
+      const [row] = await t.db`select c.units from run_model_costs c join runs r on r.id = c.run_id where r.user_id = 'compare-user-7' and r.status = 'done' and c.model_id = 'claude-sonnet-5-5'`;
+      expect(row.units).toBe(2);
+      const one = setup([competition], "compare-user-7");
+      expect(await one.run()).toMatchObject({ ok: false });
+      expect(one.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/for Claude Sonnet 5.5/) });
+    } finally {
+      await t.db`delete from limits where scope = 'global' and model_id = 'claude-sonnet-5-5'`;
+      await setGlobal("usd_per_user_day = 1");
+    }
   });
 
   it("refuses before any run when the user's audits would run out, a comparison of N counting N", async () => {
@@ -164,7 +246,7 @@ describe("runComparison", () => {
     try {
       const two = setup(["deepseek-flash", "deepseek-v4-pro"], "compare-user-4");
       expect(await two.run()).toMatchObject({ ok: false });
-      expect(two.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limited to 1 model right now/) });
+      expect(two.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limited to 1 at a time right now/) });
     } finally {
       await t.db`update settings set value = '4' where key = 'compare_max_models'`;
     }
@@ -175,15 +257,22 @@ describe("runComparison", () => {
     const { run, events } = setup(["deepseek-flash", "claude-sonnet-5-5"], "compare-user-3");
     expect(await run()).toMatchObject({ ok: false });
     expect(events[0]).toMatchObject({ code: "model_unavailable", fatal: true });
-    expect(events[0].model).toBeUndefined();
+    expect(events[0].entry).toBeUndefined();
   });
 
-  it("accepts one to four distinct known models", () => {
-    expect(parseModels(["deepseek-flash"])).toEqual(["deepseek-flash"]);
-    expect(parseModels(["deepseek-flash", "deepseek-flash"])).toBeNull();
-    expect(parseModels([])).toBeNull();
-    expect(parseModels(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5", "claude-opus-5-5", "deepseek-flash"])).toBeNull();
-    expect(parseModels(["gpt-9"])).toBeNull();
-    expect(parseModels("deepseek-flash")).toBeNull();
+  it("parses configs, or the older models list as one-model entries, one to five distinct known ids", () => {
+    expect(parseEntries({ configs: ["competition", "deepseek"] })).toEqual([CONFIGS[2], CONFIGS[3]]);
+    expect(parseEntries({ configs: CONFIGS.map((c) => c.id) })).toHaveLength(5);
+    expect(parseEntries({ configs: ["competition", "competition"] })).toBeNull();
+    expect(parseEntries({ configs: ["deepseek-flash"] })).toBeNull(); // a model id is not a config id
+    expect(parseEntries({ configs: [] })).toBeNull();
+    expect(parseEntries({ models: ["deepseek-flash"] })).toEqual([{ id: "deepseek-flash", label: "DeepSeek V4.1 Flash", profile: { rooms: "deepseek-flash", judge: "deepseek-flash" } }]);
+    expect(parseEntries({ models: ["deepseek-flash", "deepseek-flash"] })).toBeNull();
+    expect(parseEntries({ models: [] })).toBeNull();
+    expect(parseEntries({ models: ["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] })).toHaveLength(5);
+    expect(parseEntries({ models: ["deepseek-flash", "deepseek-v4-pro", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "deepseek-flash"] })).toBeNull();
+    expect(parseEntries({ models: ["gpt-9"] })).toBeNull();
+    expect(parseEntries({ models: "deepseek-flash" })).toBeNull();
+    expect(parseEntries({})).toBeNull();
   });
 });

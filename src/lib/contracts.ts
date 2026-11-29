@@ -895,10 +895,11 @@ export interface RunUsageSummary {
   records: LlmCallRecord[];
 }
 
-// POST /api/compare streams these: every event of one model's run carries that model's id, so a
-// client demultiplexes by model. An event without model concerns the whole comparison: only a
-// fatal error sent before any run started (quota_exceeded or model_unavailable).
-export type CompareStreamEvent = StreamEvent & { model?: ModelId };
+// POST /api/compare streams these: every event of one entry's run carries that entry's id (a
+// ConfigId, or a ModelId for the older { models } body), so a client demultiplexes by entry. An
+// event without entry concerns the whole comparison: only a fatal error sent before any run started
+// (quota_exceeded or model_unavailable).
+export type CompareStreamEvent = StreamEvent & { entry?: string };
 
 // An event before the emitter stamps t on it.
 type OmitT<E> = E extends unknown ? Omit<E, "t"> : never;

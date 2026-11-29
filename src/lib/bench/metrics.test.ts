@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { CompareStreamEvent, RoomResult } from "../contracts";
 import { fixtureRun } from "./fixtures";
-import { jaccard, nowOverlap, percentile, runMetrics, splitByModel, summarise } from "./metrics";
+import { jaccard, nowOverlap, percentile, runMetrics, splitByEntry, summarise } from "./metrics";
 
 describe("runMetrics", () => {
   const messy = runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "messy"));
@@ -32,6 +33,23 @@ describe("runMetrics", () => {
     expect(messy.outputTokens).toBe(1400);
     expect(messy.costUsd).toBeCloseTo(0.007);
     expect(messy.nowIds).toEqual(["content.thin", "speed.hero"]);
+    expect(messy).toMatchObject({ entry: "deepseek-flash", profile: { rooms: "deepseek-flash", judge: "deepseek-flash" }, durationMs: 7 });
+  });
+
+  it("lists rooms the models left on code and rooms that timed out, not site-side gaps", () => {
+    expect(messy.degraded).toEqual(["speed: llm_unavailable"]);
+    expect(clean.degraded).toEqual([]);
+    const left = (room: RoomResult["room"], reason: "timeout" | "psi_unavailable"): CompareStreamEvent => ({
+      type: "room_finished",
+      t: 9,
+      room,
+      entry: "deepseek",
+      result: { room, score: null, outOf: 100, scoreLabel: "x", working: null, findings: [], notes: [], usedLlm: false, degraded: { reason, detail: "d" } },
+    });
+    const late = left("access", "timeout");
+    const psi = left("speed", "psi_unavailable");
+    const m = runMetrics("deepseek", [...fixtureRun("deepseek-flash", "clean", undefined, "", "deepseek"), late, psi]);
+    expect(m).toMatchObject({ entry: "deepseek", timedOut: ["access"], degraded: [] });
   });
 
   it("marks a run without done as incomplete", () => {
@@ -41,18 +59,20 @@ describe("runMetrics", () => {
 });
 
 describe("summaries", () => {
-  it("splits an interleaved compare stream by model", () => {
-    const a = fixtureRun("deepseek-flash", "clean");
-    const b = fixtureRun("claude-opus-5-5", "clean");
+  it("splits an interleaved compare stream by entry", () => {
+    const a = fixtureRun("deepseek-flash", "clean", undefined, "", "deepseek");
+    const b = fixtureRun("claude-opus-5-5", "clean", undefined, "", "all-opus");
     const mixed = a.flatMap((e, i) => [e, b[i]]);
-    const by = splitByModel([{ type: "error", t: 0, code: "quota_exceeded", message: "m", fatal: true }, ...mixed]);
-    expect(Object.keys(by)).toEqual(["deepseek-flash", "claude-opus-5-5"]);
-    expect(by["deepseek-flash"]).toEqual(a);
+    const by = splitByEntry([{ type: "error", t: 0, code: "quota_exceeded", message: "m", fatal: true }, ...mixed]);
+    expect(Object.keys(by)).toEqual(["deepseek", "all-opus"]);
+    expect(by["deepseek"]).toEqual(a);
   });
 
   it("aggregates rates and nearest-rank percentiles per model", () => {
     const s = summarise("deepseek-flash", [runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "messy")), runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "clean"))]);
-    expect(s).toMatchObject({ audits: 2, completed: 2, refusals: 1, timeouts: 1, invalidOutputs: 1, schemaRejected: 1, badFactIds: 2, unverbatimQuotes: 1 });
+    expect(s).toMatchObject({ audits: 2, completed: 2, refusals: 1, timeouts: 1, invalidOutputs: 1, schemaRejected: 1, badFactIds: 2, unverbatimQuotes: 1, degradedRooms: 1, timedOutRooms: 0 });
+    expect(s.totalUsd).toBeCloseTo(0.007 + 0.004);
+    expect(s.durationMsPerAudit).toBe(7);
     expect(s.aiRoomRate).toBeCloseTo(3 / 4);
     expect(s.firstTryValidRate).toBeCloseTo(6 / 7);
     expect(s.retryRate).toBeCloseTo(1 / 7);
@@ -62,13 +82,14 @@ describe("summaries", () => {
     expect(percentile([], 95)).toBeNull();
   });
 
-  it("computes Jaccard overlap of NOW items between models", () => {
+  it("computes Jaccard overlap of NOW items between entries, in the order given", () => {
     expect(jaccard(["a", "b"], ["a", "c"])).toBeCloseTo(1 / 3);
     expect(jaccard([], [])).toBeNull();
     const site = {
       "deepseek-flash": runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "clean", ["x", "y"])),
       "claude-opus-5-5": runMetrics("claude-opus-5-5", fixtureRun("claude-opus-5-5", "clean", ["x", "z"])),
     };
-    expect(nowOverlap([site, site])).toEqual({ "deepseek-flash vs claude-opus-5-5": 1 / 3 });
+    expect(nowOverlap([site, site], ["deepseek-flash", "claude-opus-5-5"])).toEqual({ "deepseek-flash vs claude-opus-5-5": 1 / 3 });
+    expect(nowOverlap([site], ["claude-opus-5-5", "deepseek-flash", "competition"])).toEqual({ "claude-opus-5-5 vs deepseek-flash": 1 / 3 });
   });
 });

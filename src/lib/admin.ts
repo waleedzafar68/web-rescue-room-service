@@ -13,7 +13,7 @@ import type { Db, Q } from "./db";
 import { InputError, parseInput } from "./input";
 import { ensureUser, periods, readLimitRows, readSettings, usageSnapshot, type Settings } from "./ledger";
 import { checkRun, effectiveLimits, KNOBS, refusalText, type Effective, type Knob, type LimitRow, type LimitSource, type LimitValues, type RefusalReason } from "./limits";
-import { defaultProfile, estimateByModel, isModelId, MODEL_IDS, MODELS, runEstimateUsd, type ModelId, type ModelProfile } from "./models";
+import { defaultProfile, estimateByModel, isModelId, MAX_COMPARE_ENTRIES, MODEL_IDS, MODELS, runEstimateUsd, type ModelId, type ModelProfile } from "./models";
 import { formatUsd, isUsd, microsUp, parseUsd, type Micros, type UsdString } from "./money";
 
 export { InputError } from "./input";
@@ -501,7 +501,7 @@ export async function getSettings(db: Q): Promise<SettingsView> {
 }
 
 const UpdateSettings = z
-  .object({ aiEnabled: z.boolean(), compareMaxModels: z.number().int().min(1).max(MODEL_IDS.length), newUserGroupId: zUuid.nullable() })
+  .object({ aiEnabled: z.boolean(), compareMaxModels: z.number().int().min(1).max(MAX_COMPARE_ENTRIES), newUserGroupId: zUuid.nullable() })
   .partial()
   .strict();
 

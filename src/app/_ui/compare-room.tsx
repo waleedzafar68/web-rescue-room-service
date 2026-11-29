@@ -1,13 +1,13 @@
 "use client";
 
-// The comparison screen: one URL, two to four models, one column per model filling in as the
-// interleaved stream arrives. Scores come from code and are shown once; the columns show what
-// each model found, how it ranked it and how its critic argued.
+// The comparison screen: one URL, two to five configurations (a judge and a rooms model each), one
+// column per configuration filling in as the interleaved stream arrives. Scores come from code and
+// are shown once; the columns show what each one found, how it ranked it and how its critic argued.
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ROOM_TITLES, type CompareStreamEvent, type PlanItem } from "@/lib/contracts";
-import { MODEL_IDS, MODELS, runEstimateUsd, type ModelId } from "@/lib/models";
+import { CONFIGS, configProfile, MODELS, runEstimateUsd, type ConfigId } from "@/lib/models";
 import { compareChoices, type Me } from "./account";
 import { AccountNav, BlockNotice, useMe } from "./account-nav";
 import { SignInPanel, UsageStrip } from "./bits";
@@ -35,16 +35,18 @@ function columnState(c: CompareColumn): string {
   return `${reportedCount(v)} of ${AUDIT_ROOM_COUNT} specialists reported.`;
 }
 
-function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: string, models: ModelId[]) => void; me: Me | null; at: Date }) {
+const label = (id: ConfigId) => CONFIGS.find((c) => c.id === id)!.label;
+
+function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: string, configs: ConfigId[]) => void; me: Me | null; at: Date }) {
   const [url, setUrl] = useState("");
-  const [wanted, setPicked] = useState<ModelId[]>(["deepseek-flash", "claude-sonnet-5-5"]);
+  const [wanted, setPicked] = useState<ConfigId[]>(["competition", "deepseek"]);
   const [tried, setTried] = useState(false);
-  // Only models enabled for the user's group, each disabled when it would not fit what is left.
+  // Every configuration, each disabled when one of its models is off or it would not fit what is left.
   const c = compareChoices(me, wanted, at);
   const picked = c.picked;
   const MAX = c.max;
-  const problem = !url.trim() ? "Type a website address first, such as yourbusiness.com." : picked.length < MIN ? `Choose at least ${MIN} models.` : null;
-  const reserve = picked.reduce((n, m) => n + runEstimateUsd({ rooms: m, judge: m }), 0);
+  const problem = !url.trim() ? "Type a website address first, such as yourbusiness.com." : picked.length < MIN ? `Choose at least ${MIN} configurations.` : null;
+  const reserve = picked.reduce((n, id) => n + runEstimateUsd(configProfile(id)), 0);
   return (
     <>
     {c.block && <BlockNotice text={c.block} />}
@@ -54,8 +56,8 @@ function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: strin
       onSubmit={(e) => {
         e.preventDefault();
         setTried(true);
-        // Keep the registry's order so columns read the same way every time.
-        if (!problem && !c.block) onStart(url.trim(), MODEL_IDS.filter((m) => picked.includes(m)));
+        // Keep CONFIGS order so columns read the same way every time.
+        if (!problem && !c.block) onStart(url.trim(), picked);
       }}
     >
       <div className="max-w-[38rem]">
@@ -79,33 +81,37 @@ function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: strin
       </div>
       <fieldset aria-describedby="cmp-models-help">
         <legend className="font-bold">
-          Models to compare ({MIN} to {Math.max(MIN, MAX)})
+          Configurations to compare ({MIN} to {Math.max(MIN, MAX)})
         </legend>
         <p id="cmp-models-help" className="text-sm text-ink-soft">
-          Each model runs every specialist, the critic and the chair. Each one counts as one of your daily audits.
-          {MAX < 4 && MAX >= MIN ? ` Comparisons are limited to ${MAX} models right now.` : ""}
+          Each configuration names a judge (the critic and the chair) and a model for the ten specialists. Each one counts as one of your daily audits.
+          {MAX < CONFIGS.length && MAX >= MIN ? ` Comparisons are limited to ${MAX} configurations right now.` : ""}
         </p>
         <div className="mt-2 grid gap-2 sm:grid-cols-2">
-          {c.options.map(({ modelId: m, disabled, why }) => {
-            const on = picked.includes(m);
-            const r = auditCostRange({ rooms: m, judge: m });
+          {c.options.map(({ configId: id, disabled, why }) => {
+            const on = picked.includes(id);
+            const p = configProfile(id);
+            const r = auditCostRange(p);
             return (
-              <label key={m} className={`flex items-start gap-3 rounded-[4px] border-2 bg-sheet p-3 ${on ? "border-ink" : "border-rule"} ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
+              <label key={id} className={`flex items-start gap-3 rounded-[4px] border-2 bg-sheet p-3 ${on ? "border-ink" : "border-rule"} ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
                 <input
                   type="checkbox"
                   className="mt-1 size-5 shrink-0 accent-ink"
                   checked={on}
                   disabled={disabled}
-                  aria-describedby={why ? `cmp-why-${m}` : undefined}
-                  onChange={() => setPicked(on ? picked.filter((x) => x !== m) : [...picked, m])}
+                  aria-describedby={why ? `cmp-why-${id}` : undefined}
+                  onChange={() => setPicked(on ? picked.filter((x) => x !== id) : [...picked, id])}
                 />
                 <span className="min-w-0">
-                  <span className="block font-bold">{MODELS[m].displayName}</span>
+                  <span className="block font-bold">{label(id)}</span>
+                  <span className="block text-sm">
+                    Judge {MODELS[p.judge].displayName}; specialists {MODELS[p.rooms].displayName}
+                  </span>
                   <span className="block text-sm text-ink-soft">
-                    About {roughUsd(r.low)} to {roughUsd(r.high)} per audit{MODELS[m].images ? "" : ". Reads no screenshots"}
+                    About {roughUsd(r.low)} to {roughUsd(r.high)} per audit{MODELS[p.rooms].images ? "" : ". Specialists read no screenshots"}
                   </span>
                   {why && (
-                    <span id={`cmp-why-${m}`} className="mt-1 block text-sm">
+                    <span id={`cmp-why-${id}`} className="mt-1 block text-sm">
                       <span className="font-bold">Not available: </span>
                       {why}
                     </span>
@@ -118,7 +124,7 @@ function Picker({ busy, onStart, me, at }: { busy: boolean; onStart: (url: strin
       </fieldset>
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         <button type="submit" className="btn btn-ink" disabled={busy || !!c.block}>
-          Compare {picked.length} {picked.length === 1 ? "model" : "models"}
+          Compare {picked.length} {picked.length === 1 ? "configuration" : "configurations"}
         </button>
         <p className="text-sm" aria-live="polite">
           {picked.length > 0 && `Holds up to ${roughUsd(reserve)} of your daily AI allowance while it runs; you are charged what it really costs.`}
@@ -169,7 +175,7 @@ function NowItem({ item, agreed }: { item: PlanItem; agreed: Set<string> | null 
   const all = agreed?.has(item.findingId);
   return (
     <li className={`border-l-4 pl-3 ${agreed === null ? "border-rule" : all ? "border-ink" : "border-dashed border-red"}`}>
-      {agreed !== null && <p className="text-sm font-bold">{all ? "Agreed: in every model's NOW" : "Only this model"}</p>}
+      {agreed !== null && <p className="text-sm font-bold">{all ? "Agreed: in every configuration's NOW" : "Only this configuration"}</p>}
       <p className="leading-snug font-bold">{item.title}</p>
       <p className="mt-0.5 text-sm">{item.why}</p>
       <p className="mt-0.5 text-sm text-ink-soft">{ROOM_TITLES[item.room]}</p>
@@ -181,17 +187,17 @@ function Column({ c, agreed }: { c: CompareColumn; agreed: Set<string> | null })
   const v = c.view;
   const u = usageLine(v);
   const rooms = v.rooms.filter((r) => isAuditRoom(r.id));
-  const id = `col-${c.model}`;
+  const id = `col-${c.entry}`;
   return (
     <section aria-labelledby={id} className="min-w-0 space-y-5 rounded-[4px] border-2 border-ink bg-sheet p-4">
       <div>
         <h2 id={id} className="sign text-3xl [overflow-wrap:anywhere]">
-          {MODELS[c.model].displayName}
+          {label(c.entry as ConfigId)}
         </h2>
         <p className="mt-1 text-sm font-bold" aria-live="polite">
           {columnState(c)}
         </p>
-        {v.run?.mode === "code-only" && <p className="mt-1 text-sm">Code only: {v.run.notice ?? "no AI answered for this model."}</p>}
+        {v.run?.mode === "code-only" && <p className="mt-1 text-sm">Code only: {v.run.notice ?? "no AI answered for this configuration."}</p>}
         {v.notices.map((n, i) => (
           <p key={i} role="status" className="mt-1 text-sm">
             {n}
@@ -199,7 +205,7 @@ function Column({ c, agreed }: { c: CompareColumn; agreed: Set<string> | null })
         ))}
       </div>
 
-      {u ? <UsageStrip u={u} compact /> : <p className="text-sm text-ink-soft">Cost, time and calls appear when this model finishes.</p>}
+      {u ? <UsageStrip u={u} compact /> : <p className="text-sm text-ink-soft">Cost, time and calls appear when this configuration finishes.</p>}
 
       <div>
         <h3 className="font-bold">Plan</h3>
@@ -208,7 +214,7 @@ function Column({ c, agreed }: { c: CompareColumn; agreed: Set<string> | null })
         ) : (
           <>
             <p className="mt-0.5">
-              <span className="font-bold">{VERDICT_NAMES[v.plan.verdict]}.</span> <span className="text-sm">{v.plan.by === "chair" ? "Written by this model as chair." : "Planned by code: no AI chair answered."}</span>
+              <span className="font-bold">{VERDICT_NAMES[v.plan.verdict]}.</span> <span className="text-sm">{v.plan.by === "chair" ? "Written by this configuration's judge as chair." : "Planned by code: no AI chair answered."}</span>
             </p>
             <div className="band-now mt-2 px-3 py-1.5">
               <h4 className="sign text-2xl">
@@ -296,26 +302,26 @@ function Column({ c, agreed }: { c: CompareColumn; agreed: Set<string> | null })
 
 export function CompareRoom() {
   const [events, setEvents] = useState<CompareStreamEvent[]>([]);
-  const [models, setModels] = useState<ModelId[]>([]);
+  const [entries, setEntries] = useState<ConfigId[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signedOut, setSignedOut] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const account = useMe();
-  const cv = useMemo(() => deriveCompare(events, models), [events, models]);
+  const cv = useMemo(() => deriveCompare(events, entries), [events, entries]);
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  async function start(url: string, picked: ModelId[]) {
+  async function start(url: string, picked: ConfigId[]) {
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
     setEvents([]);
-    setModels(picked);
+    setEntries(picked);
     setError(null);
     setSignedOut(false);
     setBusy(true);
     try {
-      const r = await postStream<CompareStreamEvent>("/api/compare", { url, models: picked }, ac.signal, (batch) => setEvents((prev) => [...prev, ...batch]));
+      const r = await postStream<CompareStreamEvent>("/api/compare", { url, configs: picked }, ac.signal, (batch) => setEvents((prev) => [...prev, ...batch]));
       if (!r.ok && r.refusal?.code === "unauthorized") setSignedOut(true);
       else if (!r.ok) setError(r.refusal?.message ?? "The comparison could not start. Try again in a moment.");
     } catch {
@@ -349,7 +355,7 @@ export function CompareRoom() {
         <div>
           <h1 className="sign text-[2.6rem] sm:text-6xl">Compare the models</h1>
           <p className="mt-3 max-w-[44rem] text-lg">
-            The same page, the same facts and the same scores, handed to two to four AI models. See which problems each one puts first, and how its critic settles the
+            The same page, the same facts and the same scores, handed to two to five model configurations. See which problems each one puts first, and how its critic settles the
             disagreements.
           </p>
         </div>
@@ -369,19 +375,19 @@ export function CompareRoom() {
           <>
             {run && (
               <p className="text-sm font-bold text-ink-soft">
-                Comparing {cv.columns.length} models on <span className="text-ink [overflow-wrap:anywhere]">{host(run.url)}</span>
-                {busy ? ". Columns fill in as each model reports." : "."}
+                Comparing {cv.columns.length} configurations on <span className="text-ink [overflow-wrap:anywhere]">{host(run.url)}</span>
+                {busy ? ". Columns fill in as each configuration reports." : "."}
               </p>
             )}
             {first && <SharedScores v={first} />}
             <p className="text-sm">
               {cv.agreed === null
-                ? "Once every model has finished, NOW items in every model's plan are marked Agreed and the rest Only this model."
-                : `${cv.agreed.size} ${cv.agreed.size === 1 ? "item is" : "items are"} in every model's NOW. A solid bar marks agreed items, a dashed red bar marks ones only that model chose.`}
+                ? "Once every configuration has finished, NOW items in every plan are marked Agreed and the rest Only this configuration."
+                : `${cv.agreed.size} ${cv.agreed.size === 1 ? "item is" : "items are"} in every configuration's NOW. A solid bar marks agreed items, a dashed red bar marks ones only that configuration chose.`}
             </p>
-            <div className={`grid gap-4 md:grid-cols-2 ${cv.columns.length === 3 ? "xl:grid-cols-3" : cv.columns.length === 4 ? "xl:grid-cols-4" : ""}`}>
+            <div className={`grid gap-4 md:grid-cols-2 ${cv.columns.length === 3 ? "xl:grid-cols-3" : cv.columns.length >= 4 ? "xl:grid-cols-4" : ""}`}>
               {cv.columns.map((c) => (
-                <Column key={c.model} c={c} agreed={cv.agreed} />
+                <Column key={c.entry} c={c} agreed={cv.agreed} />
               ))}
             </div>
           </>

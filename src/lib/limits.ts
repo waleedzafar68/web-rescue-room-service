@@ -10,7 +10,7 @@ export type LimitScope = "global" | "group";
 
 export interface LimitValues {
   enabled: boolean | null;
-  auditsPerUserDay: number | null; // a comparison of N models counts N
+  auditsPerUserDay: number | null; // a comparison of N entries counts N (per model: the entries using it)
   usdPerUserDay: Micros | null;
   usdPerUserMonth: Micros | null;
   usdTotalDay: Micros | null; // the pool: the whole service (global), or the group's members together
@@ -102,7 +102,7 @@ export function effectiveLimits(rows: LimitRow[], groupId: string | null, modelI
 export interface ModelUsage {
   dayMicros: Micros;
   monthMicros: Micros;
-  dayAudits: number; // runs today that used this model
+  dayAudits: number; // audits today that used this model (a comparison counts each entry using it)
 }
 
 // Spend counts each run's settled cost, or its reservation while it runs. Days and months are UTC.
@@ -114,7 +114,8 @@ export interface UsageSnapshot {
 
 export interface RunRequest {
   kind: "audit" | "compare";
-  units: number; // audits it counts: 1, or N for a comparison of N models
+  units: number; // audits it counts: 1, or N for a comparison of N entries
+  unitsByModel?: Partial<Record<ModelId, number>>; // per model: the entries that use it (default 1)
   reserve: Partial<Record<ModelId, Micros>>; // the worst case per model; empty for a code-only run
 }
 
@@ -156,13 +157,13 @@ export function checkRun(p: RunPolicy, usage: UsageSnapshot, req: RunRequest): R
   if (live) {
     if (!p.aiEnabled) return { reason: "ai_disabled" };
     for (const m of models) if (!per[m].enabled.value) return { reason: "model_disabled", modelId: m };
-    if (req.kind === "compare" && models.length > p.compareMaxModels) return { reason: "compare_too_many", limit: p.compareMaxModels };
+    if (req.kind === "compare" && req.units > p.compareMaxModels) return { reason: "compare_too_many", limit: p.compareMaxModels };
   }
 
   if (usage.user.dayAudits + req.units > all.auditsPerUserDay.value) return { reason: "audits", limit: all.auditsPerUserDay.value, modelId: null };
   for (const m of models) {
     const used = usage.user.byModel[m] ?? zero;
-    if (used.dayAudits + 1 > per[m].auditsPerUserDay.value) return { reason: "audits", limit: per[m].auditsPerUserDay.value, modelId: m };
+    if (used.dayAudits + (req.unitsByModel?.[m] ?? 1) > per[m].auditsPerUserDay.value) return { reason: "audits", limit: per[m].auditsPerUserDay.value, modelId: m };
   }
   if (!live) return null;
 
@@ -199,9 +200,9 @@ export function refusalText(r: Refusal): string {
     case "model_disabled":
       return `${MODELS[r.modelId].displayName} is not available for your account.`;
     case "compare_too_many":
-      return `Comparisons are limited to ${r.limit} model${r.limit === 1 ? "" : "s"} right now.`;
+      return `Comparisons are limited to ${r.limit} at a time right now.`;
     case "audits":
-      return `You have used today's audits: the limit is ${r.limit} a day${forModel(r.modelId)}, and each model in a comparison counts as one.`;
+      return `You have used today's audits: the limit is ${r.limit} a day${forModel(r.modelId)}, and each configuration in a comparison counts as one.`;
     case "user_spend":
       return `This could cost up to ${money(r.needed)}, more than is left of your ${money(r.limit)} daily AI allowance${forModel(r.modelId)}.`;
     case "user_month":

@@ -1,11 +1,11 @@
 // The signed-in user's side, as pure functions: the GET /api/me body, what is left of each
-// allowance, when a cap resets, and which models the audit form and the compare picker offer.
+// allowance, when a cap resets, and which models and configs the audit form and the compare picker offer.
 // Pure and client-safe (types only from the server library), so the route, the account page and
 // both pickers share it and it is tested without a browser.
 
 import type { ModelChoice, MyUsage } from "@/lib/admin";
 import type { RefusalReason } from "@/lib/limits";
-import { MODEL_IDS, MODELS, type ModelId } from "@/lib/models";
+import { CONFIGS, compareEstimateByModel, configProfile, estimateByModel, MODEL_IDS, MODELS, type ConfigId, type ModelId } from "@/lib/models";
 
 // What is left of the user's own allowance. Group and service pools can still refuse a run; each
 // model's `refusal` (the reservation's own check) covers those.
@@ -93,8 +93,15 @@ export interface ModelOption {
   why: string | null; // the plain reason it cannot be picked; null when it can
 }
 
+export interface ConfigOption {
+  configId: ConfigId;
+  disabled: boolean;
+  why: string | null; // the plain reason it cannot be picked; null when it can
+}
+
 export interface AuditChoices {
   options: ModelOption[]; // only models enabled for the user's group (all of them before /api/me answers)
+  configs: ConfigOption[]; // every config, each disabled when one of its models is off or would not fit
   defaultDisabled: boolean; // the service default would be refused outright, not run code-only
   defaultNote: string | null; // why the service default would be refused or run code-only
   block: string | null;
@@ -105,8 +112,19 @@ export interface AuditChoices {
 export function auditChoices(me: Me | null, now: Date): AuditChoices {
   const block = accountBlock(me, now);
   const u = me?.usage;
-  if (!me) return { options: MODEL_IDS.map((m) => ({ modelId: m, disabled: false, why: null })), defaultDisabled: false, defaultNote: null, block };
-  if (!u) return { options: MODEL_IDS.map((m) => ({ modelId: m, disabled: true, why: null })), defaultDisabled: false, defaultNote: null, block };
+  const all = (disabled: boolean) => ({
+    options: MODEL_IDS.map((m) => ({ modelId: m, disabled, why: null })),
+    configs: CONFIGS.map((c) => ({ configId: c.id, disabled, why: null })),
+    defaultDisabled: false,
+    defaultNote: null,
+    block,
+  });
+  if (!me) return all(false);
+  if (!u) return all(true);
+  const configs = CONFIGS.map((c): ConfigOption => {
+    const why = reserveWhy(u, estimateByModel(c.profile), "This audit", now);
+    return { configId: c.id, disabled: why !== null || block !== null, why: block ? null : why };
+  });
   const options = u.models
     .filter((m) => m.enabled)
     .map((m) => ({ modelId: m.modelId, disabled: !!m.refusal, why: m.refusal && !block ? withReset(m.refusal, now) : null }));
@@ -114,46 +132,72 @@ export function auditChoices(me: Me | null, now: Date): AuditChoices {
   const fatal = d?.reason === "suspended" || d?.reason === "model_disabled";
   return {
     options,
+    configs,
     defaultDisabled: fatal,
     defaultNote: !d || block ? null : fatal ? d.message : `${withReset(d, now)} With the service default this audit would run code-only.`,
     block,
   };
 }
 
+// The user's own spend caps: a single model's refusal for these is re-checked against a config's
+// smaller share. Any other refusal (audits, group or service pools, model off) still stops it.
+const OWN_SPEND: readonly RefusalReason[] = ["user_spend", "user_month"];
+
+function spendText(lead: string, need: number, left: Remaining, forWhat: string, now: Date): string {
+  const reason = micros(left.todayUsd) <= micros(left.monthUsd) ? "user_spend" : "user_month";
+  const leftUsd = Math.min(micros(left.todayUsd), micros(left.monthUsd));
+  return `${lead} could cost up to ${dollars(need)}, more than the ${dollars(leftUsd)} left of your AI allowance${forWhat}. ${resetText(reason, now)}`;
+}
+
+// Why a run reserving this much per model (USD, estimateByModel) cannot start for the user, or
+// null: every model must be enabled for the group, have no standing refusal beyond the user's own
+// spend, and its share must fit what is left for that model and, summed, in total. The reservation
+// itself still decides.
+function reserveWhy(u: MeUsage, reserve: Partial<Record<ModelId, number>>, lead: string, now: Date): string | null {
+  const shares = (Object.entries(reserve) as [ModelId, number][]).map(([m, usd]) => ({ m, need: Math.ceil(usd * 1_000_000), c: u.models.find((x) => x.modelId === m) }));
+  for (const { m, c } of shares) {
+    if (!c?.enabled) return `${MODELS[m].displayName} is not available for your account.`;
+    if (c.refusal && !OWN_SPEND.includes(c.refusal.reason)) return withReset(c.refusal, now);
+  }
+  const total = shares.reduce((n, x) => n + x.need, 0);
+  if (total > Math.min(micros(u.remaining.todayUsd), micros(u.remaining.monthUsd))) return spendText(lead, total, u.remaining, "", now);
+  // The total fits the user's own allowance, so a share that does not fit is over that model's cap.
+  for (const { m, need, c } of shares)
+    if (need > Math.min(micros(c!.remaining.todayUsd), micros(c!.remaining.monthUsd))) return spendText(lead, need, c!.remaining, ` for ${MODELS[m].displayName}`, now);
+  return null;
+}
+
 export interface CompareChoices {
-  max: number; // how many models one comparison may take
-  options: ModelOption[];
-  picked: ModelId[]; // the given picks minus any that cannot run
+  max: number; // how many configs one comparison may take
+  options: ConfigOption[];
+  picked: ConfigId[]; // the given picks minus any that cannot run, in CONFIGS order
   block: string | null; // nothing can be compared right now
 }
 
-// The compare checkboxes: models enabled for the group, at most compare_max_models, and each one
-// disabled when it, together with the models already picked, would not fit what is left today.
-export function compareChoices(me: Me | null, wanted: ModelId[], now: Date): CompareChoices {
+// The compare checkboxes: every config, at most compare_max_models of them, and each one disabled
+// when its models, together with the configs already picked, would not fit what is left today.
+export function compareChoices(me: Me | null, wanted: ConfigId[], now: Date): CompareChoices {
   const u = me?.usage;
-  const max = Math.min(4, u?.compareMaxModels ?? 4);
-  const block = accountBlock(me, now) ?? (max < 2 ? `Comparisons are limited to ${max} model right now, so there is nothing to compare.` : null);
-  if (!me) return { max, options: MODEL_IDS.map((m) => ({ modelId: m, disabled: !wanted.includes(m) && wanted.length >= max, why: null })), picked: wanted, block };
-  if (!u || block) return { max, options: (u?.models.filter((m) => m.enabled).map((m) => m.modelId) ?? MODEL_IDS).map((m) => ({ modelId: m, disabled: true, why: null })), picked: [], block };
+  const max = Math.min(CONFIGS.length, u?.compareMaxModels ?? CONFIGS.length);
+  const block = accountBlock(me, now) ?? (max < 2 ? `Comparisons are limited to ${max} configuration right now, so there is nothing to compare.` : null);
+  const ids = CONFIGS.map((c) => c.id);
+  if (!me) return { max, options: ids.map((id) => ({ configId: id, disabled: !wanted.includes(id) && wanted.length >= max, why: null })), picked: ids.filter((id) => wanted.includes(id)), block };
+  if (!u || block) return { max, options: ids.map((id) => ({ configId: id, disabled: true, why: null })), picked: [], block };
 
-  const visible = u.models.filter((m) => m.enabled);
-  const byId = new Map(visible.map((m) => [m.modelId, m]));
-  // Drop picks that are hidden, refused, or past the cap, in the registry's order.
-  const picked: ModelId[] = [];
-  for (const m of MODEL_IDS) if (wanted.includes(m) && byId.get(m) && !byId.get(m)!.refusal && picked.length < max) picked.push(m);
+  const reserve = (picks: ConfigId[]) => compareEstimateByModel(picks.map(configProfile));
+  // Drop picks that cannot run or are past the cap, in CONFIGS order.
+  const picked: ConfigId[] = [];
+  for (const id of ids)
+    if (wanted.includes(id) && picked.length < max && picked.length < u.remaining.todayAudits && !reserveWhy(u, reserve([...picked, id]), "This comparison", now)) picked.push(id);
 
-  const usdLeft = Math.min(micros(u.remaining.todayUsd), micros(u.remaining.monthUsd));
-  const held = picked.reduce((n, m) => n + micros(byId.get(m)!.estimateUsd), 0);
-  const options = visible.map((m): ModelOption => {
-    const on = picked.includes(m.modelId);
-    let why: string | null = null;
-    if (m.refusal) why = withReset(m.refusal, now);
-    else if (!on && picked.length >= max) why = null; // the legend states the cap
-    else if (!on && picked.length + 1 > u.remaining.todayAudits)
-      why = `Each model counts as one audit, and you have ${u.remaining.todayAudits} left today. ${resetText("audits", now)}`;
-    else if (!on && held + micros(m.estimateUsd) > usdLeft)
-      why = `With the models already picked this could cost up to ${dollars(held + micros(m.estimateUsd))}, more than the ${dollars(usdLeft)} left of your AI allowance. ${resetText(micros(u.remaining.todayUsd) <= micros(u.remaining.monthUsd) ? "user_spend" : "user_month", now)}`;
-    return { modelId: m.modelId, disabled: !!m.refusal || (!on && (picked.length >= max || why !== null)), why };
+  const options = ids.map((id): ConfigOption => {
+    if (picked.includes(id)) return { configId: id, disabled: false, why: null };
+    if (picked.length >= max) return { configId: id, disabled: true, why: null }; // the legend states the cap
+    const why =
+      picked.length + 1 > u.remaining.todayAudits
+        ? `Each configuration counts as one audit, and you have ${u.remaining.todayAudits} left today. ${resetText("audits", now)}`
+        : reserveWhy(u, reserve([...picked, id]), picked.length ? "With the configurations already picked this comparison" : "This comparison", now);
+    return { configId: id, disabled: why !== null, why };
   });
   return { max, options, picked, block };
 }

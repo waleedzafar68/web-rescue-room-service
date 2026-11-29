@@ -39,6 +39,7 @@ import {
   MODELS,
   providersOf,
   ROLES,
+  RUN_CONCURRENCY,
   runEstimateUsd,
   worstCallUsd,
   type ModelId,
@@ -367,8 +368,8 @@ async function sendClaude(r: SendRequest, client: ClaudeClient): Promise<SendOut
         system: r.system,
         messages,
         output_config: { ...(r.effort ?? s.effort ? { effort: r.effort ?? s.effort } : {}), ...(r.schema ? { format: { type: "json_schema", schema: r.schema } } : {}) },
-        betas: [CLAUDE_FALLBACK_BETA],
-        fallbacks: "default",
+        // Haiku 5.5 has no server-side fallback and answers "fallbacks" with a 400: its refusal is final.
+        ...(r.spec.serverFallback ? { betas: [CLAUDE_FALLBACK_BETA], fallbacks: "default" as const } : {}),
       },
       { signal: r.signal },
     );
@@ -636,7 +637,7 @@ export function createLlmClient(opts: LlmClientOptions = {}): LlmRunClient {
     pendingByModel: new Map(),
     records: [],
     exhausted: new Set(),
-    limiter: createLimiter(opts.concurrency ?? 3),
+    limiter: createLimiter(opts.concurrency ?? RUN_CONCURRENCY),
     closed: false,
     now: opts.now ?? (() => new Date()),
     signal: opts.signal,

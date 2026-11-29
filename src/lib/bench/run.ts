@@ -1,40 +1,42 @@
 // The benchmark loop (scripts/benchmark.mjs is the CLI around it): for each repeat and site, one
-// /api/compare run of every model, then the blind judge(s) on that site's outputs. A spend ceiling
-// (maxUsd) is checked against the worst case of the next step before it starts, so the run stops
-// before it could exceed the ceiling. The compare call and the judge client are injected.
+// /api/compare run of every entry (a config, or one model for both roles), then the blind judge(s)
+// on that site's outputs. A spend ceiling (maxUsd) is checked against the worst case of the next
+// step before it starts, so the run stops before it could exceed the ceiling. The compare call and
+// the judge client are injected.
 
 import type { CompareStreamEvent } from "../contracts";
 import type { LlmRunClient } from "../llm";
-import { MODELS, runEstimateUsd, worstCallUsd, type ModelId } from "../models";
+import { MODELS, runEstimateUsd, worstCallUsd, type ModelConfig, type ModelId } from "../models";
 import { buildJudgeItems, judgeRequest, unblind, type JudgeVerdict } from "./judge";
-import { splitByModel } from "./metrics";
+import { splitByEntry } from "./metrics";
 
 export const DEFAULT_SITES = ["gov.uk", "smashingmagazine.com", "basecamp.com", "givedirectly.org", "allbirds.com", "python.org"];
 
 export interface BenchConfig {
   base: string; // the running app, e.g. http://localhost:3000
   sites: string[];
-  models: ModelId[];
+  entries: ModelConfig[]; // compared on every site, in report order
   repeats: number;
   judges: ModelId[]; // zero, one or two judge models
   maxUsd: number; // Infinity only in tests and dry runs
   seed: number;
-  withinPoints: number; // recommendation: cheapest model within this many quality points of the best
+  withinPoints: number; // recommendation: cheapest entry within this many quality points of the best
 }
 
 // Judge items per site at most: ten rooms, the critic and the chair.
 export const JUDGE_ITEMS_PER_SITE = 12;
-// Assumed judge prompt: four candidates' findings plus up to 150 fact lines.
-export const JUDGE_INPUT_TOKENS = 15_000;
+// Assumed judge prompt: five candidates' findings plus up to 150 fact lines.
+export const JUDGE_INPUT_TOKENS = 18_000;
 
-// A comparison's worst case: the same reservation /api/compare makes (each model for both roles).
-export const compareWorstUsd = (models: readonly ModelId[]) => models.reduce((n, m) => n + runEstimateUsd({ rooms: m, judge: m }), 0);
+// A comparison's worst case: the same per-model reservation /api/compare makes, summed.
+export const compareWorstUsd = (entries: readonly ModelConfig[]) => entries.reduce((n, e) => n + runEstimateUsd(e.profile), 0);
 export const judgeCallWorstUsd = (judge: ModelId) => worstCallUsd(judge, JUDGE_INPUT_TOKENS, MODELS[judge].roles.judge.maxTokens);
 
 export interface BenchEstimate {
   compares: number;
-  audits: number; // compares x models: what the per-user audit quota counts
+  audits: number; // compares x entries: what the per-user audit quota counts
   perCompareUsd: number;
+  byEntry: Record<string, { perAuditUsd: number; totalUsd: number }>; // each entry's audits, all sites and repeats
   auditsUsd: number;
   judgeCalls: Partial<Record<ModelId, number>>;
   judgeUsd: Partial<Record<ModelId, number>>;
@@ -42,9 +44,10 @@ export interface BenchEstimate {
 }
 
 // Worst-case spend of the whole matrix from the price table (every allowed token used, peak price).
-export function estimate(c: Pick<BenchConfig, "sites" | "models" | "repeats" | "judges">): BenchEstimate {
+export function estimate(c: Pick<BenchConfig, "sites" | "entries" | "repeats" | "judges">): BenchEstimate {
   const compares = c.sites.length * c.repeats;
-  const perCompareUsd = compareWorstUsd(c.models);
+  const perCompareUsd = compareWorstUsd(c.entries);
+  const byEntry = Object.fromEntries(c.entries.map((e) => [e.id, { perAuditUsd: runEstimateUsd(e.profile), totalUsd: compares * runEstimateUsd(e.profile) }]));
   const judgeCalls: BenchEstimate["judgeCalls"] = {};
   const judgeUsd: BenchEstimate["judgeUsd"] = {};
   for (const j of c.judges) {
@@ -54,8 +57,9 @@ export function estimate(c: Pick<BenchConfig, "sites" | "models" | "repeats" | "
   const auditsUsd = compares * perCompareUsd;
   return {
     compares,
-    audits: compares * c.models.length,
+    audits: compares * c.entries.length,
     perCompareUsd,
+    byEntry,
     auditsUsd,
     judgeCalls,
     judgeUsd,
@@ -83,7 +87,7 @@ export interface BenchResult {
 }
 
 export interface BenchDeps {
-  compare(site: string, models: ModelId[]): Promise<CompareStreamEvent[]>;
+  compare(site: string, entries: readonly ModelConfig[]): Promise<CompareStreamEvent[]>;
   // A judge client whose run budget is budgetUsd (createLlmClient with the judge for both roles).
   judgeClient(model: ModelId, budgetUsd: number): Pick<LlmRunClient, "forRoom" | "summary">;
   log?(msg: string): void;
@@ -110,25 +114,35 @@ export async function runBenchmark(config: BenchConfig, deps: BenchDeps): Promis
 
   for (let repeat = 1; repeat <= config.repeats && !result.stoppedForBudget; repeat++) {
     for (const site of config.sites) {
-      if (spent() + compareWorstUsd(config.models) > config.maxUsd) {
+      if (spent() + compareWorstUsd(config.entries) > config.maxUsd) {
         stop(`the comparison of ${site} (repeat ${repeat})`);
         break;
       }
-      log(`Comparing ${site} (repeat ${repeat}) on ${config.models.join(", ")}...`);
+      log(`Comparing ${site} (repeat ${repeat}) on ${config.entries.map((e) => e.id).join(", ")}...`);
       let run: SiteRun;
       try {
-        const events = await deps.compare(site, config.models);
-        const fatal = events.find((e) => e.type === "error" && e.fatal && !e.model);
-        const auditUsd = events.reduce((n, e) => n + (e.type === "usage" ? e.usage.totalUsd : 0), 0);
+        const events = await deps.compare(site, config.entries);
+        const fatal = events.find((e) => e.type === "error" && e.fatal && !e.entry);
+        // A comparison refused before any run (a whole-comparison error other than "internal") spent
+        // nothing. Otherwise an entry with no usage event (the stream broke) may still have spent, so
+        // it counts at its worst case, and the ceiling checks below never see lost spend as headroom.
+        const refused = fatal?.type === "error" && fatal.code !== "internal";
+        const auditUsd = refused
+          ? 0
+          : config.entries.reduce((n, en) => {
+              const u = events.find((e) => e.type === "usage" && e.entry === en.id);
+              return n + (u?.type === "usage" ? u.usage.totalUsd : runEstimateUsd(en.profile));
+            }, 0);
         run = { site, repeat, events, auditUsd, ...(fatal?.type === "error" ? { error: `${fatal.code}: ${fatal.message}` } : {}) };
       } catch (err) {
-        run = { site, repeat, events: [], auditUsd: 0, error: (err as Error).message };
+        // The stream failed or never arrived: what the app spent is unknown, so count the worst case.
+        run = { site, repeat, events: [], auditUsd: compareWorstUsd(config.entries), error: (err as Error).message };
       }
       result.siteRuns.push(run);
       result.auditUsd += run.auditUsd;
       if (run.error) log(`  ${site}: ${run.error}`);
 
-      const items = buildJudgeItems(splitByModel(run.events), `${config.seed}:${site}:${repeat}`);
+      const items = buildJudgeItems(splitByEntry(run.events), `${config.seed}:${site}:${repeat}`);
       for (const judge of config.judges) {
         if (!items.length) break;
         const remaining = config.maxUsd - spent();

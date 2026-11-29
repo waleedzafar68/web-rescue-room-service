@@ -1,5 +1,5 @@
-// Test fixtures for the benchmark: one model's /api/compare event stream, small enough to reason
-// about by hand. Used only by the *.test.ts files next to it.
+// Test fixtures for the benchmark: one entry's /api/compare event stream (one model for both roles),
+// small enough to reason about by hand. Used only by the *.test.ts files next to it.
 
 import type { CompareStreamEvent, Fact, Finding, LlmCallOutcome, LlmCallRecord, RoomResult } from "../contracts";
 import type { ModelId, Role } from "../models";
@@ -53,8 +53,15 @@ export const rec = (label: string, outcome: LlmCallOutcome, latencyMs = 1000, ro
 });
 
 // The "messy" run: a bad fact citation, an unverbatim quote, a retry, a refusal, a timeout and a
-// schema rejection. The "clean" run: everything first try. nowIds pick the plan's NOW items.
-export function fixtureRun(model: ModelId, variant: "messy" | "clean", nowIds: string[] = ["content.thin", "speed.hero"], extraText = ""): CompareStreamEvent[] {
+// schema rejection. The "clean" run: everything first try. nowIds pick the plan's NOW items. Events
+// are tagged with entry (default the model id, as a --models run sends).
+export function fixtureRun(
+  model: ModelId,
+  variant: "messy" | "clean",
+  nowIds: string[] = ["content.thin", "speed.hero"],
+  extraText = "",
+  entry: string = model,
+): CompareStreamEvent[] {
   const messy = variant === "messy";
   const contentFindings = [
     finding("content.thin", {
@@ -86,7 +93,12 @@ export function fixtureRun(model: ModelId, variant: "messy" | "clean", nowIds: s
     { type: "facts", t: 1, room: "speed", facts: SPEED_FACTS },
     { type: "room_finished", t: 2, room: "content", result: result("content", contentFindings, true) },
     // Messy: the refused speed call fell back to code, so its (code) evidence is not checked.
-    { type: "room_finished", t: 2, room: "speed", result: result("speed", speedFindings, !messy) },
+    {
+      type: "room_finished",
+      t: 2,
+      room: "speed",
+      result: { ...result("speed", speedFindings, !messy), ...(messy ? { degraded: { reason: "llm_unavailable" as const, detail: "The AI model declined to answer." } } : {}) },
+    },
     {
       type: "conflict",
       t: 3,
@@ -135,5 +147,5 @@ export function fixtureRun(model: ModelId, variant: "messy" | "clean", nowIds: s
     },
     { type: "done", t: 7, llmCalls: records.length },
   ];
-  return events.map((e) => ({ ...e, model }));
+  return events.map((e) => ({ ...e, entry }));
 }

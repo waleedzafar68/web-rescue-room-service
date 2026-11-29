@@ -14,7 +14,7 @@ import {
   zTarget,
   type ClaudeClient,
 } from "./llm";
-import { costUsd, estimateByModel, MODELS, runEstimateUsd } from "./models";
+import { CONFIGS, costUsd, defaultProfile, estimateByModel, MODELS, runEstimateUsd, type ModelId } from "./models";
 
 const schema = z.object({ verdict: z.enum(["yes", "no"]), quote: z.string() });
 const SATURDAY = new Date("2026-11-28T12:00:00Z"); // DeepSeek off-peak
@@ -223,6 +223,21 @@ describe("createLlmClient", () => {
     const r = await createLlmClient({ profile: { rooms: "claude-sonnet-5-5", judge: "claude-sonnet-5-5" }, anthropic: refused.client, now })
       .forRoom("shield")
       .json({ system: "s", task: "t", schema });
+    expect(r).toMatchObject({ ok: false, reason: "refused" });
+    expect(refused.sent).toHaveLength(1);
+  });
+
+  it("sends Haiku without the server-side fallback (a 400 there) and treats its refusal as final", async () => {
+    const haiku = { rooms: "claude-haiku-5-5", judge: "claude-haiku-5-5" } as const;
+    const ok = fakeClaude(message('{"verdict":"yes","quote":"q"}', { model: "claude-haiku-5-5" }));
+    const llm = createLlmClient({ profile: haiku, anthropic: ok.client, now });
+    expect(await llm.forRoom("content").json({ system: "s", task: "t", schema })).toMatchObject({ ok: true });
+    expect(ok.sent[0]).toMatchObject({ model: "claude-haiku-5-5", max_tokens: 3000, output_config: { effort: "low" } });
+    for (const k of ["fallbacks", "betas", "temperature", "top_p", "top_k", "thinking"]) expect(k in ok.sent[0]).toBe(false);
+    expect(llm.summary().totalUsd).toBeCloseTo((1000 * 0.1 + 500 * 0.5) / 1e6, 12);
+
+    const refused = fakeClaude(message("", { content: [], stop_reason: "refusal", model: "claude-haiku-5-5" }));
+    const r = await createLlmClient({ profile: haiku, anthropic: refused.client, now }).forRoom("shield").json({ system: "s", task: "t", schema });
     expect(r).toMatchObject({ ok: false, reason: "refused" });
     expect(refused.sent).toHaveLength(1);
   });
@@ -495,6 +510,45 @@ describe("createLlmClient", () => {
     expect(await client.forRoom("critic").json({ system: "s", task: "t", schema, tier: "main" })).toMatchObject({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it.each([...CONFIGS.map((c) => [c.id, c.profile] as const), ["default", defaultProfile()] as const])(
+    "%s: the default per-model shares admit a full room fan-out, the critic and the chair, each billing its whole output",
+    async (_, profile) => {
+      // Every reply uses each role's whole max_tokens, so nothing is left over between calls.
+      const usage = (role: "rooms" | "judge", m: ModelId) => ({ input: 2_500, output: MODELS[m].roles[role].maxTokens });
+      let role: "rooms" | "judge" = "rooms";
+      const sent: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          sent.push("deepseek");
+          const u = usage(role, profile[role]);
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: '{"verdict":"yes","quote":"q"}' }, finish_reason: "stop" }], usage: { prompt_cache_miss_tokens: u.input, completion_tokens: u.output } }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }),
+      );
+      const anthropic: ClaudeClient = {
+        beta: {
+          messages: {
+            create: async (body) => {
+              sent.push(body.model);
+              const u = usage(role, profile[role]);
+              return message('{"verdict":"yes","quote":"q"}', { model: body.model, usage: { input_tokens: u.input, output_tokens: u.output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } as BetaMessage["usage"] });
+            },
+          },
+        },
+      };
+      const client = createLlmClient({ profile, anthropic, now });
+      const rooms = await Promise.all(Array.from({ length: 16 }, (_, i) => client.forRoom(`room${i}`).json({ system: "s", task: "t", schema })));
+      expect(rooms.filter((r) => !r.ok)).toEqual([]);
+      role = "judge";
+      expect(await client.forRoom("critic").json({ system: "s", task: "t", schema, tier: "main" })).toMatchObject({ ok: true });
+      expect(await client.forRoom("chair").json({ system: "s", task: "t", schema, tier: "main" })).toMatchObject({ ok: true });
+      expect(sent).toHaveLength(18);
+    },
+  );
 
   it("refuses a call that could take the run past its budget, before sending it", async () => {
     const fetchMock = vi.fn();

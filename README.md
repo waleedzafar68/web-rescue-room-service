@@ -2,7 +2,7 @@
 
 Paste a website address and a panel of specialist agents audits it, argues about what to fix first, and hands back one repair plan: what to do now, next and later.
 
-This is the service copy of the app first built for the SSI Agent-A-Thon 2026. It calls DeepSeek and Anthropic directly with the owner's own keys, puts sign-in in front of every live audit, caps spend per user and per day, and can run one audit on up to four models side by side to compare them. It never uses the competition's LiteLLM gateway.
+This is the service copy of the app first built for the SSI Agent-A-Thon 2026. It calls DeepSeek and Anthropic directly with the owner's own keys, puts sign-in in front of every live audit, caps spend per user and per day, and can run one audit under up to five model configurations side by side to compare them. It never uses the competition's LiteLLM gateway.
 
 ## What it checks
 
@@ -45,21 +45,54 @@ Open http://localhost:3000. Every key is optional, and every key is server-only 
 - `ADMIN_USER_IDS` lists the Clerk user ids allowed into the admin dashboard. An admin also needs a second factor, which comes from Cloudflare Access: an Access application on the service's domain covering `/admin`, with a policy that admits only `ADMIN_EMAILS` and requires multi-factor sign-in. The app verifies Access's signed token (`CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`) on every admin request, so reaching the app another way (for example the host's own address) gets no admin. There is no switch to turn the second factor off.
 - With no provider keys the app still runs every audit in code-only mode: real measurements, scores computed in code and a plan ordered by code rules, with no AI debate.
 - `DEEPSEEK_API_KEY` and `ANTHROPIC_API_KEY` turn on the AI specialists, the critic and the chair. `SERVICE_DEFAULT_ROOMS_MODEL` and `SERVICE_DEFAULT_JUDGE_MODEL` choose the default models (DeepSeek Flash for the rooms and Claude Sonnet 5.5 for the critic and chair unless set).
-- Spend caps are set in the admin dashboard and stored in Postgres: audits and USD per user per day, USD per user per month and a daily USD pool, each per model or for all models, globally and per group of users, plus a switch that turns all AI off. The seed allows 5 audits, $1.00 a day and $10.00 a month per user and $10.00 a day in total, with Claude Opus off for the default Free group and on for Trusted. Each run reserves its worst-case cost first and is settled with its real cost afterwards. Comparing all four models reserves about $2.77, so raise the group's per-user daily cap to compare them all.
+- Spend caps are set in the admin dashboard and stored in Postgres: audits and USD per user per day, USD per user per month and a daily USD pool, each per model or for all models, globally and per group of users, plus a switch that turns all AI off. The seed allows 5 audits, $1.00 a day and $10.00 a month per user and $10.00 a day in total, with Claude Opus off for the default Free group and on for Trusted. Each run reserves its worst-case cost first and is settled with its real cost afterwards. Comparing all five configurations reserves about $3.47, so raise the group's per-user daily cap and the comparison size (`compare_max_models`, seeded at 4) to compare them all.
 - `PSI_API_KEY` turns on Google's PageSpeed Insights lab results for Speed and Access. Without it those rooms say Google's data is unavailable and Access falls back to static checks.
 - `DATABASE_URL` is the Postgres database (on Railway, the Postgres service's `DATABASE_URL`) that holds users, groups, limits, the spend ledger, the audit log and the result cache. Migrations in `db/migrations/` run when the server starts, or with `npm run db:migrate`. Without it no run can reserve AI spend (live audits are code-only, comparisons are refused), and if it is configured but unreachable the same happens. For local development and tests `DATABASE_URL=pglite:memory` (or `pglite:<directory>` to keep the data) runs an in-process Postgres with no server.
 - `RECORDED_ONLY=1` serves only the recorded example and makes no live calls.
 
 Fill in `.env.local` with your own values. It is ignored by git and must never be committed. When deployed, set the same variables in the host's settings.
 
-To compare models on one site (needs a signed-in user and a key for each model's provider):
+### Models and configurations
+
+| Model id | Price per 1M tokens (in / out) | Note |
+|---|---|---|
+| `deepseek-flash` | $0.15 / $0.60 off-peak, double at peak | |
+| `deepseek-v4-pro` | $0.66 / $1.98 off-peak, double at peak | no image input |
+| `claude-haiku-5-5` | $0.10 / $0.50 (prompts up to 100K tokens) | no refusal fallback |
+| `claude-sonnet-5-5` | $2.00 / $10.00 | |
+| `claude-opus-5-5` | $4.00 / $20.00 | |
+
+The judge is the critic and the chair; the rooms are the ten specialists. A configuration names both:
+
+| Config id | Name | Judge | Rooms |
+|---|---|---|---|
+| `all-opus` | All Opus | Opus | Opus |
+| `opus-sonnet` | Opus + Sonnet | Opus | Sonnet |
+| `competition` | Sonnet + Haiku (competition mix) | Sonnet | Haiku |
+| `deepseek` | DeepSeek | DeepSeek V4 Pro | DeepSeek Flash |
+| `deepseek-opus` | Opus + DeepSeek | Opus | DeepSeek Flash |
+
+Sonnet and Opus requests ask Anthropic to retry a refusal on another model. Haiku has no such fallback (the request field is an error there), so a Haiku refusal is final and that room shows its code-only result.
+
+The audit form offers the service default, the five configurations and each single model. `/api/audit` takes an optional `"profile": {"rooms": "<model id>", "judge": "<model id>"}`.
+
+To compare configurations on one site (needs a signed-in user and a key for each provider used):
 
 ```sh
 curl -sN -X POST http://localhost:3000/api/compare -H 'content-type: application/json' \
-  -d '{"url":"https://example.org","models":["deepseek-flash","deepseek-v4-pro"]}'
+  -d '{"url":"https://example.org","configs":["competition","deepseek"]}'
 ```
 
-Every event carries the model it belongs to, and each model's run ends with a `usage` event (cost, calls, tokens) and `done`. Model ids: `deepseek-flash`, `deepseek-v4-pro`, `claude-sonnet-5-5`, `claude-opus-5-5`. `/api/audit` also takes an optional `"profile": {"rooms": "<model id>", "judge": "<model id>"}`.
+Every event carries `entry`, the config id it belongs to, and each run ends with a `usage` event (cost, calls, tokens) and `done`. The older body `{"url": "...", "models": ["deepseek-flash", "deepseek-v4-pro"]}` still works: each model runs both roles and its entry id is the model id. Its events are keyed by `entry` too (no longer `model`), so a reader that split the stream by `model` must switch.
+
+### Benchmark
+
+```sh
+node scripts/benchmark.mjs --dry-run --sites a.org,b.org --repeats 1
+node --env-file=.env.local scripts/benchmark.mjs --sites a.org,b.org --max-usd 30
+```
+
+The dry run calls nothing and prints each configuration's worst-case cost and the limits the app must allow. A real run needs `npm run dev` with `DEV_AUTH_USER` and `DATABASE_URL`, compares every configuration on each site through `/api/compare`, has a blind judge grade the answers, and refuses to start if the worst case is over `--max-usd`. Flags: `--configs`, `--models` (instead of configs), `--sites`, `--repeats`, `--judges`, `--max-usd`, `--out`. Reports go to `~/web-rescue-bench` by default and never into the repo, since they describe other people's sites.
 
 Checks:
 

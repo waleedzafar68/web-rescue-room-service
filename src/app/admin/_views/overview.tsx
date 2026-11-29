@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { getSettings, spendSummary } from "@/lib/admin";
 import { getDb } from "@/lib/db";
-import { MODEL_IDS, MODELS } from "@/lib/models";
+import { MAX_COMPARE_ENTRIES, MODEL_IDS, MODELS } from "@/lib/models";
 import { SOURCE_TEXT, usdText } from "../_lib/format";
 import { adminPage } from "../_lib/gate";
 import { runCountsToday } from "../_lib/queries";
@@ -48,7 +48,7 @@ export async function OverviewBody() {
           )}
         </p>
         <AiSwitch aiEnabled={settings.aiEnabled} />
-        <CompareMaxForm value={settings.compareMaxModels} max={MODEL_IDS.length} />
+        <CompareMaxForm value={settings.compareMaxModels} max={MAX_COMPARE_ENTRIES} />
       </section>
 
       <section aria-labelledby="today-h" className="mt-8">
