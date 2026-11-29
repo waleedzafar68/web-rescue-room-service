@@ -429,8 +429,9 @@ const TEXT = {
 };
 
 // Sizes the pre-call spend check only (every call is billed from the provider's usage afterwards):
-// one token per two UTF-8 bytes over-counts English and still covers CJK and emoji page text.
-const tokensOf = (text: string) => Math.ceil(Buffer.byteLength(text, "utf8") / 2);
+// one token per UTF-8 byte, the most a byte-level tokenizer can produce, so digit- or symbol-dense
+// page text cannot bill more than the check admitted (or cross Haiku's long-prompt tier unseen).
+const tokensOf = (text: string) => Buffer.byteLength(text, "utf8");
 
 const ZERO: Usage = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
 const addUsage = (a: Usage, b: Usage): Usage => ({

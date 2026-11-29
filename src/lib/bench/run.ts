@@ -25,6 +25,9 @@ export interface BenchConfig {
 
 // Judge items per site at most: ten rooms, the critic and the chair.
 export const JUDGE_ITEMS_PER_SITE = 12;
+// Billed attempts per judge item at most: the first and the client's one retry (an invalid or
+// cut-off reply). The worst case counts both, like CALLS_PER_RUN does for the judge role.
+export const JUDGE_ATTEMPTS_PER_ITEM = 2;
 // Assumed judge prompt: five candidates' findings plus up to 150 fact lines.
 export const JUDGE_INPUT_TOKENS = 18_000;
 
@@ -51,7 +54,7 @@ export function estimate(c: Pick<BenchConfig, "sites" | "entries" | "repeats" | 
   const judgeCalls: BenchEstimate["judgeCalls"] = {};
   const judgeUsd: BenchEstimate["judgeUsd"] = {};
   for (const j of c.judges) {
-    judgeCalls[j] = compares * JUDGE_ITEMS_PER_SITE;
+    judgeCalls[j] = compares * JUDGE_ITEMS_PER_SITE * JUDGE_ATTEMPTS_PER_ITEM;
     judgeUsd[j] = judgeCalls[j] * judgeCallWorstUsd(j);
   }
   const auditsUsd = compares * perCompareUsd;

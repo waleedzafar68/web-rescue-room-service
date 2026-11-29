@@ -118,18 +118,31 @@ export async function runComparison(opts: ComparisonOptions): Promise<Comparison
   };
 
   let failed: string | null = "internal";
+  const fatal = new Map<string, string>(); // entry id -> the code of its fatal error
   try {
     await Promise.all(
       entries.map((entry, i) =>
-        runAudit({ url: opts.url, mode: "live", llm: clients[i], signal: opts.signal, emit: (e) => opts.emit({ ...e, entry: entry.id }), deps }),
+        runAudit({
+          url: opts.url,
+          mode: "live",
+          llm: clients[i],
+          signal: opts.signal,
+          emit: (e) => {
+            if (e.type === "error" && e.fatal && !fatal.has(entry.id)) fatal.set(entry.id, e.code);
+            opts.emit({ ...e, entry: entry.id });
+          },
+          deps,
+        }),
       ),
     );
-    failed = opts.signal.aborted ? "aborted" : null;
+    // Failed when every entry ended fatally (the site unreachable, say), with the first entry's code.
+    failed = opts.signal.aborted ? "aborted" : fatal.size === entries.length ? fatal.get(entries[0].id)! : null;
   } finally {
     // Settle even when the visitor left mid-run: what was spent is spent. close() stops any call
     // still queued and counts the ones in flight at their worst case.
     for (const c of clients) c.close();
-    await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf(clients) });
+    // An unreachable site compared nothing, so it does not use up the day's audits.
+    await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf(clients), uncounted: failed === "unreachable" });
   }
   const usage = Object.fromEntries(entries.map((e, i) => [e.id, clients[i].summary()]));
   return { ok: true, totalUsd: clients.reduce((n, c) => n + c.summary().totalUsd, 0), usage };

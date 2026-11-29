@@ -1,8 +1,9 @@
 // The spend ledger on Postgres (tables runs and run_model_costs), replacing the Upstash counters.
 // reserveRun takes a run's worst-case cost before any model call and settleRun replaces it with
 // LlmRunClient.close()'s amount (spend so far plus calls in flight at their worst case) afterwards.
-// Never fails open: without a database, or on any database error, a reservation that would spend
-// is refused ("store"). Every reservation takes a transaction-scoped advisory lock on its user, and a
+// Never fails open: without a database a reservation that would spend is refused ("store"), and
+// on any database error every reservation is, code-only audits included, since they could not be
+// counted against the audits cap. Every reservation takes a transaction-scoped advisory lock on its user, and a
 // live one also the one service-wide lock, so concurrent reservations are checked one at a time
 // against the user's caps and, when they spend, against the shared group and service pools.
 
@@ -52,11 +53,23 @@ export async function ensureUser(q: Q, id: string, actor: Actor = { type: "user"
   return (await userState(q, id))!;
 }
 
-// Called by getUser on every authenticated request: refreshes last_seen_at, and on the first one
+const TOUCH_EVERY_MS = 60_000;
+const touchedAt = new Map<string, number>(); // user id -> when this instance last refreshed last_seen_at
+
+// Called by getUser on every authenticated request: refreshes last_seen_at (at most once a minute
+// per instance), and on the first one
 // stores the user in the new-user group and audit-logs "user.first_seen". The email is looked up
 // (Clerk's Backend API) only then, or on the first visit after an admin placed the user before they
 // were seen (that row has no email and last_seen_at still equal to created_at).
 export async function touchUser(db: Db, id: string, email: () => Promise<string | null>, actor: Actor = { type: "user", id }): Promise<UserState> {
+  // A user seen in the last minute is only read: concurrent updates of one row queue on its row
+  // lock, each holding a pool connection, so a burst of requests would stall everyone else's.
+  if (Date.now() - (touchedAt.get(id) ?? -Infinity) < TOUCH_EVERY_MS) {
+    const s = await userState(db, id);
+    if (s) return s;
+  }
+  if (touchedAt.size > 10_000) touchedAt.clear();
+  touchedAt.set(id, Date.now());
   const [r] = await db`
     with prev as (select id, email is null and last_seen_at = created_at as fill from users where id = ${id})
     update users u set last_seen_at = now() from prev where u.id = prev.id
@@ -207,6 +220,26 @@ const USER_LOCK = 7317004; // every reservation: pg_advisory_xact_lock(USER_LOCK
 // Refused requests a user leaves in runs (and run.refused rows) per UTC day; past it a refusal is
 // answered without a row, so repeating a refused request cannot grow the tables without limit.
 export const MAX_REFUSED_ROWS_PER_DAY = 50;
+// Runs a user may settle uncounted (an unreachable site: no audit, no spend) in 24 hours; past it
+// they count as audits again, so typing addresses that fail cannot be repeated without limit.
+export const MAX_UNCOUNTED_RUNS_PER_DAY = 20;
+// A run still "running" this long after it started belongs to an instance that died (a run's own
+// deadline is about four minutes): it is closed as failed, "abandoned", at its reservation.
+const ABANDONED_AFTER = "10 minutes";
+
+// Closes abandoned runs: every user's (at server start) or one user's (inside a reservation). Their
+// cost is set to the reservation, the worst case, since what the dead run spent is not known; the
+// spend sums do not change, the run just stops showing as running.
+export async function closeAbandonedRuns(q: Q, userId?: string): Promise<number> {
+  const rows = userId
+    ? await q`
+        update runs set status = 'failed', error_code = 'abandoned', cost_usd = reserved_usd, finished_at = now()
+        where user_id = ${userId} and status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval returning id`
+    : await q`
+        update runs set status = 'failed', error_code = 'abandoned', cost_usd = reserved_usd, finished_at = now()
+        where status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval returning id`;
+  return rows.length;
+}
 
 function unrecorded(live: boolean, fallback: boolean | undefined): ReserveResult {
   const store: Refusal = { reason: "store" };
@@ -227,6 +260,7 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
       await tx`select pg_advisory_xact_lock(${USER_LOCK}::int, hashtext(${req.userId}))`;
       if (live) await tx`select pg_advisory_xact_lock(${RESERVE_LOCK}::bigint)`; // always after the user lock: one order, no deadlock
       const user = await ensureUser(tx, req.userId, actor);
+      await closeAbandonedRuns(tx, req.userId);
       const settings = await readSettings(tx);
       const policy: RunPolicy = { ...user, aiEnabled: settings.aiEnabled, compareMaxModels: settings.compareMaxModels, rows: await readLimitRows(tx, user.groupId) };
       const usage = await usageSnapshot(tx, req.userId, user.groupId, at);
@@ -266,7 +300,7 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
     });
   } catch (err) {
     console.error(`[ledger] reservation failed (${(err as Error)?.name ?? "error"}): ${(err as Error)?.message ?? ""}`.slice(0, 300));
-    return unrecorded(live, req.codeOnlyFallback);
+    return { ok: false, refusal: { reason: "store" } }; // not even code-only: it could not be counted
   }
 }
 
@@ -294,13 +328,14 @@ export function settlementOf(clients: LlmRunClient[]): Partial<Record<ModelId, M
   return out;
 }
 
-// Replace the reservation with what was spent. Reserved models without spend settle at zero. A
-// failure is logged and leaves the reservation counted at its worst case, which over-counts but
+// Replace the reservation with what was spent. Reserved models without spend settle at zero.
+// uncounted (an unreachable site): a run that spent nothing also stops counting as an audit, up to
+// MAX_UNCOUNTED_RUNS_PER_DAY a user in 24 hours. A failure is logged and leaves the reservation counted at its worst case, which over-counts but
 // never under-counts.
 export async function settleRun(
   db: Db | null,
   res: Reservation,
-  outcome: { status: "done" | "failed"; errorCode?: string | null; byModel: Partial<Record<ModelId, ModelSettlement>> },
+  outcome: { status: "done" | "failed"; errorCode?: string | null; byModel: Partial<Record<ModelId, ModelSettlement>>; uncounted?: boolean },
 ): Promise<void> {
   if (!db || !res.runId) return;
   const ids = [...new Set([...Object.keys(res.reserved), ...Object.keys(outcome.byModel)])] as ModelId[];
@@ -323,6 +358,14 @@ export async function settleRun(
           finished_at = now(),
           error_code = coalesce(error_code, ${outcome.errorCode ?? null}::text)
         where id = ${res.runId}::uuid and status = 'running'`;
+      if (!outcome.uncounted) return;
+      const freed = await tx`
+        update runs r set units = 0
+        where id = ${res.runId}::uuid and cost_usd = 0
+          and (select count(*) from runs x where x.user_id = r.user_id and x.units = 0 and x.status = 'failed'
+                 and x.started_at > now() - interval '1 day') < ${MAX_UNCOUNTED_RUNS_PER_DAY}
+        returning id`;
+      if (freed.length) await tx`update run_model_costs set units = 0 where run_id = ${res.runId}::uuid`;
     });
   } catch (err) {
     console.error(`[ledger] settle failed (${(err as Error)?.name ?? "error"})`);

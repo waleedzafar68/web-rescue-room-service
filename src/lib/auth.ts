@@ -47,6 +47,12 @@ async function clerkUserId(): Promise<string | null> {
 // The signed-in user, or null. Also records the visit: refreshes last_seen_at and, on the first
 // authenticated request, stores the user in the new-user group and audit-logs "user.first_seen".
 // A database error is logged and the user is still returned (the ledger then refuses spend).
+// The signed-in user's id from the session alone, with no database work: the routes cap a user's
+// requests in flight on it before getUser touches the database.
+export async function sessionUserId(deps: AuthDeps = {}): Promise<string | null> {
+  return devUser()?.id ?? (await (deps.clerkUserId ?? clerkUserId)());
+}
+
 export async function getUser(req?: Request, deps: AuthDeps = {}): Promise<User | null> {
   const dev = devUser();
   const id = dev?.id ?? (await (deps.clerkUserId ?? clerkUserId)());
@@ -104,14 +110,32 @@ export async function requireAdmin(req?: Request, deps: AuthDeps = {}): Promise<
 
   const db = deps.db === undefined ? getDb() : deps.db;
   const path = req ? new URL(req.url).pathname : null;
-  if (db)
-    await (async () => {
-      const [recent] = await db`
-        select 1 from audit_log where actor_id = ${user.id} and action = 'admin.denied' and after->>'reason' = ${reason} and at > now() - interval '1 hour' limit 1`;
-      if (!recent) await writeAudit(db, actorFor("user", user.id, req), { action: "admin.denied", targetType: "admin", after: { reason, path } });
-    })().catch((err) => console.error(`[auth] could not log an admin denial (${(err as Error)?.name ?? "error"})`));
-  else console.warn(`[auth] admin denied (${reason}) with no database to log it`);
+  const key = `${user.id}:${reason}`;
+  if (!db) console.warn(`[auth] admin denied (${reason}) with no database to log it`);
+  else if (claimDenialLog(key))
+    // The lock makes check-then-insert one step across instances; the map above spares the database
+    // a burst of repeats on this one.
+    await db
+      .begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(${DENIAL_LOCK}::int, hashtext(${key}))`;
+        const [recent] = await tx`
+          select 1 from audit_log where actor_id = ${user.id} and action = 'admin.denied' and after->>'reason' = ${reason} and at > now() - interval '1 hour' limit 1`;
+        if (!recent) await writeAudit(tx, actorFor("user", user.id, req), { action: "admin.denied", targetType: "admin", after: { reason, path } });
+      })
+      .catch((err) => console.error(`[auth] could not log an admin denial (${(err as Error)?.name ?? "error"})`));
   return { ok: false, status: 403, reason, message: DENIAL_TEXT[reason] };
+}
+
+const DENIAL_LOCK = 7317005; // pg_advisory_xact_lock(DENIAL_LOCK, hashtext("user:reason"))
+const HOUR_MS = 3_600_000;
+const deniedAt = new Map<string, number>(); // "user:reason" -> when this instance last logged it
+
+// true when this instance has not logged this denial in the last hour, and marks it logged.
+function claimDenialLog(key: string, now = Date.now()): boolean {
+  if (now - (deniedAt.get(key) ?? -Infinity) < HOUR_MS) return false;
+  if (deniedAt.size > 10_000) for (const [k, at] of deniedAt) if (now - at >= HOUR_MS) deniedAt.delete(k);
+  deniedAt.set(key, now);
+  return true;
 }
 
 // The JSON answer an admin API route returns for a failed check.

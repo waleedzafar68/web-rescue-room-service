@@ -1,6 +1,7 @@
 // The user directory: Clerk's Backend API behind a small interface, so the admin library and the
 // admin check can be tested with a fake one. Without CLERK_SECRET_KEY there is no directory (null):
-// the admin list then reads the database only, and admin MFA cannot be verified.
+// the admin list then reads the database only. (The admin second factor is Cloudflare Access,
+// src/lib/cf-access.ts, not Clerk.)
 
 import "server-only";
 

@@ -38,13 +38,13 @@ describe("estimate (dry run)", () => {
     expect(e.perCompareUsd).toBeCloseTo(2.079 + 1.471 + 0.4044 + 0.15156 + 0.6164, 4);
     expect(e.byEntry["all-opus"]).toEqual({ perAuditUsd: expect.closeTo(2.079, 6), totalUsd: expect.closeTo(12 * 2.079, 6) });
     expect(e.auditsUsd).toBeCloseTo(12 * perCompare);
-    expect(e.judgeCalls).toEqual({ "claude-opus-5-5": 144, "deepseek-v4-pro": 144 });
+    expect(e.judgeCalls).toEqual({ "claude-opus-5-5": 288, "deepseek-v4-pro": 288 }); // 12 compares x 12 items x 2 attempts
     // Opus judge call: 18,000 input tokens at $4 and 6,000 output at $20 per 1M, plus a refusal
     // fallback attempt at $5 / $25. Haiku has no fallback attempt.
     expect(judgeCallWorstUsd("claude-opus-5-5")).toBeCloseTo(0.072 + 0.12 + 0.09 + 0.15);
     expect(judgeCallWorstUsd("claude-haiku-5-5")).toBeCloseTo(0.0018 + 0.003);
-    expect(e.judgeUsd["deepseek-v4-pro"]).toBeCloseTo(144 * worstCallUsd("deepseek-v4-pro", JUDGE_INPUT_TOKENS, 8_192));
-    expect(e.totalUsd).toBeCloseTo(e.auditsUsd + 144 * 0.432 + e.judgeUsd["deepseek-v4-pro"]!);
+    expect(e.judgeUsd["deepseek-v4-pro"]).toBeCloseTo(288 * worstCallUsd("deepseek-v4-pro", JUDGE_INPUT_TOKENS, 8_192));
+    expect(e.totalUsd).toBeCloseTo(e.auditsUsd + 288 * 0.432 + e.judgeUsd["deepseek-v4-pro"]!);
   });
 
   it("prints the matrix, the worst case per config and the quotas the app needs", () => {

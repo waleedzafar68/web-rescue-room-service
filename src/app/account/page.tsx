@@ -11,9 +11,8 @@ import { Suspense, type ReactNode } from "react";
 import { getMyUsage, type MyUsage, type RunView as RunRecord } from "@/lib/admin";
 import { getUser } from "@/lib/auth";
 import { getDb } from "@/lib/db";
-import { providerConfigured } from "@/lib/llm";
 import { MODELS, isModelId } from "@/lib/models";
-import { accountBlock, resetText, withRemaining, type MeModel } from "../_ui/account";
+import { accountBlock, resetText, withRemaining, withReset, type MeModel } from "../_ui/account";
 import { AccountNavLive, BlockNotice } from "../_ui/account-nav";
 import { usd } from "../_ui/view";
 
@@ -80,13 +79,13 @@ function ModelCard({ m, now }: { m: MeModel; now: Date }) {
             {m.refusal ? (
               <>
                 <span className="font-bold">Cannot run now: </span>
-                {[m.refusal.message, resetText(m.refusal.reason, now)].filter(Boolean).join(" ")}
+                {withReset(m.refusal, now)}
               </>
-            ) : providerConfigured(MODELS[m.modelId].provider) ? (
+            ) : m.available ? (
               <span className="font-bold">Ready to run.</span>
             ) : (
               <>
-                <span className="font-bold">Runs code-only: </span>no AI provider is configured for this model, so an audit shows real scores and no AI debate.
+                <span className="font-bold">Runs code-only: </span>no AI provider is available for this model right now (none is configured, or its balance is used up), so an audit shows real scores and no AI debate.
               </>
             )}
           </p>
@@ -183,7 +182,7 @@ async function AccountBody() {
         <h2 id="models-h" className="sign text-3xl">
           Per model
         </h2>
-        <p className="mt-1 text-sm text-ink-soft">What one audit with each model may hold, your use of it and what is left. A comparison counts one audit per model.</p>
+        <p className="mt-1 text-sm text-ink-soft">What one audit with each model may hold, your use of it and what is left. A comparison counts one audit per configuration.</p>
         <ul className="mt-3 grid gap-3 md:grid-cols-2">
           {u.models.map((m) => (
             <ModelCard key={m.modelId} m={m} now={now} />

@@ -170,13 +170,18 @@ export function checkRun(p: RunPolicy, usage: UsageSnapshot, req: RunRequest): R
   const total = models.reduce((n, m) => n + (req.reserve[m] ?? 0), 0);
   const over = (reason: "user_spend" | "user_month" | "group_spend" | "global_spend", used: Micros, add: Micros, limit: Micros, modelId: ModelId | null) =>
     used + add > limit ? ({ reason, limit, modelId, needed: add } as const) : null;
+  // A group pool is checked only when the group set one itself: a value inherited from the global
+  // level is the service's pool, which the global checks below already hold (a group spends no more
+  // than everyone), and a refusal for it is the service's, not the group's.
+  const ownPool = (e: Effective) => e.usdTotalDay.source === "group" || e.usdTotalDay.source === "group+model";
+  const groupOver = (e: Effective, used: Micros, add: Micros, modelId: ModelId | null) => (ownPool(e) ? over("group_spend", used, add, e.usdTotalDay.value, modelId) : null);
   const checks: (() => Refusal | null)[] = [
     () => over("user_spend", usage.user.dayMicros, total, all.usdPerUserDay.value, null),
     ...models.map((m) => () => over("user_spend", (usage.user.byModel[m] ?? zero).dayMicros, req.reserve[m] ?? 0, per[m].usdPerUserDay.value, m)),
     () => over("user_month", usage.user.monthMicros, total, all.usdPerUserMonth.value, null),
     ...models.map((m) => () => over("user_month", (usage.user.byModel[m] ?? zero).monthMicros, req.reserve[m] ?? 0, per[m].usdPerUserMonth.value, m)),
-    () => over("group_spend", usage.group.dayMicros, total, all.usdTotalDay.value, null),
-    ...models.map((m) => () => over("group_spend", usage.group.byModel[m] ?? 0, req.reserve[m] ?? 0, per[m].usdTotalDay.value, m)),
+    () => groupOver(all, usage.group.dayMicros, total, null),
+    ...models.map((m) => () => groupOver(per[m], usage.group.byModel[m] ?? 0, req.reserve[m] ?? 0, m)),
     ...models.map((m) => () => over("global_spend", usage.global.byModel[m] ?? 0, req.reserve[m] ?? 0, eff(null, m).usdTotalDay.value, m)),
     () => over("global_spend", usage.global.dayMicros, total, eff(null, null).usdTotalDay.value, null),
   ];
@@ -189,6 +194,11 @@ export function checkRun(p: RunPolicy, usage: UsageSnapshot, req: RunRequest): R
 
 const money = (m: Micros) => `$${(m / 1_000_000).toFixed(2)}`; // display only
 const forModel = (m: ModelId | null) => (m ? ` for ${MODELS[m].displayName}` : "");
+
+// A spend refusal whose run alone is over the whole cap: no reset makes it fit.
+export function outgrows(r: Refusal): boolean {
+  return "needed" in r && r.needed > r.limit;
+}
 
 // The plain sentence a refusal shows; callers add what happens next ("so this audit shows ...").
 export function refusalText(r: Refusal): string {
@@ -204,13 +214,20 @@ export function refusalText(r: Refusal): string {
     case "audits":
       return `You have used today's audits: the limit is ${r.limit} a day${forModel(r.modelId)}, and each configuration in a comparison counts as one.`;
     case "user_spend":
-      return `This could cost up to ${money(r.needed)}, more than is left of your ${money(r.limit)} daily AI allowance${forModel(r.modelId)}.`;
     case "user_month":
-      return `This could cost up to ${money(r.needed)}, more than is left of your ${money(r.limit)} monthly AI allowance${forModel(r.modelId)}.`;
     case "group_spend":
-      return `Your group's ${money(r.limit)} daily AI budget${forModel(r.modelId)} is used up.`;
-    case "global_spend":
-      return `The service's ${money(r.limit)} daily AI budget${forModel(r.modelId)} is used up.`;
+    case "global_spend": {
+      const cap = {
+        user_spend: `your ${money(r.limit)} daily AI allowance`,
+        user_month: `your ${money(r.limit)} monthly AI allowance`,
+        group_spend: `your group's ${money(r.limit)} daily AI budget`,
+        global_spend: `the service's ${money(r.limit)} daily AI budget`,
+      }[r.reason];
+      // Larger than the whole cap: waiting for it to reset does not help.
+      return outgrows(r)
+        ? `This could cost up to ${money(r.needed)}, more than all of ${cap}${forModel(r.modelId)}, so it needs a higher limit.`
+        : `This could cost up to ${money(r.needed)}, more than is left of ${cap}${forModel(r.modelId)}.`;
+    }
     case "store":
       return "The service cannot check its usage limits right now.";
   }

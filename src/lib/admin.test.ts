@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createGroup,
   deleteGroup,
@@ -22,6 +22,7 @@ import type { UserDirectory } from "./clerk";
 import type { Db } from "./db";
 import { testDb } from "./db/testing";
 import { reserveRun, settleRun, touchUser } from "./ledger";
+import { compareEstimateByModel, configProfile } from "./models";
 
 let t: { db: Db; close: () => Promise<void> };
 beforeAll(async () => {
@@ -69,7 +70,7 @@ describe("groups", () => {
     expect((await getSettings(t.db)).newUserGroupId).toBeNull();
     expect(await lastAudit("group.delete")).toMatchObject({
       before: { name: "Temporary", members: 1, limits: [{ modelId: null, usdPerUserDay: "2.500000" }] },
-      after: { movedUsers: 1, newUserGroupReset: true },
+      after: { movedUsers: 1, movedUserIds: ["user_temp"], newUserGroupReset: true },
     });
   });
 });
@@ -223,5 +224,36 @@ describe("users and usage", () => {
     expect(byId["claude-opus-5-5"]).toMatchObject({ enabled: false, estimateUsd: "2.079000", refusal: { reason: "model_disabled" } });
     expect(byId["claude-sonnet-5-5"]).toMatchObject({ enabled: true, refusal: { reason: "user_spend", message: expect.stringContaining("$1.00 daily") } });
     expect(byId["deepseek-flash"]).toMatchObject({ refusal: null, today: { usd: "0.150000", audits: 2 } });
+  });
+
+  it("gives every set of configs the reservation's own verdict, so the pickers match the server", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "test-anthropic-key");
+    vi.stubEnv("DEEPSEEK_API_KEY", "test-deepseek-key");
+    const day = new Date("2030-06-01T12:00:00Z"); // a day of its own
+    const trusted = (await group("Trusted")).id;
+    for (const u of ["user_pool_spender", "user_pool_trusted", "user_pool_free"]) await touchUser(t.db, u, async () => null);
+    await setUserGroup(t.db, admin, { userId: "user_pool_trusted", groupId: trusted });
+    const spendPool = (usd: string) => t.db`
+      insert into runs (user_id, kind, url, models, mode, units, status, reserved_usd, cost_usd, started_at)
+      values ('user_pool_spender', 'audit', 'https://pool.example/', '{}', 'live', 0, 'done', ${usd}::numeric, ${usd}::numeric, ${day.toISOString()}::timestamptz)`;
+    const reserve = (userId: string, ids: ("opus-sonnet" | "competition")[]) =>
+      reserveRun(t.db, { userId, kind: "compare", url: "https://pool.example/", models: [], units: ids.length, estimateUsd: compareEstimateByModel(ids.map(configProfile)), at: day });
+
+    await spendPool("8.500000"); // $1.50 of the service's $10.00 left
+    const rich = await getMyUsage(t.db, "user_pool_trusted", undefined, day);
+    // Opus alone ($2.08) does not fit, but Opus + Sonnet ($1.47) does: the picker must not block it.
+    expect(rich.models.find((m) => m.modelId === "claude-opus-5-5")?.refusal).toMatchObject({ reason: "global_spend" });
+    expect(rich.plans["opus-sonnet"]).toBeNull();
+    expect(await reserve("user_pool_trusted", ["opus-sonnet"])).toMatchObject({ ok: true, reservation: { mode: "live" } });
+
+    await spendPool("0.000000");
+    const free = await getMyUsage(t.db, "user_pool_free", undefined, day);
+    // Now $0.03 is left: Sonnet's own refusal is the user's cap, which used to hide the pool's.
+    expect(free.plans["competition"]).toMatchObject({ reason: "global_spend", message: expect.stringContaining("the service's $10.00 daily AI budget") });
+    expect(await reserve("user_pool_free", ["competition"])).toMatchObject({ ok: false, refusal: { reason: "global_spend" } });
+    expect(Object.keys(free.plans)).toHaveLength(30); // every set of up to compare_max_models (4) of the five configs
+    vi.unstubAllEnvs();
+    // Without a key the config is unavailable, and says so.
+    expect((await getMyUsage(t.db, "user_pool_free", undefined, new Date("2030-06-02T12:00:00Z"))).plans["deepseek"]).toMatchObject({ reason: "unavailable", resets: false });
   });
 });

@@ -3,12 +3,12 @@
 // Pure and client-safe (types only from the server library), so the route, the account page and
 // both pickers share it and it is tested without a browser.
 
-import type { ModelChoice, MyUsage } from "@/lib/admin";
+import type { ModelChoice, MyUsage, Verdict } from "@/lib/admin";
 import type { RefusalReason } from "@/lib/limits";
-import { CONFIGS, compareEstimateByModel, configProfile, estimateByModel, MODEL_IDS, MODELS, type ConfigId, type ModelId } from "@/lib/models";
+import { CONFIGS, MODEL_IDS, MODELS, planKey, type ConfigId, type ModelId } from "@/lib/models";
 
 // What is left of the user's own allowance. Group and service pools can still refuse a run; each
-// model's `refusal` (the reservation's own check) covers those.
+// model's `refusal` and each set of configs' `plans` verdict (the reservation's own check) cover those.
 export interface Remaining {
   todayUsd: string; // six places, like UsdString
   monthUsd: string;
@@ -27,7 +27,6 @@ export interface Me {
 
 const micros = (s: string) => Math.round(Number(s) * 1_000_000);
 const six = (m: number) => (Math.max(0, m) / 1_000_000).toFixed(6);
-const dollars = (m: number) => `$${(Math.max(0, m) / 1_000_000).toFixed(2)}`;
 
 // getMyUsage's result plus what remains, without the run list (the account page reads that itself).
 export function withRemaining(u: MyUsage): MeUsage {
@@ -60,8 +59,8 @@ function inWords(ms: number): string {
 
 // When a cap with this reason frees up again: daily caps at the next UTC midnight, the monthly one
 // on the first of next month (UTC). Empty for reasons that do not reset by themselves.
-export function resetText(reason: RefusalReason, now: Date): string {
-  if (DAILY.includes(reason)) {
+export function resetText(reason: Verdict["reason"], now: Date): string {
+  if ((DAILY as readonly string[]).includes(reason)) {
     const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
     return `It resets at midnight UTC, in ${inWords(next - now.getTime())}.`;
   }
@@ -72,7 +71,18 @@ export function resetText(reason: RefusalReason, now: Date): string {
   return "";
 }
 
-const withReset = (r: { reason: RefusalReason; message: string }, now: Date) => [r.message, resetText(r.reason, now)].filter(Boolean).join(" ");
+// A verdict's message, and when the cap resets unless waiting would not help (a run over the whole cap).
+export const withReset = (r: Verdict, now: Date) => [r.message, r.resets ? resetText(r.reason, now) : ""].filter(Boolean).join(" ");
+
+const UNAVAILABLE = "No AI provider is available for this model right now (none is configured here, or its balance is used up), so an audit with it would run code-only.";
+
+// The server's verdict for running these configs (an audit of one, a comparison of several), with
+// when it resets; null when it would start. A set past compare_max_models has no verdict: the
+// pickers cap the count themselves.
+const planWhy = (u: MeUsage, ids: ConfigId[], now: Date): string | null => {
+  const v = u.plans[planKey(ids)];
+  return v ? withReset(v, now) : null;
+};
 
 // One message for a state that stops every live run, or null. Shown above both forms.
 export function accountBlock(me: Me | null, now: Date): string | null {
@@ -122,49 +132,25 @@ export function auditChoices(me: Me | null, now: Date): AuditChoices {
   if (!me) return all(false);
   if (!u) return all(true);
   const configs = CONFIGS.map((c): ConfigOption => {
-    const why = reserveWhy(u, estimateByModel(c.profile), "This audit", now);
+    const why = planWhy(u, [c.id], now);
     return { configId: c.id, disabled: why !== null || block !== null, why: block ? null : why };
   });
   const options = u.models
     .filter((m) => m.enabled)
-    .map((m) => ({ modelId: m.modelId, disabled: !!m.refusal, why: m.refusal && !block ? withReset(m.refusal, now) : null }));
+    .map((m) => {
+      const why = m.refusal ? withReset(m.refusal, now) : m.available ? null : UNAVAILABLE;
+      return { modelId: m.modelId, disabled: why !== null, why: block ? null : why };
+    });
   const d = u.defaultProfile.refusal;
   const fatal = d?.reason === "suspended" || d?.reason === "model_disabled";
-  return {
-    options,
-    configs,
-    defaultDisabled: fatal,
-    defaultNote: !d || block ? null : fatal ? d.message : `${withReset(d, now)} With the service default this audit would run code-only.`,
-    block,
-  };
-}
-
-// The user's own spend caps: a single model's refusal for these is re-checked against a config's
-// smaller share. Any other refusal (audits, group or service pools, model off) still stops it.
-const OWN_SPEND: readonly RefusalReason[] = ["user_spend", "user_month"];
-
-function spendText(lead: string, need: number, left: Remaining, forWhat: string, now: Date): string {
-  const reason = micros(left.todayUsd) <= micros(left.monthUsd) ? "user_spend" : "user_month";
-  const leftUsd = Math.min(micros(left.todayUsd), micros(left.monthUsd));
-  return `${lead} could cost up to ${dollars(need)}, more than the ${dollars(leftUsd)} left of your AI allowance${forWhat}. ${resetText(reason, now)}`;
-}
-
-// Why a run reserving this much per model (USD, estimateByModel) cannot start for the user, or
-// null: every model must be enabled for the group, have no standing refusal beyond the user's own
-// spend, and its share must fit what is left for that model and, summed, in total. The reservation
-// itself still decides.
-function reserveWhy(u: MeUsage, reserve: Partial<Record<ModelId, number>>, lead: string, now: Date): string | null {
-  const shares = (Object.entries(reserve) as [ModelId, number][]).map(([m, usd]) => ({ m, need: Math.ceil(usd * 1_000_000), c: u.models.find((x) => x.modelId === m) }));
-  for (const { m, c } of shares) {
-    if (!c?.enabled) return `${MODELS[m].displayName} is not available for your account.`;
-    if (c.refusal && !OWN_SPEND.includes(c.refusal.reason)) return withReset(c.refusal, now);
-  }
-  const total = shares.reduce((n, x) => n + x.need, 0);
-  if (total > Math.min(micros(u.remaining.todayUsd), micros(u.remaining.monthUsd))) return spendText(lead, total, u.remaining, "", now);
-  // The total fits the user's own allowance, so a share that does not fit is over that model's cap.
-  for (const { m, need, c } of shares)
-    if (need > Math.min(micros(c!.remaining.todayUsd), micros(c!.remaining.monthUsd))) return spendText(lead, need, c!.remaining, ` for ${MODELS[m].displayName}`, now);
-  return null;
+  const note = d
+    ? fatal
+      ? d.message
+      : `${withReset(d, now)} With the service default this audit would run code-only.`
+    : u.defaultProfile.available
+      ? null
+      : "No AI provider is available for the service default right now, so with it this audit would run code-only.";
+  return { options, configs, defaultDisabled: fatal, defaultNote: block ? null : note, block };
 }
 
 export interface CompareChoices {
@@ -175,7 +161,7 @@ export interface CompareChoices {
 }
 
 // The compare checkboxes: every config, at most compare_max_models of them, and each one disabled
-// when its models, together with the configs already picked, would not fit what is left today.
+// when, together with the configs already picked, the server's verdict for that set refuses it.
 export function compareChoices(me: Me | null, wanted: ConfigId[], now: Date): CompareChoices {
   const u = me?.usage;
   const max = Math.min(CONFIGS.length, u?.compareMaxModels ?? CONFIGS.length);
@@ -184,11 +170,9 @@ export function compareChoices(me: Me | null, wanted: ConfigId[], now: Date): Co
   if (!me) return { max, options: ids.map((id) => ({ configId: id, disabled: !wanted.includes(id) && wanted.length >= max, why: null })), picked: ids.filter((id) => wanted.includes(id)), block };
   if (!u || block) return { max, options: ids.map((id) => ({ configId: id, disabled: true, why: null })), picked: [], block };
 
-  const reserve = (picks: ConfigId[]) => compareEstimateByModel(picks.map(configProfile));
   // Drop picks that cannot run or are past the cap, in CONFIGS order.
   const picked: ConfigId[] = [];
-  for (const id of ids)
-    if (wanted.includes(id) && picked.length < max && picked.length < u.remaining.todayAudits && !reserveWhy(u, reserve([...picked, id]), "This comparison", now)) picked.push(id);
+  for (const id of ids) if (wanted.includes(id) && picked.length < max && picked.length < u.remaining.todayAudits && !planWhy(u, [...picked, id], now)) picked.push(id);
 
   const options = ids.map((id): ConfigOption => {
     if (picked.includes(id)) return { configId: id, disabled: false, why: null };
@@ -196,7 +180,10 @@ export function compareChoices(me: Me | null, wanted: ConfigId[], now: Date): Co
     const why =
       picked.length + 1 > u.remaining.todayAudits
         ? `Each configuration counts as one audit, and you have ${u.remaining.todayAudits} left today. ${resetText("audits", now)}`
-        : reserveWhy(u, reserve([...picked, id]), picked.length ? "With the configurations already picked this comparison" : "This comparison", now);
+        : (() => {
+            const why = planWhy(u, [...picked, id], now);
+            return why && picked.length ? `With the configurations already picked: ${why}` : why;
+          })();
     return { configId: id, disabled: why !== null, why };
   });
   return { max, options, picked, block };

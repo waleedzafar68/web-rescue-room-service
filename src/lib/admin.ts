@@ -12,8 +12,26 @@ import type { UserDirectory, DirectoryUser } from "./clerk";
 import type { Db, Q } from "./db";
 import { InputError, parseInput } from "./input";
 import { ensureUser, periods, readLimitRows, readSettings, usageSnapshot, type Settings } from "./ledger";
-import { checkRun, effectiveLimits, KNOBS, refusalText, type Effective, type Knob, type LimitRow, type LimitSource, type LimitValues, type RefusalReason } from "./limits";
-import { defaultProfile, estimateByModel, isModelId, MAX_COMPARE_ENTRIES, MODEL_IDS, MODELS, runEstimateUsd, type ModelId, type ModelProfile } from "./models";
+import { budgetExhausted } from "./guard";
+import { providerConfigured } from "./llm";
+import { checkRun, effectiveLimits, KNOBS, outgrows, refusalText, type Effective, type Knob, type LimitRow, type LimitSource, type LimitValues, type RefusalReason } from "./limits";
+import {
+  compareEstimateByModel,
+  CONFIGS,
+  defaultProfile,
+  estimateByModel,
+  isModelId,
+  MAX_COMPARE_ENTRIES,
+  MODEL_IDS,
+  MODELS,
+  modelsOf,
+  planKey,
+  runEstimateUsd,
+  type ConfigId,
+  type ModelId,
+  type ModelProfile,
+  type Provider,
+} from "./models";
 import { formatUsd, isUsd, microsUp, parseUsd, type Micros, type UsdString } from "./money";
 
 export { InputError } from "./input";
@@ -393,7 +411,8 @@ export async function deleteGroup(db: Db, actor: Actor, input: { groupId: string
       targetType: "group",
       targetId: v.groupId,
       before: { ...groupAudit(before), members: before.members, limits },
-      after: { movedUsers: moved.length, newUserGroupReset: resetNewUser },
+      // The ids, so filtering the log by a user shows the group change (Clerk ids, no email).
+      after: { movedUsers: moved.length, movedUserIds: moved.map((r) => r.id as string), newUserGroupReset: resetNewUser },
     });
     return { movedUsers: moved.length, groups: await listGroups(tx) };
   });
@@ -682,6 +701,15 @@ export async function listRuns(db: Q, filter: RunFilter = {}): Promise<{ runs: R
 // The signed-in user's own account
 // ---------------------------------------------------------------------------------------------
 
+// Why a run would not start live right now. "unavailable": a model's provider has no key here or
+// recently answered that its balance is used up. resets: whether waiting for the cap's reset helps
+// (false for a run larger than the whole cap).
+export interface Verdict {
+  reason: RefusalReason | "unavailable";
+  message: string;
+  resets: boolean;
+}
+
 export interface ModelChoice {
   modelId: ModelId;
   displayName: string;
@@ -692,7 +720,8 @@ export interface ModelChoice {
   limits: { auditsPerUserDay: number; usdPerUserDay: UsdString; usdPerUserMonth: UsdString };
   // Whether an audit with this model would start live right now, and if not why (the reservation
   // still decides; this is the same check without the lock).
-  refusal: { reason: RefusalReason; message: string } | null;
+  refusal: Verdict | null;
+  available: boolean; // its provider has a key here and no used-up balance flagged
 }
 
 export interface MyUsage {
@@ -702,8 +731,11 @@ export interface MyUsage {
   day: string;
   today: { usd: UsdString; audits: number; limitUsd: UsdString; limitAudits: number };
   month: { usd: UsdString; limitUsd: UsdString };
-  defaultProfile: { rooms: ModelId; judge: ModelId; estimateUsd: UsdString; refusal: { reason: RefusalReason; message: string } | null };
+  defaultProfile: { rooms: ModelId; judge: ModelId; estimateUsd: UsdString; refusal: Verdict | null; available: boolean };
   models: ModelChoice[];
+  // The same check for runs of configs: an audit of one config, or a comparison of several, keyed by
+  // planKey(ids) (the ids in CONFIGS order, joined by "+"). Every set of up to compareMaxModels configs.
+  plans: Record<string, Verdict | null>;
   recentRuns: RunView[]; // the last 10
 }
 
@@ -717,10 +749,23 @@ export async function getMyUsage(db: Db, userId: string, profile: ModelProfile =
   const rows = await readLimitRows(db, user.groupId);
   const usage = await usageSnapshot(db, id, user.groupId, at);
   const policy = { ...user, aiEnabled: settings.aiEnabled, compareMaxModels: settings.compareMaxModels, rows };
-  const verdict = (reserve: Partial<Record<ModelId, number>>) => {
-    const r = checkRun(policy, usage, { kind: "audit", units: 1, reserve: Object.fromEntries(Object.entries(reserve).map(([m, u]) => [m, microsUp(u)])) });
-    return r ? { reason: r.reason, message: refusalText(r) } : null;
-  };
+  const micros = (reserve: Partial<Record<ModelId, number>>) => Object.fromEntries(Object.entries(reserve).map(([m, u]) => [m, microsUp(u)]));
+  const toVerdict = (r: ReturnType<typeof checkRun>): Verdict | null => (r ? { reason: r.reason, message: refusalText(r), resets: !outgrows(r) } : null);
+  const verdict = (reserve: Partial<Record<ModelId, number>>) => toVerdict(checkRun(policy, usage, { kind: "audit", units: 1, reserve: micros(reserve) }));
+  const providers = [...new Set(MODEL_IDS.map((m) => MODELS[m].provider))];
+  const up = new Map<Provider, boolean>(await Promise.all(providers.map(async (p) => [p, providerConfigured(p) && !(await budgetExhausted(p))] as const)));
+  const availableFor = (profile: ModelProfile) => modelsOf(profile).every((m) => up.get(MODELS[m].provider));
+  const plans: Record<string, Verdict | null> = {};
+  for (const ids of configSets(settings.compareMaxModels)) {
+    const entries = ids.map((id) => CONFIGS.find((c) => c.id === id)!);
+    const unitsByModel: Partial<Record<ModelId, number>> = {};
+    for (const m of entries.flatMap((e) => modelsOf(e.profile))) unitsByModel[m] = (unitsByModel[m] ?? 0) + 1;
+    const reserve = micros(compareEstimateByModel(entries.map((e) => e.profile)));
+    const down = entries.find((e) => !availableFor(e.profile));
+    plans[planKey(ids)] =
+      toVerdict(checkRun(policy, usage, { kind: ids.length > 1 ? "compare" : "audit", units: ids.length, unitsByModel, reserve })) ??
+      (down ? { reason: "unavailable", message: `${down.label} is not available right now: its AI provider is not configured here, or its balance is used up.`, resets: false } : null);
+  }
   const all = effectiveLimits(rows, user.groupId, null);
   const models = MODEL_IDS.map((m): ModelChoice => {
     const e = effectiveLimits(rows, user.groupId, m);
@@ -734,6 +779,7 @@ export async function getMyUsage(db: Db, userId: string, profile: ModelProfile =
       month: { usd: formatUsd(u?.monthMicros ?? 0) },
       limits: { auditsPerUserDay: e.auditsPerUserDay.value, usdPerUserDay: formatUsd(e.usdPerUserDay.value), usdPerUserMonth: formatUsd(e.usdPerUserMonth.value) },
       refusal: verdict(estimateByModel({ rooms: m, judge: m })),
+      available: availableFor({ rooms: m, judge: m }),
     };
   });
   const { day } = periods(at);
@@ -744,8 +790,19 @@ export async function getMyUsage(db: Db, userId: string, profile: ModelProfile =
     day: day.slice(0, 10),
     today: { usd: formatUsd(usage.user.dayMicros), audits: usage.user.dayAudits, limitUsd: formatUsd(all.usdPerUserDay.value), limitAudits: all.auditsPerUserDay.value },
     month: { usd: formatUsd(usage.user.monthMicros), limitUsd: formatUsd(all.usdPerUserMonth.value) },
-    defaultProfile: { ...profile, estimateUsd: formatUsd(microsUp(runEstimateUsd(profile))), refusal: verdict(estimateByModel(profile)) },
+    defaultProfile: { ...profile, estimateUsd: formatUsd(microsUp(runEstimateUsd(profile))), refusal: verdict(estimateByModel(profile)), available: availableFor(profile) },
     models,
+    plans,
     recentRuns: (await listRuns(db, { userId: id, limit: 10 })).runs,
   };
+}
+
+// Every non-empty set of up to max configs, each in CONFIGS order.
+function configSets(max: number): ConfigId[][] {
+  const out: ConfigId[][] = [];
+  for (let mask = 1; mask < 1 << CONFIGS.length; mask++) {
+    const ids = CONFIGS.filter((_, i) => mask & (1 << i)).map((c) => c.id);
+    if (ids.length <= Math.max(1, max)) out.push(ids);
+  }
+  return out;
 }

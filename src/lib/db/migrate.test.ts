@@ -12,10 +12,10 @@ describe("migrations", () => {
   });
 
   it("apply once, and a second run (or two at once) applies nothing", async () => {
-    expect(await migrate(db)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql"]);
+    expect(await migrate(db)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql"]);
     expect(await migrate(db)).toEqual([]);
     expect(await Promise.all([migrate(db), migrate(db)])).toEqual([[], []]);
-    expect((await db`select name from schema_migrations order by name`).map((r) => r.name)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql"]);
+    expect((await db`select name from schema_migrations order by name`).map((r) => r.name)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql"]);
   });
 
   it("seed Free as the one default group, with Opus off for it and on for Trusted", async () => {
@@ -25,6 +25,8 @@ describe("migrations", () => {
       { name: "Trusted", is_default: false },
     ]);
     await expect(db`insert into groups (name, is_default) values ('Second default', true)`).rejects.toThrow(/groups_one_default/);
+    // 0004 dropped the stale Opus figure from Free's seeded description.
+    expect((await db`select description from groups where name = 'Free'`)[0].description).toBe("Everyone who signs up. Claude Opus is off: one Opus run reserves more than the $1.00 day.");
     const opus = await db`
       select g.name, l.enabled from limits l join groups g on g.id = l.group_id where l.model_id = 'claude-opus-5-5' order by g.name`;
     expect(opus).toEqual([

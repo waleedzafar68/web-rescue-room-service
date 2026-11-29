@@ -476,12 +476,14 @@ describe("createLlmClient", () => {
     expect(llm2.summary().totalUsd).toBe(0);
   });
 
-  it("sizes the pre-call check by bytes, so CJK page text is not under-counted", async () => {
+  it("sizes the pre-call check at one token per byte, so CJK or digit-dense page text is not under-counted", async () => {
     const fetchMock = vi.fn().mockImplementation(async () => reply('{"verdict":"yes","quote":"q"}'));
     vi.stubGlobal("fetch", fetchMock);
     const ask = (evidence: string) => createLlmClient({ profile: flash, budgetUsd: 0.006, now }).forRoom("content").json({ system: "s", task: "t", schema, evidence });
-    expect(await ask("a".repeat(15_000))).toMatchObject({ ok: true });
-    expect(await ask("漢".repeat(15_000))).toMatchObject({ ok: false, reason: "budget_exceeded" });
+    expect(await ask("a".repeat(7_000))).toMatchObject({ ok: true });
+    expect(await ask("漢".repeat(7_000))).toMatchObject({ ok: false, reason: "budget_exceeded" });
+    // Digits can tokenize near one token per byte: 16,000 of them could bill past this budget.
+    expect(await ask("1".repeat(16_000))).toMatchObject({ ok: false, reason: "budget_exceeded" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

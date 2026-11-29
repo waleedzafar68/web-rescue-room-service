@@ -17,7 +17,7 @@
 // They describe third-party sites, so they stay out of the repo.
 // Metric, judge and report code: src/lib/bench/ (tested with vitest).
 
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -109,7 +109,26 @@ if (!Number.isFinite(config.maxUsd)) fail("a real run spends the owner's credits
 const worst = estimate(config).totalUsd;
 if (worst > config.maxUsd) fail(`the worst case $${worst.toFixed(2)} is over --max-usd $${config.maxUsd.toFixed(2)}. Raise it, or run fewer configs, sites or judges.`);
 
+// Before any spend: the output folder must exist and take a file, or the results would be lost.
+const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+const base = join(out, `benchmark-${stamp}`);
+try {
+  mkdirSync(out, { recursive: true });
+  writeFileSync(`${base}.probe`, "");
+  unlinkSync(`${base}.probe`);
+} catch (err) {
+  fail(`cannot write to --out ${out} (${err.code ?? err.message}). Nothing was spent.`);
+}
+
+// Each comparison's events go to the .events.ndjson as it finishes, so a crash or Ctrl-C keeps them;
+// the file is rewritten with repeats and errors at the end.
 async function compare(site, list) {
+  const events = await compareOnce(site, list);
+  appendFileSync(`${base}.events.ndjson`, `${JSON.stringify({ site, events })}\n`);
+  return events;
+}
+
+async function compareOnce(site, list) {
   const body = a.models ? { url: site, models: list.map((e) => e.id) } : { url: site, configs: list.map((e) => e.id) };
   let res;
   try {
@@ -135,9 +154,6 @@ for (const j of judges) if (!judgeClient(j, 0).available) fail(`no API key in th
 
 const result = await runBenchmark(config, { compare, judgeClient, log: (m) => console.log(m) });
 const summary = summariseBenchmark(result);
-const stamp = result.startedAt.slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
-mkdirSync(out, { recursive: true });
-const base = join(out, `benchmark-${stamp}`);
 writeFileSync(`${base}.json`, `${JSON.stringify(summary, null, 2)}\n`);
 writeFileSync(`${base}.events.ndjson`, result.siteRuns.map((s) => JSON.stringify({ site: s.site, repeat: s.repeat, error: s.error, events: s.events })).join("\n") + "\n");
 writeFileSync(`${base}.md`, markdownReport(summary));

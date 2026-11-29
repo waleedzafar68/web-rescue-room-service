@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Db } from "./db";
 import { testDb } from "./db/testing";
 import { setUserGroup } from "./admin";
-import { MAX_REFUSED_ROWS_PER_DAY, modelsEnabled, reserveRun, settleRun, settlementOf, touchUser, usageSnapshot } from "./ledger";
+import { closeAbandonedRuns, MAX_REFUSED_ROWS_PER_DAY, MAX_UNCOUNTED_RUNS_PER_DAY, modelsEnabled, reserveRun, settleRun, settlementOf, touchUser, usageSnapshot } from "./ledger";
 import { createLlmClient } from "./llm";
 import { estimateByModel, type ModelId } from "./models";
 
@@ -24,7 +24,9 @@ describe("users", () => {
     expect(await touchUser(t.db, "user_first", email)).toEqual({ status: "active", groupId: expect.any(String) });
     await touchUser(t.db, "user_first", email);
     await Promise.all([touchUser(t.db, "user_twice", email), touchUser(t.db, "user_twice", email)]);
-    expect(email).toHaveBeenCalledTimes(3); // only while the row did not exist
+    // Only while the row did not exist: once for user_first, once or twice for the concurrent pair.
+    expect(email.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(email.mock.calls.length).toBeLessThanOrEqual(3);
     const [u] = await t.db`select u.email, g.name from users u join groups g on g.id = u.group_id where u.id = 'user_first'`;
     expect(u).toEqual({ email: "first@example.com", name: "Free" });
     const logs = await t.db`select actor_type, actor_id, target_id, after from audit_log where action = 'user.first_seen' and target_id in ('user_first', 'user_twice')`;
@@ -175,7 +177,27 @@ describe("reserveRun", () => {
       ok: false,
       refusal: { reason: "store" },
     });
+    // A code-only audit is refused too: it could not be counted against the audits cap.
+    for (const extra of [{ estimateUsd: {} }, { estimateUsd: { "deepseek-flash": 0.1 }, codeOnlyFallback: true }])
+      expect(await reserveRun(broken, { userId: "u", kind: "audit", url: "https://a.example/", models: ["deepseek-flash"], ...extra })).toEqual({ ok: false, refusal: { reason: "store" } });
     quiet.mockRestore();
+  });
+
+  it("closes a run its instance never settled, at its reservation, once it is past any run's deadline", async () => {
+    const old = await reserveRun(t.db, { userId: "user_dead", kind: "audit", url: "https://a.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.2 }, at: new Date(Date.now() - 20 * 60_000) });
+    const recent = await reserveRun(t.db, { userId: "user_dead", kind: "audit", url: "https://a.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.2 }, at: new Date(Date.now() - 60_000) });
+    if (!old.ok || !recent.ok) throw new Error("expected reservations");
+    const status = async (id: string | null) => (await t.db`select status, error_code, cost_usd::text from runs where id = ${id}::uuid`)[0];
+    // The next reservation of this user closes the old one; a run within its deadline stays running.
+    expect(await audit("user_dead", { "deepseek-flash": 0.1 })).toMatchObject({ ok: true });
+    expect(await status(old.reservation.runId)).toEqual({ status: "failed", error_code: "abandoned", cost_usd: "0.200000" });
+    expect(await status(recent.reservation.runId)).toMatchObject({ status: "running", cost_usd: null });
+    // At server start every user's are closed; nothing is left to close twice.
+    const other = await reserveRun(t.db, { userId: "user_dead_2", kind: "audit", url: "https://a.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.2 }, at: new Date(Date.now() - 30 * 60_000) });
+    if (!other.ok) throw new Error("expected a reservation");
+    expect(await closeAbandonedRuns(t.db)).toBe(1);
+    expect(await status(other.reservation.runId)).toMatchObject({ status: "failed", error_code: "abandoned" });
+    expect(await closeAbandonedRuns(t.db)).toBe(0);
   });
 });
 
@@ -226,6 +248,23 @@ describe("settleRun", () => {
     // The settled amount, not the reservation, now counts against the user.
     const snap = await usageSnapshot(t.db, "user_abort", (await touchUser(t.db, "user_abort", async () => null)).groupId, AT);
     expect(snap.user.dayMicros).toBe(micros);
+  });
+
+  it("does not count an unreachable run that spent nothing as an audit, up to a daily number of them", async () => {
+    const groupId = (await touchUser(t.db, "user_typo", async () => null)).groupId;
+    const audits = async () => (await usageSnapshot(t.db, "user_typo", groupId, new Date())).user.dayAudits;
+    for (let i = 0; i < MAX_UNCOUNTED_RUNS_PER_DAY + 1; i++) {
+      const res = await reserveRun(t.db, { userId: "user_typo", kind: "compare", url: "https://typo.invalid/", models: ["deepseek-flash"], units: 1, estimateUsd: { "deepseek-flash": 0.01 } });
+      if (!res.ok) throw new Error(`expected a reservation, got ${JSON.stringify(res.refusal)}`);
+      await settleRun(t.db, res.reservation, { status: "failed", errorCode: "unreachable", byModel: {}, uncounted: true });
+    }
+    expect(await audits()).toBe(1); // only the one past MAX_UNCOUNTED_RUNS_PER_DAY counts
+    // A run that spent something counts even when marked uncounted.
+    const spent = await reserveRun(t.db, { userId: "user_typo", kind: "audit", url: "https://typo.invalid/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.01 } });
+    if (!spent.ok) throw new Error("expected a reservation");
+    await t.db`delete from runs where user_id = 'user_typo' and units = 0`; // make room under the daily number
+    await settleRun(t.db, spent.reservation, { status: "failed", errorCode: "unreachable", byModel: { "deepseek-flash": { usd: 0.001, calls: 1, inputTokens: 1, outputTokens: 1 } }, uncounted: true });
+    expect(await audits()).toBe(2);
   });
 
   it("settles a reserved model that made no call at zero", async () => {

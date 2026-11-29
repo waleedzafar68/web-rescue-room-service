@@ -4,6 +4,7 @@
 
 import "server-only";
 import { createHmac, randomUUID } from "node:crypto";
+import { BlockList, isIP } from "node:net";
 import { z } from "zod";
 import type { Db, Q } from "./db";
 import { parseInput } from "./input";
@@ -34,10 +35,31 @@ export interface AuditEntry {
 
 // The client IP, keyed-hashed so the log can link one visitor's requests without storing the IP.
 // Keyed with CLERK_SECRET_KEY (server-only) so a hash cannot be reversed by hashing every IPv4.
-// Railway's edge sets X-Real-IP to the client's address; else the last X-Forwarded-For hop, the one
-// the nearest proxy appended (earlier hops are whatever the client sent).
+// Railway's edge sets X-Real-IP to the peer it saw; else the last X-Forwarded-For hop, the one the
+// nearest proxy appended (earlier hops are whatever the client sent). When that peer is Cloudflare
+// (the proxied custom domain), the visitor is CF-Connecting-IP; a client reaching Railway directly
+// cannot pass that test, so its own CF-Connecting-IP is ignored.
+function clientIp(headers: Headers): string | undefined {
+  const peer = headers.get("x-real-ip")?.trim() || headers.get("x-forwarded-for")?.split(",").at(-1)?.trim();
+  const cf = headers.get("cf-connecting-ip")?.trim();
+  return peer && cf && isIP(cf) && fromCloudflare(peer) ? cf : peer;
+}
+
+// https://www.cloudflare.com/ips-v4 and /ips-v6, fetched 2026-11-29.
+// shortcut: a fixed copy of Cloudflare's ranges; refresh it if Cloudflare publishes new ones.
+const CLOUDFLARE = new BlockList();
+for (const c of "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22".split(" "))
+  CLOUDFLARE.addSubnet(c.split("/")[0], Number(c.split("/")[1]), "ipv4");
+for (const c of "2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32".split(" "))
+  CLOUDFLARE.addSubnet(c.split("/")[0], Number(c.split("/")[1]), "ipv6");
+
+function fromCloudflare(ip: string): boolean {
+  const v = isIP(ip);
+  return v !== 0 && CLOUDFLARE.check(ip, v === 4 ? "ipv4" : "ipv6");
+}
+
 function ipHash(headers: Headers): string | null {
-  const ip = headers.get("x-real-ip")?.trim() || headers.get("x-forwarded-for")?.split(",").at(-1)?.trim();
+  const ip = clientIp(headers);
   if (!ip) return null;
   return createHmac("sha256", process.env.CLERK_SECRET_KEY?.trim() || "wrr-dev-ip-key").update(ip).digest("hex").slice(0, 32);
 }

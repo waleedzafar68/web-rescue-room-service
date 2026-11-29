@@ -175,10 +175,20 @@ describe("checkRun", () => {
     expect(checkRun(policy(rows), busy(0, 4_900_000), audit({ "deepseek-flash": 200_000 }))).toMatchObject({ reason: "global_spend", modelId: null });
   });
 
+  it("reports an exhausted service pool as the service's, for a group that set no pool of its own", () => {
+    const rows = [row("global", null, { usdTotalDay: 5_000_000 })];
+    // The default group's spend is everyone's: the refusal is the service's, not the group's.
+    const usage: UsageSnapshot = { ...none, group: { dayMicros: 4_900_000, byModel: {} }, global: { dayMicros: 4_900_000, byModel: {} } };
+    expect(checkRun(policy(rows), usage, audit({ "deepseek-flash": 200_000 }))).toMatchObject({ reason: "global_spend", modelId: null });
+  });
+
   it("states the limit in plain words", () => {
+    expect(refusalText({ reason: "user_spend", limit: 1_000_000, needed: 600_000, modelId: null })).toBe("This could cost up to $0.60, more than is left of your $1.00 daily AI allowance.");
+    // A run over the whole cap: it will not fit after the reset either.
     expect(refusalText({ reason: "user_spend", limit: 1_000_000, needed: 1_624_000, modelId: null })).toBe(
-      "This could cost up to $1.62, more than is left of your $1.00 daily AI allowance.",
+      "This could cost up to $1.62, more than all of your $1.00 daily AI allowance, so it needs a higher limit.",
     );
+    expect(refusalText({ reason: "global_spend", limit: 10_000_000, needed: 400_000, modelId: null })).toBe("This could cost up to $0.40, more than is left of the service's $10.00 daily AI budget.");
     expect(refusalText({ reason: "model_disabled", modelId: M })).toBe("Claude Opus 5.5 is not available for your account.");
   });
 });

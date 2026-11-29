@@ -3,16 +3,18 @@
 // ModelId } } for an audit (profile defaults from the environment), or { "sample": true } for the
 // recorded run, which stays public. Guard order, cheapest first: a cross-site browser POST (403),
 // RECORDED_ONLY, URL normalisation
-// and the forgery rules, a signed-in user (401 without one, 403 when suspended), the model profile,
+// and the forgery rules, a signed-in user (401 without one; 429 with MAX_IN_FLIGHT_PER_USER of their
+// audits and comparisons already running; 403 when suspended), the model profile,
 // the cache for this URL and profile (only when every model in it is enabled for the user's group), then the provider balance flag and the ledger's reservation
 // against the admin-configured limits (src/lib/ledger.ts: reserved at the run's worst-case cost,
 // settled with what the run client reports), and only then PSI and the providers.
 
 import { actorFor } from "@/lib/audit-log";
-import { getUser } from "@/lib/auth";
+import { getUser, sessionUserId } from "@/lib/auth";
 import type { ErrorCode, RecordedMeta, StreamEvent } from "@/lib/contracts";
 import { getDb } from "@/lib/db";
 import { budgetExhausted, crossOrigin, flagBudgetExhausted, normalizeUrl, readBody, readCache, recordedOnly, writeCache } from "@/lib/guard";
+import { acquireSlot, trackRun } from "@/lib/inflight";
 import { modelsEnabled, reserveRun, settleRun, settlementOf } from "@/lib/ledger";
 import { refusalText } from "@/lib/limits";
 import { createLlmClient } from "@/lib/llm";
@@ -65,15 +67,31 @@ export async function POST(request: Request): Promise<Response> {
   } catch {
     return oneShot(400, "The request was not valid JSON.");
   }
+  if (!body || typeof body !== "object") return oneShot(400, "The request was not valid JSON.");
 
   const wantsRecording = recordedOnly() || body.sample === true;
   const norm = wantsRecording ? null : normalizeUrl(body.url);
   if (norm && !norm.ok) return oneShot(400, norm.reason);
-  const user = norm ? await getUser(request) : null;
-  if (norm && !user) return oneShot(401, "Sign in to run a live audit.", "unauthorized");
-  if (user?.status === "suspended") return oneShot(403, "This account is suspended, so it cannot run live audits.", "forbidden");
+  // A cap on this user's requests in flight, from the session alone, before any database work.
+  const sessionId = norm ? await sessionUserId() : null;
+  if (norm && !sessionId) return oneShot(401, "Sign in to run a live audit.", "unauthorized");
+  const release = sessionId ? acquireSlot(sessionId) : null;
+  if (sessionId && !release) return oneShot(429, "You already have audits running. Wait for one to finish, then try again.", "rate_limited");
+  const refuse = (status: number, message: string, code?: ErrorCode) => {
+    release?.();
+    return oneShot(status, message, code);
+  };
+  let user: Awaited<ReturnType<typeof getUser>> = null;
+  try {
+    user = norm ? await getUser(request) : null;
+  } catch (err) {
+    release?.();
+    throw err;
+  }
+  if (norm && !user) return refuse(401, "Sign in to run a live audit.", "unauthorized");
+  if (user?.status === "suspended") return refuse(403, "This account is suspended, so it cannot run live audits.", "forbidden");
   const profile = !norm || body.profile === undefined ? defaultProfile() : parseProfile(body.profile);
-  if (!profile) return oneShot(400, "Choose a known model for the rooms and for the judge.");
+  if (!profile) return refuse(400, "Choose a known model for the rooms and for the judge.");
 
   const encoder = new TextEncoder();
   const abort = new AbortController();
@@ -81,6 +99,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const untrack = trackRun(abort);
       const emit = (e: StreamEvent) => {
         try {
           controller.enqueue(encoder.encode(line(e)));
@@ -137,9 +156,16 @@ export async function POST(request: Request): Promise<Response> {
         });
         if (!quota.ok) {
           const r = quota.refusal;
-          if (r.reason === "audits") {
+          if (r.reason === "audits" || r.reason === "store") {
+            // store: the ledger failed, so the audit cannot be counted; it does not run uncounted.
             emit({ type: "error", t: 0, code: "rate_limited", message: `${refusalText(r)} Here is a recorded run of an example site instead.`, fatal: false });
-            await replayRecorded(emit, abort.signal, "Daily live-audit limit reached. This is a recorded run of an example site, not your URL.");
+            await replayRecorded(
+              emit,
+              abort.signal,
+              r.reason === "audits"
+                ? "Daily live-audit limit reached. This is a recorded run of an example site, not your URL."
+                : "Usage limits cannot be checked right now. This is a recorded run of an example site, not your URL.",
+            );
           } else {
             const code: ErrorCode = r.reason === "suspended" ? "forbidden" : "model_unavailable";
             emit({ type: "error", t: 0, code, message: `${refusalText(r)} Choose another model, or try the recorded example.`, fatal: true });
@@ -175,7 +201,8 @@ export async function POST(request: Request): Promise<Response> {
           // Settle even when the visitor left mid-run: what was spent is spent. close() stops any
           // call still queued and counts the ones in flight at their worst case.
           llm.close();
-          await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]) });
+          // An unreachable site audited nothing, so it does not use up one of the day's audits.
+          await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
         }
         const run = events[0];
         const finished = events.at(-1)?.type === "done";
@@ -186,6 +213,8 @@ export async function POST(request: Request): Promise<Response> {
         console.error(`[audit] ${(err as Error)?.name ?? "error"}`);
         emit({ type: "error", t: 0, code: "internal", message: "Something went wrong while running the audit.", fatal: true });
       } finally {
+        untrack();
+        release?.();
         try {
           controller.close();
         } catch {

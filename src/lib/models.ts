@@ -264,6 +264,9 @@ export function isConfigId(v: unknown): v is ConfigId {
   return typeof v === "string" && (CONFIG_IDS as readonly string[]).includes(v);
 }
 
+// The key of a set of configs (an audit of one, a comparison of several): the ids in CONFIGS order, joined by "+".
+export const planKey = (ids: readonly ConfigId[]): string => CONFIGS.filter((c) => ids.includes(c.id)).map((c) => c.id).join("+");
+
 export function configProfile(id: ConfigId): ModelProfile {
   return CONFIGS.find((c) => c.id === id)!.profile;
 }

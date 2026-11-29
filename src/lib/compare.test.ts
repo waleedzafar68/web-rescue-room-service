@@ -252,6 +252,16 @@ describe("runComparison", () => {
     }
   });
 
+  it("records a comparison of an unreachable site as failed, and does not count it as audits", async () => {
+    const c = setup(["deepseek-flash", "deepseek-v4-pro"], "compare-user-unreachable");
+    const deps = { buildPage: async () => ({ ok: false as const, reason: "fetch_failed" as const, message: "The site did not answer." }) };
+    const result = await runComparison({ url: "https://typo.invalid/", entries: [modelConfig("deepseek-flash"), modelConfig("deepseek-v4-pro")], userId: "compare-user-unreachable", signal: new AbortController().signal, emit: (e) => c.events.push(e), db: t.db, deps: { ...deps, rooms: [], critic, chair } });
+    expect(result.ok).toBe(true);
+    expect(c.events.filter((e) => e.type === "error" && e.fatal).map((e) => e.entry)).toEqual(["deepseek-flash", "deepseek-v4-pro"]);
+    const [row] = await t.db`select status, error_code, units from runs where user_id = 'compare-user-unreachable'`;
+    expect(row).toEqual({ status: "failed", error_code: "unreachable", units: 0 });
+  });
+
   it("refuses when a model has no key, instead of comparing code-only runs", async () => {
     delete process.env.DEEPSEEK_API_KEY;
     const { run, events } = setup(["deepseek-flash", "claude-sonnet-5-5"], "compare-user-3");

@@ -113,6 +113,26 @@ describe("requireAdmin", () => {
     });
   });
 
+  it("logs one denial for a burst of concurrent requests, also from two instances", async () => {
+    vi.stubEnv("DEV_AUTH_USER", "");
+    vi.stubEnv("ADMIN_USER_IDS", "user_admin");
+    const deps = { db: t.db, directory: directory([]), clerkUserId: async () => "user_burst" };
+    vi.resetModules();
+    const other = await import("./auth"); // a second instance: its own in-memory map, the same database
+    await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? requireAdmin : other.requireAdmin)(req(), deps)));
+    expect((await denials()).filter((r) => r.actor_id === "user_burst")).toHaveLength(1);
+  });
+
+  it("hashes the visitor's address behind Cloudflare, and ignores CF-Connecting-IP from anyone else", () => {
+    const hash = (h: Record<string, string>) => actorFor("user", "u", new Headers(h)).ipHash;
+    const viaCf = (visitor: string) => hash({ "x-real-ip": "172.64.10.20", "cf-connecting-ip": visitor });
+    expect(viaCf("203.0.113.7")).toBe(hash({ "x-real-ip": "203.0.113.7" }));
+    expect(viaCf("203.0.113.7")).not.toBe(viaCf("198.51.100.9"));
+    expect(hash({ "x-real-ip": "2606:4700::1", "cf-connecting-ip": "203.0.113.7" })).toBe(hash({ "x-real-ip": "203.0.113.7" }));
+    // Straight to the host's own address, a client's CF-Connecting-IP is not believed.
+    expect(hash({ "x-real-ip": "198.51.100.9", "cf-connecting-ip": "203.0.113.7" })).toBe(hash({ "x-real-ip": "198.51.100.9" }));
+  });
+
   it("answers 401 to a signed-out request without writing a row", async () => {
     vi.stubEnv("DEV_AUTH_USER", "");
     const before = (await denials()).length;
