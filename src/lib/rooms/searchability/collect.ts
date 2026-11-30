@@ -629,7 +629,8 @@ async function sitemapSample(ctx: PageContext, locs: string[], alsoThisPage: str
   for (const l of locs) {
     try {
       const u = new URL(l);
-      (u.hostname.toLowerCase() !== page.hostname.toLowerCase() || (page.protocol === "https:" && u.protocol === "http:") ? mismatched : own).push(l);
+      // The www or apex twin is the same site: host_duplicate and the canonical checks own that split.
+      (stripWww(u.hostname) !== stripWww(page.hostname) || (page.protocol === "https:" && u.protocol === "http:") ? mismatched : own).push(l);
     } catch {
       /* not an address: parseSitemap keeps whatever <loc> held */
     }

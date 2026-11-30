@@ -292,6 +292,25 @@ describe("collectSearchability", () => {
     expect(await listed("https://dental.example/prices?id=5", "https://dental.example/prices?id=2")).toBe(false);
   });
 
+  it("does not call the apex twin of a www page another host in the sitemap, but does flag http and other sites", async () => {
+    const mismatched = async (loc: string) =>
+      factMap(
+        await collectSearchability(
+          fakePageContext({
+            url: "https://www.dental.example/",
+            html,
+            files: {
+              "https://www.dental.example/robots.txt": { body: "User-agent: *\nAllow: /\nSitemap: https://dental.example/sitemap.xml" },
+              "https://dental.example/sitemap.xml": { body: `<urlset><url><loc>${loc}</loc></url></urlset>` },
+            },
+          }),
+        ),
+      )["sitemap.mismatched_locs"]?.value;
+    expect(await mismatched("https://dental.example/prices")).toBe(0);
+    expect(await mismatched("http://dental.example/prices")).toBe(1);
+    expect(await mismatched("https://other.example/prices")).toBe(1);
+  });
+
   it("reads an index's sitemaps until the page is found, and calls it unlisted only when every one was read", async () => {
     const index = "<sitemapindex><sitemap><loc>https://dental.example/posts.xml</loc></sitemap><sitemap><loc>https://dental.example/pages.xml</loc></sitemap></sitemapindex>";
     const at = async (loc: string) =>
