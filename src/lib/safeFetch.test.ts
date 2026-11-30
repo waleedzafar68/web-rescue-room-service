@@ -116,6 +116,12 @@ describe("assertFetchableUrl", () => {
     } finally {
       delete process.env.VERCEL_URL;
     }
+    process.env.RAILWAY_PUBLIC_DOMAIN = "wrr-service-production.up.railway.app";
+    try {
+      expect(() => assertFetchableUrl("https://wrr-service-production.up.railway.app/api/me")).toThrow(SafeFetchError);
+    } finally {
+      delete process.env.RAILWAY_PUBLIC_DOMAIN;
+    }
   });
 });
 

@@ -91,7 +91,7 @@ export function isBlockedAddress(ip: string): boolean {
 }
 
 function ownHosts(): string[] {
-  return [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]
+  return [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.RAILWAY_PUBLIC_DOMAIN]
     .filter((h): h is string => !!h)
     .map((h) => h.replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase());
 }
