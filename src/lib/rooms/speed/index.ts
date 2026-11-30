@@ -648,7 +648,7 @@ export const room: Room = {
   id: "speed",
 
   async collect(ctx) {
-    const facts = htmlFacts(ctx);
+    const facts = htmlFacts(await (ctx.rendered ?? ctx)); // Google's lab test runs meanwhile
     const psi = await ctx.psi;
     facts.push({
       id: "psi.status",

@@ -568,6 +568,10 @@ export interface PageContext {
   renderedHtml?: string;
   // How that render went.
   render?: RenderOutcome;
+  // Searchability, Shield and Speed get this instead of waiting for the render: this context once the
+  // render settled, with renderedHtml and render set. They await it (`await (ctx.rendered ?? ctx)`)
+  // only where they read the rendered page, so their server-side fetches start at once.
+  rendered?: Promise<PageContext>;
   // True when the HTML hit the size cap and was cut.
   htmlTruncated: boolean;
   // Null for an http:// final URL.

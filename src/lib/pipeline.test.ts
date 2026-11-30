@@ -199,7 +199,8 @@ describe("runAudit", () => {
       for (const id of AUDIT_IDS) {
         const visitor = RENDERED_ROOMS.has(id);
         // Searchability, Shield and Speed read it for some checks and label those facts themselves.
-        expect(seen.get(id)?.renderedHtml, id).toBe(RENDERED_HTML);
+        const c = seen.get(id)!;
+        expect((await (c.rendered ?? c)).renderedHtml, id).toBe(RENDERED_HTML);
         expect(facts[id], id).toMatchObject(
           visitor ? { source: "rendered", label: "Words of text in the rendered page" } : { source: "html", label: "Words of text in the server HTML" },
         );
@@ -212,6 +213,27 @@ describe("runAudit", () => {
             : ["Not enough text to judge: the server HTML shows 3 words before JavaScript runs."],
         );
       }
+    });
+
+    it("starts Searchability, Shield and Speed before the render settles, so their server-side fetches do not wait", async () => {
+      const started: AuditRoomId[] = [];
+      const rooms: Room[] = AUDIT_IDS.map((id) => ({
+        id,
+        collect: async (ctx) => {
+          started.push(id);
+          await (ctx.rendered ?? ctx);
+          return [];
+        },
+        interpret: async () => result(id),
+      }));
+      let release: ((r: Rendered) => void) | undefined;
+      const pending = collect(rooms, { render: () => new Promise<Rendered>((r) => (release = r)), roomPhaseMs: 2_000 });
+      await vi.waitFor(() => expect(release).toBeDefined());
+      await new Promise((r) => setTimeout(r, 20));
+      expect([...started].sort()).toEqual(["searchability", "shield", "speed"]);
+      release!({ outcome: { status: "rendered", ms: 1 }, html: RENDERED_HTML });
+      await pending;
+      expect(started).toHaveLength(AUDIT_IDS.length);
     });
 
     it("keeps the not-enough-text path and adds the reason when a needed render failed", async () => {

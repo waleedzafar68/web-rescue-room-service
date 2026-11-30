@@ -232,18 +232,32 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
   facts.push({ id: "hdr.server_banner", value: banners, source: "headers", label: "Server and framework headers", ...(banners.length ? { evidence: cut(banners.join("; ")) } : {}) });
   facts.push({ id: "hdr.cdn", value: detectTerminators(h), source: "headers", label: "Edge network in front of the site (from response headers)" });
 
+  // The server-side checks start before the render is awaited. Caught here so a failure while waiting
+  // is not an unhandled rejection; it is still thrown at the await below.
+  const offline = RESERVED_TLD.test(final.hostname);
+  const network = Promise.all([
+    redirectFacts(ctx),
+    hstsPreload(final.hostname, offline, ctx.signal),
+    offline ? Promise.resolve<Fact[]>([{ id: "dns.domain", value: baseHost(final.hostname), source: "derived" }]) : dnsFacts(final.hostname, ctx.signal),
+    securityTxtFact(ctx),
+  ]);
+  network.catch(() => undefined);
+  const { renderedHtml } = await (ctx.rendered ?? ctx);
+
   // On an empty app shell the rendered page is read too: scripts injected at runtime are real exposure.
-  const shown = ctx.renderedHtml === undefined ? null : load(ctx.renderedHtml);
-  const tags = (doc: CheerioAPI) => doc("script[src]").toArray().map((el) => ({ raw: (doc(el).attr("src") ?? "").trim(), integrity: doc(el).attr("integrity") }));
-  const serverTags = tags($);
+  const shown = renderedHtml === undefined ? null : load(renderedHtml);
+  const tags = (doc: CheerioAPI, runtime: boolean) => doc("script[src]").toArray().map((el) => ({ raw: (doc(el).attr("src") ?? "").trim(), integrity: doc(el).attr("integrity"), runtime }));
+  const serverTags = tags($, false);
   const inServer = new Set(serverTags.map((t) => t.raw));
   // The server's tags stay in the rendered page: only the ones scripts added are counted from it.
-  const scriptTags = [...serverTags, ...(shown ? tags(shown).filter((t) => !inServer.has(t.raw)) : [])];
+  const scriptTags = [...serverTags, ...(shown ? tags(shown, true).filter((t) => !inServer.has(t.raw)) : [])];
 
   // Scripts and subresource integrity, from the raw src attributes (protocol-relative matters).
   const scripts: ScriptSummary = { total: 0, external: 0, external_with_sri: 0, insecure: 0, with_sri: 0 };
   let insecureExample: string | null = null;
-  scriptTags.forEach(({ raw, integrity }) => {
+  // Third-party scripts only the rendered page has: often a tag manager's, which the owner changes in that tool.
+  const runtimeHosts = new Set<string>();
+  scriptTags.forEach(({ raw, integrity, runtime }) => {
     let u: URL;
     try {
       u = new URL(raw, ctx.finalUrl);
@@ -257,6 +271,7 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
     if (!firstParty(u.hostname.toLowerCase(), base)) {
       scripts.external++;
       if (sri) scripts.external_with_sri++;
+      if (runtime) runtimeHosts.add(u.hostname);
       if (u.protocol === "http:" || (raw.startsWith("//") && !https)) {
         scripts.insecure++;
         insecureExample ??= raw;
@@ -268,12 +283,18 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
     value: { ...scripts },
     source: shown ? "rendered" : "html",
     label: `Script tags, third-party scripts and integrity hashes${shown ? " (server HTML and rendered page)" : ""}`,
-    ...(insecureExample ? { evidence: cut(`<script src="${insecureExample}">`) } : {}),
+    ...(insecureExample || runtimeHosts.size
+      ? {
+          evidence: cut(
+            [insecureExample && `<script src="${insecureExample}">`, runtimeHosts.size && `added at runtime by other scripts: ${[...runtimeHosts].join(", ")}`].filter(Boolean).join("; "),
+          ),
+        }
+      : {}),
   });
 
   // Mixed content: http:// resources on an https page.
   if (https) {
-    const seen = shown ? extractResources(ctx.renderedHtml!, ctx.finalUrl) : null;
+    const seen = renderedHtml === undefined ? null : extractResources(renderedHtml, ctx.finalUrl);
     const all = (k: "scripts" | "stylesheets" | "images" | "icons") => [...new Set([...ctx.resources[k], ...(seen?.[k] ?? [])])];
     const active = [...all("scripts"), ...all("stylesheets")].filter((u) => u.startsWith("http:"));
     const passive = [...all("images"), ...all("icons")].filter((u) => u.startsWith("http:"));
@@ -305,14 +326,7 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
     );
   }
 
-  const offline = RESERVED_TLD.test(final.hostname);
-  const [redirect, preload, dns, securityTxt, secrets] = await Promise.all([
-    redirectFacts(ctx),
-    hstsPreload(final.hostname, offline, ctx.signal),
-    offline ? Promise.resolve<Fact[]>([{ id: "dns.domain", value: baseHost(final.hostname), source: "derived" }]) : dnsFacts(final.hostname, ctx.signal),
-    securityTxtFact(ctx),
-    secretFacts(ctx, base),
-  ]);
+  const [[redirect, preload, dns, securityTxt], secrets] = await Promise.all([network, secretFacts(ctx, base, renderedHtml)]);
   if (offline) for (const id of ["dns.spf", "dns.dmarc", "dns.caa", "dns.dnssec"]) dns.push({ id, value: "untested", source: "dns" });
   return [...facts, redirect, preload, ...dns, securityTxt, ...secrets];
 }
@@ -343,7 +357,8 @@ async function securityTxtFact(ctx: PageContext): Promise<Fact> {
   };
 }
 
-async function secretFacts(ctx: PageContext, base: string): Promise<Fact[]> {
+// renderedHtml: an empty app shell's rendered page, whose inline scripts and markup are scanned too; nothing more is fetched.
+async function secretFacts(ctx: PageContext, base: string, renderedHtml: string | undefined): Promise<Fact[]> {
   const exposed = new Set<string>();
   const publicKeys = new Set<string>();
   const add = (t: string) => {
@@ -352,7 +367,6 @@ async function secretFacts(ctx: PageContext, base: string): Promise<Fact[]> {
     s.publicKeys.forEach((x) => publicKeys.add(x));
   };
   add(ctx.html);
-  if (ctx.renderedHtml !== undefined) add(ctx.renderedHtml); // inline scripts and markup added at runtime; nothing more is fetched
   // The scripts the page itself loads, the site's own first (sites often serve their bundles from a
   // separate asset domain), up to 15 so other rooms keep some of the run's 20 script fetches.
   const isOwn = (u: string) => firstParty(new URL(u).hostname.toLowerCase(), base);
@@ -371,8 +385,17 @@ async function secretFacts(ctx: PageContext, base: string): Promise<Fact[]> {
     } else if (!o.ok && o.error === "cap_reached") capped++;
     else failed++;
   }
+  const beforeRender = new Set(exposed);
+  if (renderedHtml !== undefined) add(renderedHtml);
+  const renderedOnly = [...exposed].filter((x) => !beforeRender.has(x));
   return [
-    { id: "sec.exposed_secret_types", value: [...exposed], source: "script", label: "Secret key types found in the page or its scripts (values never shown)" },
+    {
+      id: "sec.exposed_secret_types",
+      value: [...exposed],
+      source: renderedOnly.length ? "rendered" : "script",
+      label: "Secret key types found in the page or its scripts (values never shown)",
+      ...(renderedOnly.length ? { evidence: `Found only in the page after its JavaScript ran: ${renderedOnly.join(", ")}` } : {}),
+    },
     { id: "sec.public_key_types", value: [...publicKeys], source: "script", label: "Public-by-design key types found" },
     {
       id: "sec.secret_scan",

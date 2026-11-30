@@ -287,15 +287,18 @@ describe("shield on an empty app shell that was rendered", () => {
     const f = factMap(facts);
     expect(f["hdr.scripts"]).toMatchObject({ source: "rendered", value: { total: 2, external: 1, insecure: 1 } }); // /app.js counted once
     expect(f["hdr.mixed_content"]).toMatchObject({ source: "rendered", value: { active: 1, passive: 1 } });
-    expect(f["sec.exposed_secret_types"].value).toEqual(["Stripe secret key"]);
+    expect(f["sec.exposed_secret_types"]).toMatchObject({ value: ["Stripe secret key"], source: "rendered", evidence: "Found only in the page after its JavaScript ran: Stripe secret key" });
+    expect(f["hdr.scripts"].evidence).toContain("added at runtime by other scripts: ads.example.net");
     const result = await room.interpret({ facts, siteType: OTHER_SITE }, undefined);
     expect(result.findings.map((x) => x.id)).toEqual(expect.arrayContaining(["shield.sri_missing", "shield.mixed_content", "shield.exposed_secrets"]));
+    expect(result.findings.find((x) => x.id === "shield.sri_missing")?.recommendation).toMatch(/added at runtime by other scripts, such as a tag manager: change those in that tool/);
     expect(result.notes.at(-1)).toMatch(/^The server sent an empty app shell, so the script, integrity, mixed-content and exposed-key checks/);
   });
 
   it("reads only the server HTML when there was no render", async () => {
     const { f, result } = await run({ html: shell, headers: STRONG_HEADERS });
     expect(f["hdr.scripts"]).toMatchObject({ source: "html", value: { total: 1, external: 0 } });
+    expect(f["sec.exposed_secret_types"].source).toBe("script");
     expect(result.notes.some((n) => n.includes("app shell"))).toBe(false);
   });
 });

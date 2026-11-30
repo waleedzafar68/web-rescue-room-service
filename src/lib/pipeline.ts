@@ -219,7 +219,8 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
       return;
     }
     const ctx = page.ctx;
-    // One render per run, only for an empty app shell. Every room waits for it; it settles at once when no render is needed.
+    // One render per run, only for an empty app shell. Rooms in RENDERED_ROOMS wait for it; the rest get it as
+    // ctx.rendered and await it only where they read the rendered page. It settles at once when no render is needed.
     const rendering = d.render(ctx).catch((): Rendered => ({ outcome: { status: "failed", reason: "the browser failed", ms: 0 } }));
     const visitorCtx = rendering.then((r): PageContext => ({ ...ctx, render: r.outcome, ...(r.outcome.status === "rendered" && r.html !== undefined ? { renderedHtml: r.html } : {}) }));
 
@@ -304,7 +305,7 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
         room.id,
         (async () => {
           try {
-            const roomCtx = await visitorCtx;
+            const roomCtx = RENDERED_ROOMS.has(room.id) ? await visitorCtx : { ...ctx, rendered: visitorCtx };
             const raw = await room.collect(roomCtx);
             const facts = acceptFacts(room.id, RENDERED_ROOMS.has(room.id) && roomCtx.renderedHtml !== undefined ? asRendered(raw) : raw);
             send({ type: "facts", room: room.id, facts });

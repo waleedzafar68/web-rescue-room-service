@@ -364,9 +364,12 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       effort: "half-day",
       impact: sri.modifier <= -20 ? "high" : "low",
       recommendation:
-        sri.modifier <= -20
+        (sri.modifier <= -20
           ? "Load every third-party script over https://, and add integrity hashes to the ones with fixed versions."
-          : "Add integrity=\"sha384-…\" and crossorigin=\"anonymous\" to third-party scripts with fixed versions; self-host the rest.",
+          : "Add integrity=\"sha384-…\" and crossorigin=\"anonymous\" to third-party scripts with fixed versions; self-host the rest.") +
+        (byId.get("hdr.scripts")?.source === "rendered"
+          ? " Some of these scripts are added at runtime by other scripts, such as a tag manager: change those in that tool, not in your code."
+          : ""),
       factIds: ["hdr.scripts"],
       evidence: ev("hdr.scripts"),
       learnMoreUrl: `${MDN}SRI`,

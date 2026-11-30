@@ -102,7 +102,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   // An empty app shell that was rendered: body facts come from the rendered page, head tags from the server HTML.
   const renderedPage = byId.get("seo.h1_count")?.source === "rendered";
   // A head tag group missing from the server HTML that JavaScript adds is reported once, as added by JavaScript.
-  const jsAdded = (tag: string) => list("seo.client_rendered_tags").includes(tag);
+  const jsAdded = (tag: string) => list("seo.js_added_tags").includes(tag);
 
   const findings: Finding[] = [];
   const checks: Check[] = [];
@@ -121,10 +121,14 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const robotsStatus = v("robots.status");
     const robots5xx = typeof robotsStatus === "number" && (robotsStatus >= 500 || robotsStatus === 429);
     if (v("seo.noindex") === true) {
+      // Only the rendered page has it: Google applies a noindex that JavaScript adds once it renders the page.
+      const byScript = byId.get("seo.robots_meta")?.source === "rendered";
       findings.push(finding({
         slug: "noindex", severity: "critical", target: "robots_meta", action: "remove", impact: "high",
-        title: "The page tells search engines not to list it",
-        recommendation: "Remove 'noindex' from the robots meta tag or X-Robots-Tag header, unless this page is meant to stay out of search.",
+        title: byScript ? "JavaScript adds a noindex rule, so Google drops this page after rendering it" : "The page tells search engines not to list it",
+        recommendation: byScript
+          ? "Remove the script code that adds 'noindex' to the robots meta tag, unless this page is meant to stay out of search."
+          : "Remove 'noindex' from the robots meta tag or X-Robots-Tag header, unless this page is meant to stay out of search.",
         factIds: ids("seo.noindex", "seo.robots_meta", "seo.x_robots_tag"), evidence: [ev("seo.robots_meta") ?? "", ev("seo.x_robots_tag") ?? ""], learnMoreUrl: LEARN.noindex,
       }));
     }
@@ -215,13 +219,15 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         factIds: renderedPage ? ids("seo.app_shell") : ids("seo.client_rendered_tags", "seo.app_shell", "seo.word_count"), learnMoreUrl: LEARN.js,
       }));
     }
-    if (renderedPage && clientOnly.length) {
-      const many = clientOnly.length > 1 || clientOnly[0].endsWith("s");
+    // Lighthouse's tags and the ones the render found; seo.client_rendered_tags alone sets client_rendered's confidence.
+    const added = [...new Set([...clientOnly, ...list("seo.js_added_tags")])];
+    if (renderedPage && added.length) {
+      const many = added.length > 1 || added[0].endsWith("s");
       findings.push(finding({
         slug: "added_by_javascript", severity: "medium", target: "client_rendering", action: "add", impact: "medium",
-        title: `The ${clientOnly.length > 1 ? `${clientOnly.slice(0, -1).join(", ")} and ${clientOnly.at(-1)}` : clientOnly[0]} ${many ? "are" : "is"} added by JavaScript: Google can see ${many ? "them" : "it"} after rendering, but AI crawlers and link previews do not`,
+        title: `The ${added.length > 1 ? `${added.slice(0, -1).join(", ")} and ${added.at(-1)}` : added[0]} ${many ? "are" : "is"} added by JavaScript: Google can see ${many ? "them" : "it"} after rendering, but AI crawlers and link previews do not`,
         recommendation: `AI crawlers (GPTBot, ClaudeBot, PerplexityBot) and link previews (WhatsApp, LinkedIn, Slack) read the HTML the server sends and run no JavaScript. Put ${many ? "these tags" : "this tag"} in that HTML, for example in the page template or with prerendering.`,
-        factIds: ids("seo.client_rendered_tags"), learnMoreUrl: LEARN.js,
+        factIds: ids("seo.client_rendered_tags", "seo.js_added_tags"), learnMoreUrl: LEARN.js,
       }));
     }
     if (zeros) {
@@ -240,7 +246,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const title = str("seo.title");
     const len = num("seo.title_length");
-    const clientTitle = list("seo.client_rendered_tags").includes("title");
+    const clientTitle = list("seo.client_rendered_tags").includes(TAG.title) || jsAdded(TAG.title);
     // A builder's default title is as good as none (geo-seo-claude agents/geo-technical.md, MIT).
     const generic = /^(home|untitled)$/i.test(title);
     if (generic) {
@@ -281,7 +287,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const desc = str("seo.meta_description");
     const len = num("seo.meta_description_length");
-    const clientDesc = list("seo.client_rendered_tags").includes("meta description");
+    const clientDesc = list("seo.client_rendered_tags").includes(TAG.description) || jsAdded(TAG.description);
     const repeats = v("seo.description_repeats_title") === true;
     if (!desc && !clientDesc) {
       findings.push(finding({
@@ -513,18 +519,22 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   // 10. Social preview: og:title, og:description, og:image, twitter:card; share image not blocked.
   {
     const og = (v("seo.open_graph") ?? {}) as Record<string, string | null>;
-    const present = [og.title, og.description, og.image, v("seo.twitter_card")].filter(Boolean).length;
+    // Share tags only the rendered page has are reported once, as added by JavaScript; the rest are judged here.
+    const viaJs = list("seo.js_added_share");
+    const judged = Object.entries({ "og:title": og.title, "og:description": og.description, "og:image": og.image, "twitter:card": v("seo.twitter_card") }).filter(([k]) => !viaJs.includes(k));
+    const present = judged.filter(([, x]) => x).length;
+    const lacking = judged.filter(([, x]) => !x).map(([k]) => k);
+    const none = present === 0 && !viaJs.length;
     const fIds = ids("seo.open_graph", "seo.og_image", "seo.twitter_card");
-    if (present < 4 && !jsAdded(TAG.share)) {
-      const lacking = [!og.title && "og:title", !og.description && "og:description", !og.image && "og:image", !v("seo.twitter_card") && "twitter:card"].filter(Boolean);
-      findings.push(finding({ slug: "social_preview", severity: present === 0 || !og.image ? "medium" : "low", target: "social_preview", action: "add", impact: present === 0 ? "medium" : "low",
-        title: present === 0 ? "No share preview tags, so links shared on social media look bare" : `Share preview is missing ${lacking.join(", ")}`,
-        recommendation: present === 0
+    if (lacking.length) {
+      findings.push(finding({ slug: "social_preview", severity: none || lacking.includes("og:image") ? "medium" : "low", target: "social_preview", action: "add", impact: none ? "medium" : "low",
+        title: none ? "No share preview tags, so links shared on social media look bare" : `Share preview is missing ${lacking.join(", ")}`,
+        recommendation: none
           ? "Add Open Graph tags (og:title, og:description, og:image at 1200x630) and twitter:card."
-          : `Add ${lacking.join(", ")}${lacking.includes("og:image") ? " (an image of 1200x630)" : ""}.${present === 3 ? " The other share tags are already there." : ""}`,
+          : `Add ${lacking.join(", ")}${lacking.includes("og:image") ? " (an image of 1200x630)" : ""}.${lacking.length === 1 ? " The other share tags are already there." : ""}`,
         factIds: fIds, learnMoreUrl: LEARN.og }));
     }
-    line("Share preview tags (Open Graph and Twitter)", 6, jsAdded(TAG.share) ? null : present / 4, fIds);
+    line("Share preview tags (Open Graph and Twitter)", 6, judged.length ? present / judged.length : null, fIds);
     if (v("robots.og_image_blocked") === true) {
       findings.push(finding({ slug: "og_image_blocked", severity: "medium", target: "social_preview", impact: "medium",
         title: "robots.txt blocks the share image, so previews show no picture",
@@ -789,7 +799,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const meta = str("seo.charset_meta");
     const header = str("seo.charset_header");
-    if (has("seo.charset_meta") && !meta && !header && !jsAdded(TAG.charset)) {
+    if (has("seo.charset_meta") && !meta && !header) {
       findings.push(finding({ slug: "charset", severity: "medium", target: "html_document", action: "add", impact: "medium",
         title: "The page does not say which character encoding it uses",
         recommendation: "Add <meta charset=\"utf-8\"> as the first tag in the head and send charset=utf-8 in the Content-Type header, so accented letters and quote marks do not turn into garbled symbols in search results.",
@@ -962,7 +972,10 @@ export async function enrichWithLlm(result: RoomResult, facts: Fact[], siteType:
 Answer with {"top":["<finding id>", ...up to 3, most important first],"title_suggestion":"30-60 characters or null","description_suggestion":"120-160 characters or null"}.
 Example: {"top":["searchability.description_missing","searchability.h1_missing"],"title_suggestion":"Family Dental Care in Leeds | Smile Studio","description_suggestion":"Gentle family dentistry in central Leeds: check-ups, hygiene and emergency appointments, with evening slots on weekdays. Book online in two minutes."}`,
     // Page text goes only in <page_evidence>, never in the <facts> block the model treats as established.
-    facts: facts.filter((f) => !["seo.text_excerpt", "seo.title", "seo.meta_description", "seo.h1_texts"].includes(f.id)),
+    // Text read from the rendered page can come from API responses and third-party widgets: it stays out too.
+    facts: facts.filter(
+      (f) => !["seo.text_excerpt", "seo.title", "seo.meta_description", "seo.h1_texts"].includes(f.id) && !(f.source === "rendered" && (typeof f.value === "string" || (typeof f.value === "object" && f.value !== null))),
+    ),
     evidence: page,
     schema: Answer,
     maxTokens: 500,

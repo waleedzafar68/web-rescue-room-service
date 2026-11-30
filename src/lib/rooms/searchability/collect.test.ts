@@ -1,8 +1,8 @@
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { factMap, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
+import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { canonicalStatus, collectSearchability, htmlFacts, parseSitemap, robotsFacts, sampleLinks } from "./collect";
-import { interpretSearchability } from "./interpret";
+import { enrichWithLlm, interpretSearchability } from "./interpret";
 
 const URL_ = "https://dental.example/";
 const page = (head: string, body = "", attrs = 'lang="en"') => `<!doctype html><html ${attrs}><head>${head}</head><body>${body}</body></html>`;
@@ -381,7 +381,8 @@ describe("an empty app shell that was rendered", () => {
     expect(f["seo.image_count"]).toMatchObject({ value: 1, source: "rendered", label: "Images in the rendered page" });
     expect(f["seo.title"]).toMatchObject({ value: null, source: "html" }); // head tags stay the server's
     expect(f["seo.app_shell"].value).toBe(true);
-    expect(f["seo.client_rendered_tags"].value).toEqual(["title"]);
+    expect(f["seo.js_added_tags"].value).toEqual(["title"]);
+    expect(f["seo.client_rendered_tags"]).toBeUndefined(); // Lighthouse's own list; PSI is down here
     expect(f["seo.links_sampled"].value).toBe(1); // /about, from the rendered page
     expect(f["seo.child_page"]).toBeUndefined(); // the inner page is the same shell
     const r = interpretSearchability({ facts, siteType: OTHER_SITE });
@@ -395,6 +396,7 @@ describe("an empty app shell that was rendered", () => {
     expect(r.findings.find((x) => x.id === "searchability.client_rendered")).toMatchObject({
       title: "The page is an empty shell until JavaScript runs, so crawlers may see no content",
       factIds: ["seo.app_shell"],
+      confidence: "likely", // as before: only Lighthouse confirms it
     });
     expect(r.notes.at(-1)).toMatch(/^The server sent an empty app shell, so headings, image alt text/);
   });
@@ -402,7 +404,66 @@ describe("an empty app shell that was rendered", () => {
   it("reads the server HTML alone when the render still shows an empty shell", async () => {
     const f = factMap(await collectSearchability(ctx(shell)));
     expect(f["seo.h1_count"]).toMatchObject({ value: 0, source: "html" });
-    expect(f["seo.client_rendered_tags"]).toBeUndefined();
+    expect(f["seo.js_added_tags"]).toBeUndefined();
+  });
+
+  const bare = '<!doctype html><html><head></head><body><div id="root"></div><script src="/app.js"></script></body></html>';
+  const run = async (headTags: string, htmlAttrs = "") => {
+    const facts = await collectSearchability({
+      ...fakePageContext({ url: URL_, html: bare, headers: { "content-type": "text/html" } }),
+      renderedHtml: `<html${htmlAttrs}><head>${headTags}</head><body><div id="root"><h1>Smile Studio</h1><p>Gentle family dentistry in Leeds.</p><a href="/x">click here</a></div></body></html>`,
+      render: { status: "rendered" as const, ms: 1000 },
+    });
+    return { facts, f: factMap(facts), r: interpretSearchability({ facts, siteType: OTHER_SITE }) };
+  };
+  const lineOf = (r: { working: { lines: { check: string; result: string }[] } | null }, check: string) => r.working!.lines.find((l) => l.check.startsWith(check));
+
+  it("reports the canonical, share, viewport and language tags JavaScript adds once, not as missing", async () => {
+    const { r } = await run(
+      '<link rel="canonical" href="https://dental.example/"><meta property="og:title" content="Smile"><meta property="og:description" content="Dentists"><meta property="og:image" content="https://dental.example/s.png"><meta name="twitter:card" content="summary"><meta name="viewport" content="width=device-width">',
+      ' lang="en"',
+    );
+    const ids = r.findings.map((x) => x.id);
+    for (const id of ["canonical_missing", "social_preview", "viewport_missing", "lang_missing"]) expect(ids).not.toContain(`searchability.${id}`);
+    expect(r.findings.filter((x) => x.id === "searchability.added_by_javascript").map((x) => x.title)).toEqual([
+      "The canonical tag, viewport tag, page language and share preview tags are added by JavaScript: Google can see them after rendering, but AI crawlers and link previews do not",
+    ]);
+    for (const check of ["Canonical tag points", "Share preview tags", "Mobile viewport tag", "Page language declared"]) expect(lineOf(r, check)?.result, check).toBe("not-measured");
+  });
+
+  it("still reports the share tags missing from both versions when JavaScript adds only some", async () => {
+    const { f, r } = await run('<meta property="og:title" content="Smile">');
+    expect(f["seo.js_added_share"].value).toEqual(["og:title"]);
+    expect(r.findings.find((x) => x.id === "searchability.social_preview")).toMatchObject({ title: "Share preview is missing og:description, og:image, twitter:card", severity: "medium" });
+    expect(lineOf(r, "Share preview tags")).toMatchObject({ result: "fail", outOf: 6 });
+  });
+
+  it("treats a noindex JavaScript adds as Google's rule, and ignores an index, follow it adds", async () => {
+    const noindex = await run('<meta name="robots" content="noindex">');
+    expect(noindex.f["seo.noindex"].value).toBe(true);
+    const ids = noindex.r.findings.map((x) => x.id);
+    expect(noindex.r.findings.find((x) => x.id === "searchability.noindex")?.title).toBe("JavaScript adds a noindex rule, so Google drops this page after rendering it");
+    expect(ids).not.toContain("searchability.indexable");
+    const index = await run('<meta name="robots" content="index, follow">');
+    expect(index.f["seo.robots_meta"]).toMatchObject({ value: null, source: "html" });
+    expect(index.r.findings.map((x) => x.id)).toContain("searchability.indexable");
+    for (const r of [noindex.r, index.r]) expect(r.findings.filter((x) => /added by JavaScript/.test(x.title)).map((x) => x.title).join()).not.toMatch(/robots/);
+  });
+
+  it("keeps the charset finding when only JavaScript adds a charset tag, which comes too late to matter", async () => {
+    const { r } = await run('<meta charset="utf-8">');
+    expect(r.findings.map((x) => x.id)).toContain("searchability.charset");
+    expect(r.findings.some((x) => /encoding/.test(x.title) && /added by JavaScript/.test(x.title))).toBe(false);
+  });
+
+  it("keeps text read from the rendered page out of the AI's facts block", async () => {
+    const { facts, f, r } = await run("");
+    expect(f["seo.vague_link_texts"].source).toBe("rendered");
+    const llm = fakeLlm(() => ({ top: [], title_suggestion: null, description_suggestion: null }));
+    await enrichWithLlm(r, facts, OTHER_SITE, llm);
+    const sent = (llm.calls[0].facts ?? []).map((x) => x.id);
+    expect(sent).not.toContain("seo.vague_link_texts");
+    expect(sent).toContain("seo.h1_count"); // numbers stay
   });
 
   it("leaves a server-rendered page exactly as before", async () => {
