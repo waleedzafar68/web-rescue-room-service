@@ -119,6 +119,14 @@ export const room: Room = {
     // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
     const empty = emptyStateLine(extracted.pageText);
     facts.push(fact("rel.empty_state", empty, "A line of the server HTML that reads as an empty list (\"0 results\", \"Loading\")", "html", empty ?? undefined));
+    // The excerpt drops menus and link lists, so their labels go to the model separately.
+    const labels: string[] = [];
+    for (const el of $("a[href], button").toArray()) {
+      if (labels.length >= 40) break;
+      const t = clean(blockText(el));
+      if (t && t.length <= 60 && !labels.includes(t)) labels.push(t);
+    }
+    facts.push(fact("rel.link_labels", labels, "Links and buttons on the page (first 40)"));
 
     const measurable = words >= 30;
     if (measurable) {
@@ -186,11 +194,13 @@ export const room: Room = {
     const h1 = (val("rel.h1") as string | null) ?? null;
     const description = (val("rel.meta_description") as string | null) ?? null;
     const excerpt = String(val("rel.page_excerpt") ?? "");
-    const pageText = [title, h1 ?? "", description ?? "", excerpt].join("\n");
     const subline = (val("rel.subline") as string | null) ?? null;
     const headings = Array.isArray(val("rel.headings")) ? (val("rel.headings") as string[]) : [];
+    const labels = Array.isArray(val("rel.link_labels")) ? (val("rel.link_labels") as string[]) : [];
     // What a visitor sees: never the title or the description, which are not shown on the page.
     const visible = [h1, subline, ...headings, excerpt].filter(Boolean).join("\n");
+    // Every text the prompt supplied, so a quote copied from any of it is on the page.
+    const pageText = [title, description ?? "", visible].join("\n");
     // The largest image Google's browser showed is not in the server HTML. With a line that reads as
     // an empty list as well, the text is incomplete too, and the page is not judged from it;
     // otherwise it is judged as sent, with a note.
@@ -322,12 +332,15 @@ export const room: Room = {
     let confirmed = false; // the model found both who it is for (in the headline) and the offer
 
     if (llm && !thin) {
-      const r = await askLlm(llm, facts, evidenceBlock({ title, description, h1, subline, excerpt }), siteType);
+      const r = await askLlm(llm, facts, evidenceBlock({ title, description, h1, subline, excerpt, labels }), siteType);
       if (r.ok) {
         const okQuote = (a: { verdict: Answer; quote: string }) =>
           a.quote ? isVerbatim(a.quote, pageText) && !ADDRESSES_AGENTS.test(a.quote) : a.verdict === "no";
+        // Every purpose verdict, "no" included, needs a quote.
+        const purposeQuoted = !!r.data.purpose.quote && okQuote(r.data.purpose);
         // A "yes" rests on words the visitor sees, never the title or the search description alone.
-        if (okQuote(r.data.purpose) && (r.data.purpose.verdict !== "yes" || isVerbatim(r.data.purpose.quote, visible))) {
+        const purposeSeen = r.data.purpose.verdict !== "yes" || isVerbatim(r.data.purpose.quote, visible);
+        if (purposeQuoted && purposeSeen) {
           purpose = r.data.purpose.verdict;
           purposeQuote = r.data.purpose.quote;
         }
@@ -365,7 +378,12 @@ export const room: Room = {
           confirmed = fv.audience?.where === "headline" && !!q && isVerbatim(q, top) && fv.offer?.verdict === "clear" && kept.length > 0;
         }
         usedLlm = purpose !== null || intentBy === "llm" || !!audienceQuote || offerQuotes.length > 0 || confirmed;
-        if (!usedLlm) llmDetail = "The AI answer quoted text that is not on the page, so it was set aside.";
+        if (!usedLlm)
+          llmDetail = r.data.purpose.quote && !okQuote(r.data.purpose)
+            ? "The AI quoted words about the page's purpose that are not on the page, so its answer was set aside."
+            : purposeQuoted && !purposeSeen
+              ? "The AI's proof that the page fits came from the title or search description, which visitors do not see, so its answer was set aside."
+              : "The AI answer quoted text that is not on the page, so it was set aside.";
       } else llmDetail = r.detail;
     }
 
@@ -377,7 +395,7 @@ export const room: Room = {
         kind: "issue",
         title: promised === "pricing" ? "The title mentions prices, but the page shows none" : "The page does not fully deliver what its title promises",
         severity: intent === "no" ? "medium" : "low",
-        confidence: "likely",
+        confidence: intentBy === "llm" ? "hypothesis" : "likely",
         factIds: intentFacts,
         target: "page_intent",
         action: "add",
@@ -387,21 +405,26 @@ export const room: Room = {
         evidence: quotes(intentQuote),
       });
     }
-    if (purpose === "no" || purpose === "partly")
+    const firstVisitGaps = Number(!!audienceQuote) + Number(offerQuotes.length > 0);
+    // A "partly" beside a first-visit finding would be a second row for the same charge.
+    if (purpose === "no" || (purpose === "partly" && !firstVisitGaps)) {
+      const backed = consistency === "no" || consistency === "partly";
+      const fix = purposeFix || "Say in the headline and first paragraph what the site offers and who it is for.";
       add({
         id: "relevance.purpose_mismatch",
         kind: "issue",
         title: "The page's message does not clearly match what this kind of site is for",
-        severity: purpose === "no" ? "high" : "medium",
-        confidence: "likely",
+        severity: purpose === "no" && backed ? "high" : "medium",
+        confidence: backed ? "likely" : "hypothesis",
         factIds: ["rel.page_excerpt", "rel.title", "rel.h1", "rel.top_body_terms"],
         target: "page_purpose",
         action: "change",
         effort: "half-day",
         impact: "high",
-        recommendation: purposeFix || "Say in the headline and first paragraph what the site offers and who it is for.",
+        recommendation: backed ? fix : `${fix} This is an untested model judgement of the wording.`,
         evidence: quotes(purposeQuote),
       });
+    }
     if (audienceQuote)
       add({
         id: "relevance.audience_below_headline",
@@ -415,7 +438,7 @@ export const room: Room = {
         action: "add",
         effort: "hours",
         impact: "high",
-        recommendation: `Your headline reads "${h1}". The first words that name your customer, "${audienceQuote}", come further down the page. Say who it is for in the headline or the line right under it, for example "${h1} for [who it is for]". This is an untested model judgement of the wording.`,
+        recommendation: `Your headline reads "${h1}". The first words that name your customer, "${audienceQuote}", come after the headline and the line under it. Say who it is for in the headline or the line right under it, for example "${h1} for [who it is for]". This is an untested model judgement of the wording.`,
         evidence: quotes(h1 ?? "", audienceQuote),
       });
     if (offerQuotes.length)
@@ -433,7 +456,6 @@ export const room: Room = {
         recommendation: `Near the top the page says "${offerQuotes[0]}"${offerQuotes[1] ? ` and "${offerQuotes[1]}"` : ""}, which names more than one kind of offer, and no sentence there says which one a customer gets. Add one line near the top that says what they buy: software they use themselves, a service you carry out for them, or both and how they fit together. This is an untested model judgement of the wording.`,
         evidence: quotes(...offerQuotes),
       });
-    const firstVisitGaps = Number(!!audienceQuote) + Number(offerQuotes.length > 0);
     if (purpose === "yes" && !firstVisitGaps)
       add({
         id: "relevance.purpose_fit",
@@ -471,14 +493,17 @@ export const room: Room = {
       outOf: a === null ? undefined : round2(share),
       factIds: have(...ids),
     }));
-    const score = measured ? Math.floor(lines.reduce((s, l) => s + l.points, 0) + 1e-9) : null;
+    // One measured check is not a verdict: it would scale a single line up to the whole 0 to 3.
+    const one = measured === 1;
+    const score = measured >= 2 ? Math.floor(lines.reduce((s, l) => s + l.points, 0) + 1e-9) : null;
     if (score !== null) notes.push(`Scale: ${LEVELS[score]}`);
+    if (one) notes.push("Only one of four checks could run, so no verdict is shown.");
 
     return {
       room: "relevance",
       score,
       outOf: 3,
-      scoreLabel: "Relevance verdict (0 to 3)",
+      scoreLabel: one ? "No verdict: only one of four checks could run" : "Relevance verdict (0 to 3)",
       working: score === null
         ? null
         : {
@@ -533,13 +558,14 @@ const RelevanceAnswer = z.object({
 });
 
 // The page evidence, labelled, so the model never takes the title or the description for visible text.
-function evidenceBlock(p: { title: string; description: string | null; h1: string | null; subline: string | null; excerpt: string }): string {
+function evidenceBlock(p: { title: string; description: string | null; h1: string | null; subline: string | null; excerpt: string; labels: string[] }): string {
   return [
     `Title (browser tab and search results, not shown on the page): ${p.title || "(none)"}`,
     `Search description (not shown on the page): ${p.description || "(none)"}`,
     `Main headline: ${p.h1 || "(none)"}`,
     `Line under the headline: ${p.subline || "(none)"}`,
     `Visible text from the top of the page:\n${p.excerpt || "(none)"}`,
+    `Links and buttons on the page: ${p.labels.join(" | ") || "(none)"}`,
   ].join("\n");
 }
 
@@ -557,10 +583,11 @@ The text is the HTML the server sent before any script ran. A list, count, price
 Then read the visible text as a first-time visitor who has never heard of this business and answer two more questions in "firstVisit". They are your reading of the wording, not test results. When unsure, give the answer that raises nothing.
 audience: copy the first words in the visible text that name who the page is for (a trade, a kind of business, a place, a stage of life). "where" is "headline" when they are in the main headline or the line under it, "later" when they first appear further down, "nowhere" when the visible text never names the customer (leave the quote empty). "You", "everyone" and "teams" on their own name nobody.
 offer: can the visitor tell what they would be buying: a product, software they use themselves, a service done for them, or a mix the page spells out? Answer "clear" with the words that say it, or "unclear" with one or two exact phrases that name different kinds of offer without saying which one the customer gets.
-The title and the search description are not shown on the page. Quote them only as intent's "promise"; never in firstVisit, and never as the purpose quote for a yes.`,
+The title and the search description are not shown on the page. Quote them only as intent's "promise"; never in firstVisit, and never as the purpose quote for a yes.
+The visible text leaves out menus and link lists; their labels are listed separately. Never say a link, service or contact route is missing when its label is listed.`,
     task: `Answer with {"purpose":{"verdict":"yes|partly|no","quote":"exact words from the page","fix":"one sentence starting with a verb, or empty"},"intent":{"verdict":"yes|partly|no|none-promised","promise":"exact words from the title or headline, or empty","quote":"exact words from the page","fix":"one sentence starting with a verb, or empty"},"firstVisit":{"audience":{"where":"headline|later|nowhere","quote":"exact words from the visible text, or empty"},"offer":{"verdict":"clear|unclear","quotes":["exact words from the visible text"]}}}.
 Examples show the shape only; take every detail from this page. Example: {"purpose":{"verdict":"partly","quote":"Innovative solutions for tomorrow","fix":"Say in the headline what you make and who buys it."},"intent":{"verdict":"no","promise":"Prices","quote":"Call us for a quote","fix":"Show a starting price for each service, or take the word prices out of the title."},"firstVisit":{"audience":{"where":"later","quote":"For village pubs and cafes."},"offer":{"verdict":"clear","quotes":["A till app you set up yourself"]}}}`,
-    facts: facts.filter((f) => f.id !== "rel.page_excerpt"),
+    facts: facts.filter((f) => f.id !== "rel.page_excerpt" && f.id !== "rel.link_labels"),
     evidence,
     schema: RelevanceAnswer,
     maxTokens: 600,

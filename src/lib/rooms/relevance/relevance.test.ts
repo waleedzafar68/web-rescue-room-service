@@ -40,13 +40,16 @@ describe("relevance terms", () => {
 });
 
 describe("relevance room", () => {
-  it("scores a consistent page with no promise word 3 of 3 from code alone", async () => {
+  it("shows no verdict on a consistent page with no promise word, where code alone measured one check", async () => {
     const { facts, result } = await run(PLUMBER);
     const f = factMap(facts);
     expect(f["rel.title_terms_in_body"].value).toBeGreaterThanOrEqual(0.5);
     expect(f["rel.title_intent"].value).toBeNull();
-    expect(result.score).toBe(3);
-    expect(result.working?.lines.map((l) => l.result)).toEqual(["pass", "not-measured", "not-measured", "not-measured"]);
+    expect(result.score).toBeNull();
+    expect(result.working).toBeNull();
+    expect(result.scoreLabel).toBe("No verdict: only one of four checks could run");
+    expect(result.notes).toContain("Only one of four checks could run, so no verdict is shown.");
+    expect(result.notes.join(" ")).not.toMatch(/Scale:/);
     expect(result.findings.map((x) => x.id)).toEqual(["relevance.consistent"]);
     expect(result.degraded?.reason).toBe("llm_unavailable");
     expect(result.usedLlm).toBe(false);
@@ -65,7 +68,8 @@ describe("relevance room", () => {
   });
 
   it("never calls a page with no H1 fully consistent", async () => {
-    const { result } = await run(PLUMBER.replace(/<h1>.*?<\/h1>/, ""));
+    const llm = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Joe's Plumbing fixes burst pipes" }, intent: { verdict: "none-promised", promise: "", quote: "" } }));
+    const { result } = await run(PLUMBER.replace(/<h1>.*?<\/h1>/, ""), llm);
     expect(result.findings.map((x) => x.id)).toContain("relevance.h1_missing");
     expect(result.findings.map((x) => x.id)).not.toContain("relevance.consistent");
     expect(result.working?.lines[0].result).toBe("partial");
@@ -79,6 +83,8 @@ describe("relevance room", () => {
     expect(none.result.findings.find((x) => x.id === "relevance.intent_unmet")?.title).toMatch(/prices/);
     const priced = await run(page("<title>Pricing | Acme invoicing</title>", body("Starter is $12 per month.")));
     expect(factMap(priced.facts)["rel.intent_delivered"].value).toBe("yes");
+    // A code check, not a model reading.
+    expect(none.result.findings.find((x) => x.id === "relevance.intent_unmet")?.confidence).toBe("likely");
   });
 
   it("asks the LLM for purpose and intent, then computes the verdict in code", async () => {
@@ -163,9 +169,61 @@ describe("relevance room", () => {
     }));
     const r = (await run(studio, llm)).result;
     const intent = r.findings.find((x) => x.id === "relevance.intent_unmet")!;
-    expect(r.findings.find((x) => x.id === "relevance.purpose_mismatch")?.recommendation).toBe("Add one line under the headline saying which towns you work in.");
+    // Title and text agree, so no code check backs the model's "partly": it is labelled a reading.
+    expect(r.findings.find((x) => x.id === "relevance.purpose_mismatch")?.recommendation).toBe("Add one line under the headline saying which towns you work in. This is an untested model judgement of the wording.");
     expect(intent.recommendation).not.toMatch(/acme-deals|towns/);
     expect(r.findings.filter((x) => x.recommendation === intent.recommendation)).toHaveLength(1);
+    // The model set the intent answer, so the finding is a reading.
+    expect(intent.confidence).toBe("hypothesis");
+  });
+});
+
+describe("relevance: quotes, link labels and one measured check", () => {
+  it("accepts a quote taken from a subheading the model was shown", async () => {
+    const filler = `<p>${"We mend bicycles in the old tram depot every weekday. ".repeat(60)}</p>`; // over 400 words
+    const html = page("<title>Hutly bike repair in Tarnmouth</title>", `<h1>Bike repair in Tarnmouth</h1>${filler}<h2>Opening hours and prices</h2><p>Open 9 to 5.</p>`);
+    const llm = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Opening hours and prices", fix: "" }, intent: { verdict: "none-promised", promise: "", quote: "", fix: "" } }));
+    const { result } = await run(html, llm);
+    expect(result.usedLlm).toBe(true);
+    expect(result.degraded).toBeUndefined();
+  });
+
+  it("shows no verdict when only one check was measured", async () => {
+    const llm = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "words that are nowhere on the page", fix: "" }, intent: { verdict: "none-promised", promise: "", quote: "", fix: "" } }));
+    const { result } = await run(page("<title>Hutly</title>", `<h1>Hutly</h1><p>${"Hutly rents lakeside cabins by the week. ".repeat(12)}</p>`), llm);
+    expect(result.score).toBeNull();
+    expect(result.working).toBeNull();
+    expect(result.scoreLabel).toMatch(/^No verdict/);
+    expect(result.degraded?.detail).toMatch(/purpose that are not on the page/);
+  });
+
+  it("needs a quote for a purpose no, and labels a no that no code check backs", async () => {
+    const no = (quote: string) => fakeLlm(() => ({ purpose: { verdict: "no", quote, fix: "" }, intent: { verdict: "none-promised", promise: "", quote: "", fix: "" } }));
+    const unquoted = await run(PLUMBER, no(""));
+    expect(unquoted.result.findings.some((x) => x.id === "relevance.purpose_mismatch")).toBe(false);
+    // Title and text agree: the model alone says no.
+    const alone = (await run(PLUMBER, no("Joe's Plumbing fixes burst pipes"))).result.findings.find((x) => x.id === "relevance.purpose_mismatch")!;
+    expect(alone).toMatchObject({ severity: "medium", confidence: "hypothesis" });
+    expect(alone.recommendation).toMatch(/untested model judgement/);
+    // The title disagrees with the text as well: the code backs the model.
+    const kitchen = page(
+      `<title>Best Running Shoes Reviews</title>`,
+      `<h1>Welcome to our kitchen</h1><p>Our recipes use fresh tomatoes, basil and garlic. Tomatoes and basil make a quick pasta sauce, and garlic bread goes with every pasta dish we cook at home on weekends.</p>`,
+    );
+    const backed = (await run(kitchen, no("Our recipes use fresh tomatoes"))).result;
+    expect(backed.findings.map((x) => x.id)).toContain("relevance.title_body_mismatch");
+    const f = backed.findings.find((x) => x.id === "relevance.purpose_mismatch")!;
+    expect(f).toMatchObject({ severity: "high", confidence: "likely" });
+    expect(f.recommendation).not.toMatch(/untested/);
+  });
+
+  it("lists the page's link labels for the model, outside the facts", async () => {
+    const llm = fakeLlm(() => ({ purpose: { verdict: "yes", quote: "Joe's Plumbing fixes burst pipes" }, intent: { verdict: "none-promised", promise: "", quote: "" } }));
+    const { facts } = await run(PLUMBER.replace('<a href="/about">About</a>', '<a href="/about">About</a><a href="/boilers"><div>Boiler</div><div>repairs</div></a>'), llm);
+    expect(factMap(facts)["rel.link_labels"].value).toEqual(["About", "Boiler repairs"]);
+    expect(llm.calls[0].evidence).toContain("Links and buttons on the page: About | Boiler repairs");
+    expect(llm.calls[0].system).toMatch(/their labels are listed separately/);
+    expect(llm.calls[0].facts!.some((x) => x.id === "rel.link_labels")).toBe(false);
   });
 });
 
@@ -223,6 +281,7 @@ describe("relevance: a first visit", () => {
     const a = result.findings.find((x) => x.id === "relevance.audience_below_headline")!;
     expect(a).toMatchObject({ kind: "issue", severity: "medium", target: "headline", action: "add", evidence: ["Fill your week without the phone calls", "For independent dog groomers."] });
     expect(a.recommendation).toMatch(/untested model judgement/);
+    expect(a.recommendation).toMatch(/come after the headline and the line under it\./);
     expect(llm.calls[0].evidence).toMatch(/Search description \(not shown on the page\)/);
     expect(llm.calls[0].system).not.toContain("dog groomers");
     // (b) No praise beside the gap, and a fourth score line that shows it.
@@ -257,6 +316,8 @@ describe("relevance: a first visit", () => {
     const o = result.findings.find((x) => x.id === "relevance.offer_unclear")!;
     expect(o).toMatchObject({ severity: "medium", target: "page_purpose", confidence: "hypothesis", evidence: ["Rota templates, a set-up service and a phone app"] });
     expect(o.recommendation).toMatch(/untested model judgement/);
+    // The model's "partly" is the same charge: one row, not two.
+    expect(result.findings.some((x) => x.id === "relevance.purpose_mismatch")).toBe(false);
   });
 
   it.each([
@@ -273,7 +334,8 @@ describe("relevance: a first visit", () => {
     // (a) A "yes" quoting the search description is set aside.
     const a = await go(pawbook(), answer(undefined, { verdict: "yes", quote: DESC }));
     expect(a.result.findings.some((x) => x.id === "relevance.purpose_fit")).toBe(false);
-    expect(a.result.working!.lines[2].result).toBe("not-measured");
+    expect(a.result.score).toBeNull();
+    expect(a.result.degraded?.detail).toMatch(/title or search description, which visitors do not see/);
     // (c) Who and what both named near the top: praise stands, the fourth line is not a gap.
     const c = await go(pawbook(), answer({ audience: { where: "headline", quote: "" }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } }));
     expect(c.result.findings.some((x) => x.id === "relevance.purpose_fit")).toBe(true);
@@ -287,13 +349,13 @@ describe("relevance: a first visit", () => {
       `<title>Garden design in Leeds | Fernway</title><meta name="description" content="Garden design in Leeds: planting plans, patios and lawns for small gardens.">`,
       `<h1>Welcome friends</h1><p>${"Fernway plans garden design in Leeds for small gardens, with planting plans, patios and lawns. Every garden design starts with a visit to your garden in Leeds. ".repeat(2)}</p>`,
     );
-    const { result } = await go(garden, undefined, "https://fernway.example/", LOCAL);
+    const { result } = await go(garden, answer(undefined, { verdict: "yes", quote: "Every garden design starts with a visit to your garden in Leeds." }), "https://fernway.example/", LOCAL);
     const ids = result.findings.map((x) => x.id);
     expect(ids).toContain("relevance.headline_off_topic");
     expect(ids).not.toContain("relevance.consistent");
     expect(result.working!.lines[0].result).toBe("pass");
-    // (e) Code only: the fourth line is not measured and the score is as before.
-    const plumber = await run(PLUMBER);
+    // (e) No first-visit answer: the fourth line is not measured and the score is as before.
+    const plumber = await run(PLUMBER, answer(undefined, { verdict: "yes", quote: "Joe's Plumbing fixes burst pipes" }));
     expect(plumber.result.working!.lines[3]).toMatchObject({ result: "not-measured", points: 0 });
     expect(plumber.result.score).toBe(3);
   });

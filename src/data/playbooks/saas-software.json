@@ -41,15 +41,16 @@
     },
     {
       "id": "saas.sales_lane", "title": "Offer a second path for bigger buyers, such as 'Book a demo'",
-      "shared": null, "detect": { "kind": "regex", "scope": ["links"], "pattern": "contact sales|talk to (sales|us)|request a demo|book a demo|schedule a demo|find your plan" },
+      "shared": null, "detect": { "kind": "regex", "scope": ["links"], "pattern": "\\bdemo\\b|contact sales|(talk|speak) (to|with) (sales|us|an? \\w+)|(book|schedule) a (call|meeting)|find your plan" },
       "applies_to": "all", "exemplar_pass": ["stripe", "linear", "notion", "slack", "calendly"], "level": "pattern", "owner": "coach",
       "target": "call_to_action", "action": "add", "effort": "hours",
+      "unknown_when": [{ "present": { "scope": ["links"], "pattern": "contact us|get in touch|\\bcontact\\b" } }],
       "template": "Offer a second path for bigger buyers next to your main button, such as 'Book a demo' or 'Talk to us'.",
       "quote_ids": []
     },
     {
       "id": "saas.risk_reducer", "title": "Remove the fear of signing up right beside the button",
-      "shared": null, "detect": { "kind": "regex", "scope": ["page"], "pattern": "no credit card|free forever|free for everyone|\\$0\\b|cancel anytime|no setup fees|free trial|free plan" },
+      "shared": null, "detect": { "kind": "regex", "scope": ["page", "links"], "pattern": "no credit card|free forever|free for everyone|\\$0\\b|cancel anytime|no setup fees|free trial|free plan|\\b(start|try|sign up|get started|use)( \\w+){0,2} (for )?free\\b|\\bfree to (start|use|try)\\b" },
       "applies_to": "all", "exemplar_pass": ["stripe", "linear", "notion", "slack", "calendly"], "level": "pattern", "owner": "coach",
       "target": "call_to_action", "action": "add", "effort": "hours",
       "template": "Remove the fear of signing up: put 'Free plan' or 'No credit card required' right next to your sign-up button, if it is true for you.",

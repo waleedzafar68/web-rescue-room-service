@@ -109,7 +109,7 @@ function toFinding(item: Item, you: string, change: string, wording: string): Fi
     action: check.action,
     effort: check.effort,
     impact: check.level === "pattern" ? "medium" : "low",
-    recommendation: [item.them, you, change, wording ? `Suggested wording: "${wording}"` : "", "You'll know it's done when a fresh audit lists this pattern as matched."].filter(Boolean).join(" "),
+    recommendation: [item.them, you, change, wording ? `Suggested wording: "${wording}"` : ""].filter(Boolean).join(" "),
     ...(item.evidence.length ? { evidence: item.evidence } : {}),
   };
 }
