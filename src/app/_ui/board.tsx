@@ -195,6 +195,9 @@ function DesignSlopView({ facts }: { facts: Map<string, Fact> }) {
   const brand = val<string[]>(facts, "dslop.brand_signals", []);
   const palette = val<string[]>(facts, "dslop.screenshot_palette", []);
   const look = val<string | null>(facts, "dslop.screenshot_look", null);
+  const shot = val<string | null>(facts, "dslop.screenshot", null);
+  // Raster data URIs only: never a remote URL or an SVG.
+  const shotSrc = shot && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(shot) ? shot : null;
   const builder = ai ?? site;
   return (
     <div className="space-y-4">
@@ -230,6 +233,13 @@ function DesignSlopView({ facts }: { facts: Map<string, Fact> }) {
             </ul>
           )}
         </div>
+      )}
+      {shotSrc && (
+        <figure>
+          {/* eslint-disable-next-line @next/next/no-img-element -- an inline data URI, nothing for next/image to optimise */}
+          <img src={shotSrc} alt="The site's first screen on a phone, as Google's PageSpeed test captured it" className="h-auto max-h-96 w-auto max-w-full border-2 border-ink" />
+          <figcaption className="mt-1 text-sm">The first screen as Google&apos;s phone test saw it. The colours below come from this image.</figcaption>
+        </figure>
       )}
       {palette.length > 0 && (
         <div>
