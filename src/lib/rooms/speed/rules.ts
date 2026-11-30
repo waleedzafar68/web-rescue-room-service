@@ -238,3 +238,38 @@ Total Blocking Time at or under 200 ms means taps are not slow: never say they a
 // The render-blocking fix when every file Lighthouse flagged is a stylesheet.
 export const RENDER_BLOCKING_CSS =
   "The files holding up the first paint are stylesheets: inline the small amount of CSS the first screen needs and load the rest of the stylesheet after the page appears.";
+
+// The render-blocking fix from what Google's test flagged (scripts are .js or .mjs addresses,
+// every other address a stylesheet), else from the head scripts the HTML shows.
+export function renderBlockingAdvice(urls: string[] | undefined, headScripts: number): string {
+  if (urls?.length) {
+    const s = urls.filter((u) => /\.m?js(?:$|[?#])/i.test(u)).length;
+    const c = urls.length - s;
+    if (s && c)
+      return `Google's test flagged ${s} script file${s > 1 ? "s" : ""} and ${c} stylesheet${c > 1 ? "s" : ""} that hold up the first paint. Add defer to the script${s > 1 ? "s" : ""}, and load the stylesheet${c > 1 ? "s" : ""} after the CSS the first screen needs.`;
+    if (!s) return RENDER_BLOCKING_CSS;
+    return `Add defer to the ${s} script file${s > 1 ? "s" : ""} Google's test flagged, so the page can paint before ${s > 1 ? "they run" : "it runs"}.`;
+  }
+  if (headScripts > 0)
+    return `Add defer to the ${headScripts} script${headScripts > 1 ? "s" : ""} in the page head that load${headScripts > 1 ? "" : "s"} without it, so the page can paint first.`;
+  return `Open PageSpeed Insights and read its "Render-blocking requests" list: it names the files to load later.`;
+}
+
+// The main-image fix from Lighthouse's discovery checklist and the timed element's snippet. A
+// snippet is complete when it ends with ">"; a clipped one ends with "...".
+export function heroImageAdvice(failedParts: string[] | null, snippet: string | null, imageAudit: boolean): string {
+  const complete = !!snippet && snippet.trimEnd().endsWith(">");
+  const hinted = !!snippet && /fetchpriority\s*=\s*["']?high/i.test(snippet);
+  const out: string[] = [];
+  if (failedParts?.includes("requestDiscoverable"))
+    out.push("The main image is added by a script or a stylesheet, so the browser finds it late: put it in the page's HTML as a normal image, or preload it.");
+  if (failedParts?.includes("eagerlyLoaded") || (!!snippet && /loading\s*=\s*["']?lazy/i.test(snippet)))
+    out.push('Remove loading="lazy" from the main image, so the browser fetches it at once.');
+  // Lighthouse's checklist, when present, decides the priority clause: a preload can carry the hint.
+  if (failedParts ? failedParts.includes("priorityHinted") : complete && !hinted) out.push('Add fetchpriority="high" to the main image so the browser fetches it first.');
+  else if (!failedParts && snippet && !complete && !hinted) out.push('Check that the main image has fetchpriority="high".');
+  if (imageAudit && !/\.webp|\.avif|f_webp|f_auto|fm=webp|format=webp/i.test(snippet ?? "")) out.push("Serve it as WebP or AVIF at the size it is shown.");
+  if (out.length) return out.join(" ");
+  if (!snippet && !failedParts) return 'Check that the main image is in the HTML, is not lazy-loaded and has fetchpriority="high".';
+  return "The main image is already in the HTML and marked high priority, so the wait is its size or what loads before it: see the other speed items.";
+}

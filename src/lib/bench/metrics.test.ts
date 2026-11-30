@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CompareStreamEvent, RoomResult } from "../contracts";
-import { fixtureRun } from "./fixtures";
+import { finding, fixtureRun } from "./fixtures";
 import { jaccard, nowOverlap, percentile, runMetrics, splitByEntry, summarise } from "./metrics";
 
 describe("runMetrics", () => {
@@ -116,5 +116,29 @@ describe("round 1 counters", () => {
     // The fixture's plan titles ("Do content.thin") name ids too.
     expect(m.internalIdsInPlanText).toEqual(["summary: content.thin", "summary: psi.lcp_ms", "content.thin title: content.thin", "speed.hero title: speed.hero"]);
     expect(summarise("deepseek-flash", [m])).toMatchObject({ askedRoomUseRate: 2 / 3, scoreContradictions: 1, duplicatePlanTargets: 1, internalIdsInPlanText: 4 });
+  });
+});
+
+describe("round 2 counters", () => {
+  it("counts statements the run's own facts rule out, with no model", () => {
+    const ev = fixtureRun("deepseek-flash", "clean", ["content.thin"]).map((e) => {
+      if (e.type === "room_finished" && e.room === "speed")
+        return { ...e, result: { ...e.result, findings: [finding("speed.layout_shift", { room: "speed", target: "layout_shift", factIds: ["psi.lcp_ms"], evidence: ["Layout shift culprits: table"] })] } };
+      if (e.type === "room_finished" && e.room === "content")
+        return { ...e, result: { ...e.result, findings: e.result.findings.map((f) => ({ ...f, confidence: "hypothesis" as const })) } };
+      if (e.type === "plan") return { ...e, plan: { ...e.plan, summary: "Nothing was left unchecked." } };
+      return e;
+    });
+    const m = runMetrics("deepseek-flash", ev);
+    expect(m.factContradictions).toEqual(["speed.layout_shift: a type name as evidence", "plan: an all-clear summary", "plan: a hypothesis in NOW (content.thin)"]);
+    expect(runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "clean")).factContradictions).toEqual([]);
+    expect(summarise("deepseek-flash", [m])).toMatchObject({ factContradictions: 3 });
+  });
+
+  it("counts process words and cut sentences in owner text", () => {
+    const ev = fixtureRun("deepseek-flash", "clean", ["content.thin"]).map((e) =>
+      e.type === "plan" ? { ...e, plan: { ...e.plan, summary: "The critic ruled for the Speed room.", now: e.plan.now.map((i) => ({ ...i, why: "Affects visitors on phones.", checkIt: "Open the page and look at the main co" })) } } : e,
+    );
+    expect(runMetrics("deepseek-flash", ev)).toMatchObject({ processWords: 1, cutText: 1 });
   });
 });

@@ -59,6 +59,18 @@ describe("trimPsi", () => {
       { part: "usesCompression", label: "Applies text compression", passed: true },
     ]);
   });
+  it("reads the rows inside a Lighthouse list detail and never keeps a type name", () => {
+    const audits = {
+      "cls-culprits-insight": { score: 0, scoreDisplayMode: "numeric", details: { type: "list", items: [{ type: "table", headings: [], items: [{ node: { type: "node", snippet: '<img class="logo" src="/logo.png">', selector: "header > img" }, score: 0.31 }] }] } },
+      "lcp-discovery-insight": { score: 0, scoreDisplayMode: "numeric", details: { type: "list", items: [{ type: "checklist", items: { priorityHinted: { label: "fetchpriority=high should be applied", value: false }, eagerlyLoaded: { label: "lazy load not applied", value: true } } }, { type: "node", snippet: '<img src="/loaves.jpg" alt="Loaves on a rack">' }] } },
+    };
+    const r = trimPsi({ lighthouseResult: { audits, categories: {} } }, "https://fernhill.example/");
+    if (!r.ok) throw new Error("expected ok");
+    expect(r.audits["cls-culprits-insight"].items).toEqual([{ "node.snippet": '<img class="logo" src="/logo.png">', "node.selector": "header > img", score: 0.31 }]);
+    expect(r.audits["lcp-discovery-insight"].items).toContainEqual({ part: "priorityHinted", label: "fetchpriority=high should be applied", passed: false });
+    expect(JSON.stringify(r.audits)).not.toMatch(/"type":/);
+  });
+
   it("reports a Lighthouse runtime error as blocked", () => {
     const r = trimPsi({ lighthouseResult: { runtimeError: { code: "FAILED_DOCUMENT_REQUEST" } } }, "https://shop.example/");
     expect(r).toMatchObject({ ok: false, reason: "blocked" });

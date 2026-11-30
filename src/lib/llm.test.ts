@@ -558,6 +558,7 @@ describe("createLlmClient", () => {
     const client = createLlmClient({ profile: flash, budgetUsd: 0.000_01, now });
     expect(await client.forRoom("speed").json({ system: "s", task: "t", schema })).toMatchObject({ ok: false, reason: "budget_exceeded" });
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(client.summary()).toMatchObject({ calls: 0, totalUsd: 0, budgetUsd: 0.000_01 });
+    // The refusal leaves a zero-cost record, so the run shows the room asked.
+    expect(client.summary()).toMatchObject({ calls: 1, totalUsd: 0, budgetUsd: 0.000_01, records: [{ label: "speed", outcome: "budget_exceeded", costUsd: 0, latencyMs: 0 }] });
   });
 });

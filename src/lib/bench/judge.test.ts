@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Fact } from "../contracts";
+import type { CompareStreamEvent, Fact } from "../contracts";
 import { CONFIGS, type ModelId } from "../models";
 import { fixtureRun } from "./fixtures";
 import { blind, buildJudgeItems, JUDGE_SYSTEM, judgeAgreement, judgeRequest, pairedDiff, qualityBreakdown, qualityByEntry, runDelta, unblind, type JudgeAnswer, type JudgeVerdict } from "./judge";
@@ -134,6 +134,34 @@ describe("rubric 2 (beside rubric 1)", () => {
     const noHonesty = answer.scores.map((x) => Object.fromEntries(Object.entries(x).filter(([k]) => k !== "honesty")));
     expect(req.schema.safeParse({ scores: noHonesty }).success).toBe(false); // honesty is required
     expect(unblind(content, answer)[0]).toMatchObject({ overall: 80, scores: { honesty: 1 } });
+  });
+
+  it("sends the design screenshot with a rubric-2 design item only, shows both recommendations and scores code rulings", () => {
+    const shot = "data:image/jpeg;base64,/9j/opus+AAAA";
+    const withShot = Object.fromEntries(
+      Object.entries(byModel).map(([k, ev]) => [
+        k,
+        ev.flatMap((e): CompareStreamEvent[] =>
+          e.type === "room_finished" && e.room === "content"
+            ? [
+                e,
+                { type: "facts" as const, t: 1, room: "design-slop" as const, facts: [{ id: "dslop.screenshot", value: shot, source: "psi" as const }], entry: k },
+                { ...e, room: "design-slop" as const, result: { ...e.result, room: "design-slop" as const, findings: [] } },
+              ]
+            : e.type === "ruling"
+              ? [{ ...e, ruling: { ...e.ruling, by: "code" as const } }]
+              : [e],
+        ),
+      ]),
+    );
+    const v1 = buildJudgeItems(withShot, "1:gov.uk:1").find((i) => i.key === "room:design-slop")!;
+    expect(judgeRequest(v1).image).toBeUndefined();
+    expect(buildJudgeItems(withShot, "1:gov.uk:1").some((i) => i.key === "critic")).toBe(false);
+    const v2 = buildJudgeItems(withShot, "1:gov.uk:1", 2);
+    expect(judgeRequest(v2.find((i) => i.key === "room:design-slop")!).image).toBe(shot);
+    const critic = v2.find((i) => i.key === "critic")!;
+    expect(critic.candidates[0].text).toMatch(/First side recommends: r\n  Second side recommends: r/);
+    expect(judgeRequest(critic).task).toMatch(/grade each ruling on its own conflict/);
   });
 
   it("keeps rubric 2 out of the baseline's quality, and breaks quality down with a noise band", () => {

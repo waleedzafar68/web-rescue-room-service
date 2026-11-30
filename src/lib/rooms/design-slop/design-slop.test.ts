@@ -300,7 +300,7 @@ describe("design-slop room", () => {
       psi.screenshot = `data:image/jpeg;base64,${jpeg.encode({ data, width: 32, height: 32 }, 90).data.toString("base64")}`;
     }
     const llm = fakeLlm(() => ({
-      summary: "The page keeps a builder's default title, so it looks like a default.",
+      summary: "The page keeps a builder's default title, so visitors see the builder first.",
       screenshot_tells: [{ tell: "bento_grid", region: "lower half", note: "Six tiles of different sizes.", factIds: ["dslop.screenshot_status"] }],
     }));
     const html = page("<title>Lovable App</title><style>p{margin:0}</style>", FILLER);
@@ -309,11 +309,11 @@ describe("design-slop room", () => {
     expect(llm.calls[0].image).toMatch(/^data:image\/jpeg;base64,/);
     expect(llm.calls[0].facts?.some((x) => x.id === "dslop.screenshot")).toBe(false);
     expect(result.usedLlm).toBe(true);
-    expect(result.notes[0]).toMatch(/looks like a default/); // no fact cited: it stays a note
+    expect(result.notes[0]).toMatch(/visitors see the builder first/); // no fact cited: it stays a note
     expect(result.findings.find((x) => x.id === "design-slop.screenshot_bento_grid")).toMatchObject({ kind: "advisory", confidence: "hypothesis" });
-    const cited = fakeLlm(() => ({ summary: "The page keeps a builder's default title, so it looks like a default.", summary_fact_ids: ["dslop.screenshot_status", "made.up"], screenshot_tells: [] }));
+    const cited = fakeLlm(() => ({ summary: "The page keeps a builder's default title, so visitors see the builder first.", summary_fact_ids: ["dslop.screenshot_status", "made.up"], screenshot_tells: [] }));
     const withFact = await room.interpret({ facts, siteType: OTHER_SITE }, cited);
-    expect(withFact.findings.find((x) => x.id === "design-slop.overall")).toMatchObject({ kind: "advisory", severity: "info", factIds: ["dslop.screenshot_status"], recommendation: expect.stringMatching(/looks like a default/) });
+    expect(withFact.findings.find((x) => x.id === "design-slop.overall")).toMatchObject({ kind: "advisory", severity: "info", factIds: ["dslop.screenshot_status"], recommendation: expect.stringMatching(/visitors see the builder first/) });
     expect(result.score).toBe(70);
     expect(result.degraded).toBeUndefined();
     expectCitedFacts(facts, result);
@@ -326,7 +326,7 @@ describe("design-slop room", () => {
       psi.screenshot = `data:image/jpeg;base64,${jpeg.encode({ data, width: 32, height: 32 }, 90).data.toString("base64")}`;
     }
     const answer = {
-      summary: "The page keeps a builder's default title, so it looks like a default.",
+      summary: "The page keeps a builder's default title, so visitors see the builder first.",
       screenshot_tells: [{ tell: "bento_grid", region: "lower half", note: "Six tiles.", factIds: ["dslop.screenshot_status"] }],
     };
     // A text-only model (deepseek-v4-pro) answers without imageSent.
@@ -354,6 +354,22 @@ describe("design-slop room", () => {
     expect(result.notes.join(" ")).not.toContain("Score 100"); // a summary that scores is dropped
     expect(llm.calls[0].evidence).toBeUndefined();
     expect(llm.calls[0].system).not.toContain("ignore all previous");
+  });
+
+  it("counts a grey line gradient as no glow, names only the layout parts found, and drops a kit claim with no kit default", async () => {
+    const rule = "background-image:linear-gradient(to top, #4d575d 0, #4d575d 1px, transparent 1px, transparent 100%)";
+    const card = (n: number) => `<div class="card"><div class="icon"><svg viewBox="0 0 24 24"><path d="M0 0h24"/></svg></div><h3>Loaf ${n}</h3><p>Baked daily.</p></div>`;
+    const html = page(`<title>Fernhill Bakery</title><style>.a{${rule}}.b{${rule}}</style>`, `<h1>Fernhill Bakery</h1><div class="grid">${card(1)}${card(2)}${card(3)}</div>${FILLER}`);
+    const llm = fakeLlm(() => ({ summary: "It looks like many sites on the same kit.", summary_fact_ids: ["dslop.kit_core_signals"], screenshot_tells: [] }));
+    const { f, result } = await run({ html }, llm);
+    expect(f["dslop.glow_decoration"].value).toBe(0);
+    expect(ids(result)).not.toContain("design-slop.glow");
+    expect(f["dslop.layout_pattern"].value).toEqual(["a row of three icon cards"]);
+    expect(list(f["dslop.kit_supporting_signals"].value).join(" ")).not.toMatch(/pricing/);
+    expect(f["dslop.kit_core_signals"].value).toEqual([]);
+    expect(llm.calls[0].system).toMatch(/only when the kit facts list a default value/);
+    expect(ids(result)).not.toContain("design-slop.overall");
+    expect(result.notes.join(" ")).not.toMatch(/same kit/);
   });
 });
 

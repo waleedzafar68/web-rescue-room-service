@@ -20,7 +20,7 @@ function clip(v: Scalar): Scalar {
 function flattenItem(item: Record<string, unknown>): Record<string, Scalar> {
   const out: Record<string, Scalar> = {};
   for (const [k, v] of Object.entries(item)) {
-    if (v === undefined) continue;
+    if (v === undefined || k === "type") continue;
     if (v === null || typeof v !== "object") {
       out[k] = clip(v as Scalar);
       continue;
@@ -45,6 +45,15 @@ function checklistRows(items: Record<string, unknown>): Record<string, Scalar>[]
       const { label, value } = v as { label?: unknown; value: boolean };
       return { part, label: typeof label === "string" ? clip(label) : null, passed: value };
     });
+}
+
+// A list detail holds blocks, not rows (layout-shift culprits, forced reflow, LCP discovery): read each block's own rows.
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+function rowsOf(entry: Record<string, unknown>, depth = 0): Record<string, Scalar>[] {
+  if (depth < 2 && entry.type === "table" && Array.isArray(entry.items)) return entry.items.filter(isObj).flatMap((i) => rowsOf(i, depth + 1));
+  if (depth < 2 && entry.type === "checklist" && isObj(entry.items)) return checklistRows(entry.items);
+  if (depth < 2 && entry.type === "list-section" && isObj(entry.value)) return rowsOf(entry.value, depth + 1);
+  return [flattenItem(entry)];
 }
 
 interface RawAudit {
@@ -74,9 +83,10 @@ export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
     const raw = a.details?.items;
     const items = Array.isArray(raw)
       ? raw
-          .filter((i): i is Record<string, unknown> => !!i && typeof i === "object")
+          .filter(isObj)
+          .flatMap((i) => rowsOf(i))
+          .filter((r) => Object.keys(r).length)
           .slice(0, ITEMS_PER_AUDIT)
-          .map(flattenItem)
       : a.details?.type === "checklist" && raw && typeof raw === "object"
         ? checklistRows(raw as Record<string, unknown>)
         : undefined;

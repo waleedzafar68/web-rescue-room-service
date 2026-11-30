@@ -239,6 +239,6 @@ writeFileSync(`${base}.json`, `${JSON.stringify(summary, null, 2)}\n`);
 writeFileSync(`${base}.events.ndjson`, result.siteRuns.map((s) => JSON.stringify({ site: s.site, repeat: s.repeat, error: s.error, events: s.events })).join("\n") + "\n");
 writeFileSync(`${base}.md`, markdownReport(summary));
 console.log(`\n${consoleSummary(summary)}`);
-console.log(`\nSpent $${summary.spend.totalUsd.toFixed(4)}. ${summary.recommendation.entry ? `Recommended: ${summary.recommendation.entry}.` : summary.recommendation.reason}`);
-console.log(`On the rooms that asked the model: ${summary.recommendationV2.entry ? `recommended ${summary.recommendationV2.entry}.` : summary.recommendationV2.reason}`);
+console.log(`\nSpent $${summary.spend.totalUsd.toFixed(4)}. ${summary.recommendationV2.entry ? `Recommended: ${summary.recommendationV2.entry}.` : summary.recommendationV2.reason}`);
+console.log(`On every room (the round-1 gate): ${summary.recommendation.entry ? `recommended ${summary.recommendation.entry}.` : summary.recommendation.reason}`);
 console.log(`Wrote ${base}.md, .json and .events.ndjson.`);

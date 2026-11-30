@@ -533,7 +533,7 @@ export async function collectDesign(ctx: PageContext): Promise<Fact[]> {
       glows++;
       glowEvidence ??= `${d.prop}: ${d.value}`;
     }
-    if (/linear-gradient\([^;]*1px,\s*transparent 1px/.test(d.value)) {
+    if (/linear-gradient\([^;]*1px,\s*transparent 1px/.test(d.value) && colours(d.value).some(isChromatic)) {
       glows++;
       glowEvidence ??= `${d.prop}: ${d.value}`;
     }
@@ -744,7 +744,7 @@ export async function collectDesign(ctx: PageContext): Promise<Fact[]> {
   const supporting = [
     (purpleGradients > 0 && !brandPurple) || gradientText > 0 ? "purple or gradient-text headings" : null,
     glows >= 2 ? "coloured glows" : null,
-    layout.length >= 2 || layout.includes("a row of three icon cards") ? "the hero, three cards, pricing, FAQ layout" : null,
+    layout.length >= 2 || layout.includes("a row of three icon cards") ? `a common section order (${new Intl.ListFormat("en-GB").format(layout)})` : null,
     eyebrow ? "an eyebrow label above the headline" : null,
     cardTells.length ? "default card styling" : null,
     motion.length ? "default motion" : null,

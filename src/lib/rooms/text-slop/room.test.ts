@@ -296,7 +296,40 @@ describe("text-slop room, LLM path", () => {
     const { result } = await run(page(paras(SPECIFIC.slice(0, 4))), { llm });
     expect(result.usedLlm).toBe(true);
     expect(finding(result, "swap_test")).toBeUndefined();
-    expect(finding(result, "specific_copy")?.title).toBe("4 of 4 sampled paragraphs name something specific");
+    expect(finding(result, "specific_copy")?.title).toBe("4 of 4 sampled paragraphs name a person, place, number or product");
+  });
+
+  it("does not let the model reject a claim that code found a source for", async () => {
+    const line = "Trusted by over 3,000 patients, according to the 2024 Northgate patient survey.";
+    const llm = fakeLlm(() => ({ paragraphs: [], claims: [{ id: "c1", supported: "no", quote: line }] }));
+    const { result, f } = await run(page(paras(SPECIFIC) + `<p>${line}</p>`), { llm });
+    expect(f["tslop.trust_claims"].value).toEqual([{ quote: line, sourced: true }]);
+    expect(finding(result, "unsupported_claims")).toBeUndefined();
+  });
+
+  it("keeps the code count when the model's only specifics are plain words on a paragraph code found generic", async () => {
+    const llm = fakeLlm(() => ({
+      paragraphs: GENERIC.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "no", quote: p.split(" ").slice(0, 6).join(" "), specifics: [p.split(" ")[0]] })),
+      claims: [],
+    }));
+    const { result, f } = await run(page(paras(GENERIC)), { llm });
+    expect(finding(result, "specific_copy")).toBeUndefined();
+    expect(result.working!.lines.find((l) => l.check.includes("(D)"))!.check).toMatch(/4 of 4 paragraphs name nothing specific/);
+    expect(f["tslop.paragraphs_without_specifics"].value).toHaveLength(4);
+  });
+
+  it("lets a model 'no' stand on a generic paragraph when it names an acronym", async () => {
+    const p = "we are here to help you and your family with friendly NHS care that puts your comfort first on every single visit you make.";
+    const llm = fakeLlm(() => ({
+      paragraphs: [
+        { id: "p1", fitsAny: "no", quote: "friendly NHS care that puts your comfort first", specifics: ["NHS"] },
+        ...GENERIC.slice(0, 3).map((g, i) => ({ id: `p${i + 2}`, fitsAny: "yes", quote: g.split(" ").slice(0, 6).join(" ") })),
+      ],
+      claims: [],
+    }));
+    const { result, f } = await run(page(paras([p, ...GENERIC.slice(0, 3)])), { llm });
+    expect(f["tslop.paragraphs_without_specifics"].value).toContain(0);
+    expect(result.working!.lines.find((l) => l.check.includes("(D)"))!.check).toMatch(/3 of 4 paragraphs would fit any clinic/);
   });
 
   it("drops invented quotes and falls back to the code proxy", async () => {
