@@ -8,9 +8,10 @@
 // limit and the scheduling under it are this app's own.
 
 import { ROOM_TITLES, SEVERITIES, type ActionPlan, type ChairInput, type Finding, type PlanItem, type Target } from "@/lib/contracts";
-import { NOW_LIMIT } from "@/lib/deliberation";
+import { coverageLine, NOW_LIMIT } from "@/lib/deliberation";
+import { clipSentence } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
-import { audienceFor } from "./audience";
+import { audienceFor, CHECK_BY_FINDING } from "./audience";
 
 const IMPACT_RANK = { high: 0, medium: 1, low: 2 } as const;
 const EFFORT_RANK = { hours: 0, "half-day": 1, "multi-day": 2 } as const;
@@ -47,6 +48,8 @@ export interface Scheduled {
   deps: string[]; // finding ids to do first
   notes: string[];
   doubt?: string; // the critic's refutation of a code-confirmed finding: always shown in its why
+  // NOW is for what was measured: a reading no code check backs waits in NEXT, unless a NOW item depends on it
+  reading: boolean;
 }
 
 export interface Schedule {
@@ -66,13 +69,15 @@ function eligible(f: Finding): boolean {
   );
 }
 
-function names(rooms: string[]): string {
-  const t = rooms.map((r) => ROOM_TITLES[r as Finding["room"]] ?? r);
-  return t.length > 1 ? `${t.slice(0, -1).join(", ")} and ${t[t.length - 1]}` : t[0];
-}
+// Process words the owner has never met (rooms, the critic, rulings): text that uses them falls back to code wording.
+export const PROCESS_WORDS =
+  /\b(the critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
+const noteOf = (lead: string, text: string) => (PROCESS_WORDS.test(text) ? `${lead}.` : `${lead}: ${text}`);
+const SEEN_BY = ["", "", "Two", "Three", "Four"];
 
-function whatsWorking({ findings, results }: ChairInput): string[] {
-  const strengths = findings.filter((f) => f.kind === "strength");
+// A strength is not "working" while a plan row asks to change the same target.
+function whatsWorking({ findings, results }: ChairInput, pool: Finding[]): string[] {
+  const strengths = findings.filter((f) => f.kind === "strength" && !pool.some((p) => p.target === f.target));
   const firstPerRoom = strengths.filter((f, i) => strengths.findIndex((g) => g.room === f.room) === i);
   const lines = [...firstPerRoom, ...strengths.filter((f) => !firstPerRoom.includes(f))].map((f) => f.title);
   // A high score beside an open medium-or-worse issue from the same room is not "working", and a
@@ -104,7 +109,7 @@ export function schedule(input: ChairInput): Schedule {
         if (byId.get(p.findingId)?.confidence !== "confirmed") dropped.add(p.findingId);
         else if (!doubted.has(p.findingId)) {
           // The position's evidence is the critic's reason; the ruling is an instruction for the winner.
-          doubted.set(p.findingId, `The critic doubted this: ${p.evidence.trim().replace(/[.\s]*$/, ".")}`);
+          doubted.set(p.findingId, noteOf("A second review doubted this", p.evidence.trim().replace(/[.\s]*$/, ".")));
           demoted.add(p.findingId);
         }
       }
@@ -119,13 +124,13 @@ export function schedule(input: ChairInput): Schedule {
       const [keep, fold] = severityRank(fb.severity) < severityRank(fa.severity) ? [fb, fa] : [fa, fb];
       dropped.add(fold.id);
       ruled.set(keep.id, severityRank(r.severity));
-      note(keep.id, `Agreed with ${ROOM_TITLES[fold.room]}: ${r.ruling}`);
+      note(keep.id, noteOf("Balanced against a second finding", r.ruling));
     } else {
       const [win, lose] = r.outcome === "a" ? [fa, fb] : [fb, fa];
       demoted.add(lose.id);
       ruled.set(win.id, severityRank(r.severity));
       after.set(lose.id, [...(after.get(lose.id) ?? []), win.id]);
-      note(lose.id, `The critic ruled for ${ROOM_TITLES[win.room]} first: ${r.ruling}`);
+      note(lose.id, noteOf("Do this after the related item above", r.ruling));
     }
   }
 
@@ -139,8 +144,9 @@ export function schedule(input: ChairInput): Schedule {
       ...(renderRoot && RENDER_DEPENDENT.has(f.target) ? [renderRoot.id] : []),
     ].filter((id) => id !== f.id && inPool.has(id));
     const rank = Math.min(4, Math.max(severityRank(f.severity), ruled.get(f.id) ?? 0) + (demoted.has(f.id) ? 1 : 0));
-    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [], ...(doubted.has(f.id) ? { doubt: doubted.get(f.id) } : {}) };
+    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [], ...(doubted.has(f.id) ? { doubt: doubted.get(f.id) } : {}), reading: false };
   });
+  for (const s of items) s.reading = s.f.confidence === "hypothesis" && !items.some((x) => x !== s && x.deps.includes(s.f.id));
   const item = new Map(items.map((s) => [s.f.id, s]));
 
   // A prerequisite is as urgent as the most urgent item waiting on it.
@@ -157,10 +163,12 @@ export function schedule(input: ChairInput): Schedule {
     (x, y) =>
       x.urgency - y.urgency ||
       Number(blocksListing(y)) - Number(blocksListing(x)) ||
+      Number(x.reading) - Number(y.reading) ||
       IMPACT_RANK[x.f.impact] - IMPACT_RANK[y.f.impact] ||
       EFFORT_RANK[x.f.effort] - EFFORT_RANK[y.f.effort] ||
       unblocks(y) - unblocks(x) ||
-      x.rank - y.rank,
+      x.rank - y.rank ||
+      x.f.id.localeCompare(y.f.id),
   );
   // Prerequisites before what they unblock; the visiting set breaks dependency cycles.
   const order: Scheduled[] = [];
@@ -179,10 +187,10 @@ export function schedule(input: ChairInput): Schedule {
   // left. NEXT: the urgent overflow (never cut), then the next best up to NEXT_LIMIT. LATER: the rest.
   const bucket = new Map<string, Bucket>();
   const quickWin = (s: Scheduled) => s.f.impact === "high" && s.f.effort === "hours";
-  const now = order.filter((s) => s.urgency <= 2).slice(0, NOW_LIMIT);
+  const now = order.filter((s) => s.urgency <= 2 && !s.reading).slice(0, NOW_LIMIT);
   // A quick win joins NOW only when everything it depends on is already there.
   for (const s of order)
-    if (now.length < NOW_LIMIT && s.urgency > 2 && quickWin(s) && s.deps.every((d) => now.some((n) => n.f.id === d))) now.push(s);
+    if (now.length < NOW_LIMIT && s.urgency > 2 && !s.reading && quickWin(s) && s.deps.every((d) => now.some((n) => n.f.id === d))) now.push(s);
   now.forEach((s) => bucket.set(s.f.id, 0));
   const rest = order.filter((s) => !bucket.has(s.f.id));
   let room = NEXT_LIMIT - rest.filter((s) => s.urgency <= 2).length;
@@ -190,7 +198,7 @@ export function schedule(input: ChairInput): Schedule {
   for (const s of rest) if (!bucket.has(s.f.id)) bucket.set(s.f.id, 2);
 
   const worst = Math.min(...pool.map((f) => severityRank(f.severity)));
-  const working = whatsWorking(input);
+  const working = whatsWorking(input, pool);
   const measuredNothing = !pool.length && !working.length;
   const verdict = worst === 0 ? "critical-issues" : worst === 1 || measuredNothing ? "needs-work" : "strong-foundation";
   return { order, bucket, verdict, working };
@@ -207,22 +215,20 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
       : s.rank <= 1
         ? `Affects ${a.who} and blocks ${a.what}.`
         : `Improves ${a.what} for ${a.who}.`;
-  const extra = [
-    ...(f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${rec}`] : []),
-    ...((f.mergedFrom?.length ?? 0) > 1 ? [`Raised by ${names(f.mergedFrom!)}.`] : []),
-    ...s.notes,
-    ...(s.doubt ? [s.doubt] : []),
-  ];
+  const whatToDo = f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${clipSentence(rec, 240)}`] : [];
+  const seen = f.mergedFrom?.length ?? 0;
+  const notes = [...(seen > 1 ? [`${SEEN_BY[seen] ?? "Several"} separate checks found this.`] : []), ...s.notes];
   return {
     findingId: f.id,
     room: f.room,
     target: f.target,
     title,
-    why: text?.why ? [text.why, ...(s.doubt ? [s.doubt] : [])].join(" ") : [lead, ...extra].join(" "),
-    checkIt: text?.checkIt || a.check,
+    // The doubt comes before the advice, so the clip never drops it.
+    why: text?.why ? [text.why, ...(s.doubt ? [s.doubt] : [])].join(" ") : clipSentence([lead, ...(s.doubt ? [s.doubt] : []), ...whatToDo, ...notes].join(" "), 400),
+    checkIt: text?.checkIt || CHECK_BY_FINDING[f.id] || a.check,
     severity: SEVERITIES[s.rank],
     effort: f.effort,
-    impact: f.impact,
+    impact: s.rank >= 3 && f.impact === "high" ? "medium" : f.impact,
     dependsOn: s.deps,
   };
 }
@@ -256,13 +262,14 @@ export function assemble(
   by: ActionPlan["by"],
   texts: Map<string, { why?: string; checkIt?: string }> = new Map(),
   summary?: string,
+  coverage = "",
 ): ActionPlan {
   const list = (b: Bucket) => sched.order.filter((s) => sched.bucket.get(s.f.id) === b).map((s) => planItem(s, texts.get(s.f.id)));
   const plan = { now: list(0), next: list(1), later: list(2), verdict: sched.verdict, working: sched.working };
   const waiting = plan.now.length === NOW_LIMIT ? plan.next.filter((i) => severityRank(i.severity) <= 2).length : 0;
-  return { ...plan, summary: summary || codeSummary(plan, waiting), by };
+  return { ...plan, summary: [summary || codeSummary(plan, waiting), coverage].filter(Boolean).join(" "), by };
 }
 
 export function codePlanFor(input: ChairInput): ActionPlan {
-  return assemble(schedule(input), "code");
+  return assemble(schedule(input), "code", undefined, undefined, coverageLine(input.findings, input.results));
 }

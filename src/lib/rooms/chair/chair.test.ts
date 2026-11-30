@@ -58,7 +58,7 @@ describe("chair, code-only", () => {
     expect(plan).toMatchObject({ by: "code", verdict: "critical-issues" });
     expect(plan.summary).toMatch(/First fix this: “Fix shield\.secret”, because it affects your business/);
     expect(plan.summary).toMatch(/2 more urgent items wait in NEXT/);
-    expect(plan.summary).toMatch(/Verdict: critical issues\.$/);
+    expect(plan.summary).toMatch(/Verdict: critical issues\. This audit read one page, once\.$/);
   });
 
   it("fills NOW with a quick win only when room is left, and NEXT up to six before LATER", async () => {
@@ -81,7 +81,7 @@ describe("chair, code-only", () => {
     expect(d.why).toMatch(/^Improves the page being found and shown well in results for people searching/);
     const m = plan.now.find((i) => i.findingId === "access.alt")!;
     expect(m.title).toBe("access.alt title"); // long recommendation stays in why, not the title
-    expect(m.why).toMatch(/What to do: x+ Raised by Searchability and Access\.$/);
+    expect(m.why).toMatch(/What to do: x+ Two separate checks found this\.$/);
   });
 
   it("schedules a prerequisite before what it unblocks, even when it is minor", async () => {
@@ -105,7 +105,7 @@ describe("chair, code-only", () => {
     const csp = finding({ id: "shield.csp", room: "shield", target: "csp_header", severity: "high" });
     const compromise = await chair.plan(input([csp, cssKeep], [ruling("shield.csp", "speed.inline", "compromise")]));
     expect(ids(compromise.now)).toEqual(["shield.csp"]);
-    expect(compromise.now[0].why).toMatch(/Agreed with Speed: Use a hash for the inline CSS\./);
+    expect(compromise.now[0].why).toMatch(/Balanced against a second finding: Use a hash for the inline CSS\./);
 
     const won = await chair.plan(input([csp, cssKeep], [ruling("speed.inline", "shield.csp", "a")]));
     const lost = [...won.now, ...won.next].find((i) => i.findingId === "shield.csp")!;
@@ -183,7 +183,8 @@ describe("chair, with the LLM", () => {
     expect(ids(plan.later)).toEqual(["searchability.llms"]);
     expect(plan.now[1].why).toBe("Improves your search snippet for people comparing clinics.");
     expect(plan.next[2].why).toMatch(/^Affects every visitor/);
-    expect(plan.summary).toMatch(/^Your HTTPS setup is solid/);
+    // Code moved the critical item into NOW, so the model's summary no longer matches NOW and code's stands.
+    expect(plan.summary).toMatch(/^The audit found no clear strengths to report\. First fix this: “Fix shield\.secret”/);
     expect(plan.verdict).toBe("critical-issues");
   });
 
@@ -214,13 +215,13 @@ describe("chair, with the LLM", () => {
     const row = [...plan.now, ...plan.next, ...plan.later].find((i) => i.findingId === "shield.hsts")!;
     expect(row.severity).toBe("medium");
     // The doubt quotes the critic's reason (the position's evidence), not the ruling meant for the winner.
-    expect(row.why).toMatch(/The critic doubted this: The header is already sent with a one-year max-age\.$/);
+    expect(row.why).toMatch(/A second review doubted this: The header is already sent with a one-year max-age\.$/);
     expect(row.why).not.toMatch(/Use a hash/);
     // A chair answer's own why keeps the doubt.
     const llm = fakeLlm(() => ({ now: ["shield.hsts"], next: ["searchability.desc"], later: [], items: [{ findingId: "shield.hsts", why: "Affects every visitor and blocks safe connections.", checkIt: "Check the headers." }], summary: "" }));
     const chaired = await chair.plan(input([measured, desc], [refute]), llm);
     const crow = [...chaired.now, ...chaired.next, ...chaired.later].find((i) => i.findingId === "shield.hsts")!;
-    expect(crow.why).toBe("Affects every visitor and blocks safe connections. The critic doubted this: The header is already sent with a one-year max-age.");
+    expect(crow.why).toBe("Affects every visitor and blocks safe connections. A second review doubted this: The header is already sent with a one-year max-age.");
     const guessed = await chair.plan(input([hsts, desc], [ruling("shield.hsts", "searchability.desc", "b", ["refuted", "confirmed"])]));
     expect([...guessed.now, ...guessed.next, ...guessed.later].some((i) => i.findingId === "shield.hsts")).toBe(false);
   });
@@ -238,8 +239,9 @@ describe("chair: a fault that stops the page being listed", () => {
   const rest = [hi("speed.hero", "speed", "hero_image"), hi("access.buttons", "access", "button_names"), hi("access.headings", "access", "headings")];
 
   it("puts a confirmed fault that stops the page being listed first among items of the same severity", async () => {
-    expect(ids((await chair.plan(input([crit, ...rest, canon]))).now)).toEqual(["shield.secret", "searchability.canonical_elsewhere", "speed.hero"]);
-    expect(ids((await chair.plan(input([crit, ...rest, { ...canon, confidence: "likely" }]))).now)).toEqual(["shield.secret", "speed.hero", "access.buttons"]);
+    // Equal items fall back to id order.
+    expect(ids((await chair.plan(input([crit, ...rest, canon]))).now)).toEqual(["shield.secret", "searchability.canonical_elsewhere", "access.buttons"]);
+    expect(ids((await chair.plan(input([crit, ...rest, { ...canon, confidence: "likely" }]))).now)).toEqual(["shield.secret", "access.buttons", "access.headings"]);
   });
 
   it("keeps it in NOW when the chair model lists it later", async () => {
@@ -259,5 +261,92 @@ describe("chair: a fault that stops the page being listed", () => {
     const llm = fakeLlm(() => ({ now: ["speed.hero", "access.buttons", "shield.hsts"], next: [id], later: [], items: [], summary: "" }));
     expect(ids((await chair.plan(input([...three, other]), llm)).now)).toEqual(["speed.hero", "access.buttons", "shield.hsts"]);
     expect(llm.calls[0].task).not.toContain("stops this page being listed in search");
+  });
+});
+
+describe("chair: NOW holds measured findings", () => {
+  const reading = finding({ id: "content.helpful_gaps", room: "content", target: "body_copy", confidence: "hypothesis", impact: "high" });
+  const m = (id: string, room: Finding["room"], target: Finding["target"]) => finding({ id, room, target, confidence: "confirmed" });
+  const measured = [m("speed.caching", "speed", "caching"), m("shield.csp_missing", "shield", "csp_header"), m("access.landmarks", "access", "landmarks"), m("speed.redirects", "speed", "redirects")];
+
+  it("keeps a reading no code check backs out of NOW, whatever the chair lists", async () => {
+    expect(ids((await chair.plan(input([reading, ...measured]))).now)).not.toContain("content.helpful_gaps");
+    const llm = fakeLlm(() => ({
+      now: ["content.helpful_gaps", "speed.caching", "shield.csp_missing"],
+      next: ["access.landmarks", "speed.redirects"],
+      later: [],
+      items: [],
+      summary: "Your pages load over HTTPS. First fix the generic text, because visitors want proof. Then address caching and the security policy. Verdict: strong foundation.",
+    }));
+    const plan = await chair.plan(input([reading, ...measured]), llm);
+    expect(ids(plan.now)).toEqual(["speed.caching", "shield.csp_missing", "access.landmarks"]);
+    expect(ids(plan.next)[0]).toBe("content.helpful_gaps");
+    expect(plan.summary).not.toMatch(/generic text/);
+    expect(llm.calls[0].task).toContain("a reading, not a measurement");
+  });
+
+  it("orders equal findings the same way whatever order the rooms finished in", async () => {
+    expect(ids((await chair.plan(input(measured))).now)).toEqual(ids((await chair.plan(input([...measured].reverse()))).now));
+  });
+});
+
+describe("chair: the summary says what was not checked", () => {
+  it("ends every summary with what was not checked, in code", async () => {
+    const cov = finding({
+      id: "access.audit_coverage",
+      room: "access",
+      target: "audit_coverage",
+      kind: "advisory",
+      status: "not-measured",
+      severity: "info",
+      title: "Not tested here: keyboard order, screen-reader announcements, zoom, hover and outlines",
+    });
+    const rel: RoomResult = { ...result("relevance", null, 3), degraded: { reason: "low_coverage", detail: "x" } };
+    const slow = finding({ id: "speed.caching", room: "speed", target: "caching", confidence: "confirmed" });
+    const llm = fakeLlm(() => ({
+      now: ["speed.caching"],
+      next: [],
+      later: [],
+      items: [],
+      summary: "Your page is served over HTTPS. First fix caching, because repeat visits reload every file. Everything could be checked. Verdict: strong foundation.",
+    }));
+    const args = input([slow, cov], [], [rel]);
+    for (const plan of [await chair.plan(args), await chair.plan(args, llm)]) {
+      expect(plan.summary).toMatch(/This audit read one page, once\./);
+      expect(plan.summary).toMatch(/Not checked: the reading of your message \(the page's HTML gave it too little to read\); keyboard order/);
+      expect(plan.summary).not.toMatch(/everything could be checked/i);
+    }
+    expect(llm.calls[0].task).not.toMatch(/Rooms that could not fully check/);
+  });
+});
+
+describe("chair: plan rows an owner can act on", () => {
+  it("writes code-built rows in owner words, whole sentences and a check the owner can do", async () => {
+    const long =
+      "Rewrite the description as one sentence that says what this page offers. In plain words: search results show this line under your title. Why it matters: " +
+      "a clear line earns the click. ".repeat(20);
+    const meta = finding({ id: "searchability.description_quality", room: "searchability", target: "meta_description", action: "change", severity: "low", recommendation: long, mergedFrom: ["searchability", "relevance"] });
+    const plan = await chair.plan(input([meta]));
+    const row = [...plan.next, ...plan.later][0];
+    expect(row.why.length).toBeLessThanOrEqual(400);
+    expect(row.why).toMatch(/[.!?]$|\.\.\.$/);
+    expect(row.why).toContain("Two separate checks found this.");
+    expect(row.why).not.toMatch(/Raised by|Agreed with|critic|Searchability|Relevance/);
+    expect(row.checkIt).toMatch(/View page source/);
+  });
+
+  it("does not list as working what a plan row asks to change", async () => {
+    const keep = finding({ id: "text-slop.specific_copy", room: "text-slop", target: "body_copy", kind: "strength", action: "keep", severity: "info", title: "4 of 4 sampled paragraphs name a person, place, number or product" });
+    const fix = finding({ id: "content.hard_to_read", room: "content", target: "body_copy", action: "change", confidence: "confirmed" });
+    expect((await chair.plan(input([keep, fix]))).working).not.toContain(keep.title);
+  });
+
+  it("gives the app's own checks an owner check, shows a minor row's impact as medium at most, and drops process words", async () => {
+    const wordy = finding({ id: "access.wordy_button_names", room: "access", target: "button_names" });
+    expect((await chair.plan(input([wordy]))).now[0].checkIt).not.toMatch(/PageSpeed/);
+    const minor = finding({ id: "speed.quick", room: "speed", target: "caching", severity: "low", impact: "high" });
+    expect((await chair.plan(input([minor]))).now[0].impact).toBe("medium");
+    const llm = fakeLlm(() => ({ now: ["shield.hsts"], next: [], later: [], items: [{ findingId: "shield.hsts", why: "The critic ruled for Speed first.", checkIt: "" }], summary: "" }));
+    expect((await chair.plan(input([hsts]), llm)).now[0].why).toBe("Affects every visitor and blocks the browser's built-in protections.");
   });
 });

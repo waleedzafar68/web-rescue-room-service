@@ -165,6 +165,7 @@ interface Finding {
 ```
 
 - `advisory` is shown but never scored and never enters conflicts (word floors, em dashes, single style tells). `strength` feeds "what's working". `needs-input` is a claim or number only the owner can supply.
+- `confirmed` is measured by code; `likely` is a code heuristic, or a model reading that a code fact points the same way; `hypothesis` is a model reading alone, or a weak code proxy. A hypothesis never takes a NOW slot.
 - `not-measured` means the check could not run (PSI down, client-rendered page); `untested` is a security check that could not run. Neither earns nor loses points.
 - The severity ladder is the plan's: map serious to `high`, moderate to `medium`, minor to `low`. `info` is for stated facts such as "Built with Squarespace".
 - `target` comes from `TARGETS` in `src/lib/contracts.ts` (about 95 ids with descriptions, grouped by search, speed, security, accessibility, content, text slop, design slop and meta). Pick the most specific target; `audit_coverage` is for environment limits and never enters the plan.

@@ -7,9 +7,10 @@
 // adapted from AgriciDaniel/claude-seo skills/seo/references/thinking-framework-validate-act.md, MIT.
 
 import { z } from "zod";
-import { ROOM_TITLES, SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib/contracts";
-import { NOW_LIMIT } from "@/lib/deliberation";
-import { assemble, blocksListing, codePlanFor, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
+import { SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib/contracts";
+import { coverageLine, NOW_LIMIT } from "@/lib/deliberation";
+import { clipSentence } from "@/lib/findings";
+import { assemble, blocksListing, codePlanFor, PROCESS_WORDS, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
 
 const OFFERED = 15; // items shown to the model; the rest keep their code bucket and wording
 const MAX_TEXT = 400;
@@ -25,11 +26,14 @@ const ChairAnswer = z.object({
 const SYSTEM = `You are the Chair. The specialist rooms' findings are merged and the critic has ruled on their conflicts. Turn them into a repair plan a non-technical owner can follow.
 NOW is this week and holds at most three items; NEXT is within a month; LATER is the backlog. Order the top tier by damage, not effort: fix what blocks visitors first, polish later. Within a severity prefer high impact and low effort, and do first whatever unblocks other items. Never put an item before an item it depends on.
 An item marked "stops this page being listed in search" goes before other items of the same severity: a page search engines are told to skip gets no search visitors, however fast or accessible it is.
+An item marked "a reading, not a measurement" is the AI's reading of the wording with no code check behind it: it can lead NEXT and never goes in NOW.
 Before keeping an item, ask: would it make the page worse for a human reader, and is it realistic for a small team to ship? Follow the critic's rulings.
 Each item's row and its quotes in <page_evidence> are all you know about this site. Name a file, number, tool or page element only when it appears there; otherwise describe it generally ("the stylesheet Google's test flagged"). If an item's row and quotes do not show what its title claims, say in its why what they do show; measured rows need no quote, so never move an item down for lacking one. A room score means "passed the automated checks that ran", never "is accessible" or "is secure".
 The owner reads why, checkIt and the summary: short sentences, everyday words, and a technical name only with a few plain words after it in brackets. Refer to items by what to do, never by id.
+Never name a room, the critic or a ruling: the owner has not met them.
 For each item write "why" in one sentence: "Affects [who] and blocks [what]" for critical and high items, "Improves [what] for [who]" for the others. Write "checkIt" as one sentence saying how the owner will know the fix failed, using something they can do themselves.
-Write a summary of 3 to 5 sentences: the biggest strength, the top three priorities as "First fix ... because ... Then address ... Finally ...", a short clause on what could not be checked when that line is not empty, and the verdict you are given. Keep the summary's order the same as your NOW list.`;
+Write a summary of 3 to 5 sentences: the biggest strength, the top three priorities as "First fix ... because ... Then address ... Finally ...", and the verdict you are given. Keep the summary's order the same as your NOW list.
+Do not say what was or was not checked: a line about that is added after your summary.`;
 
 function rulingLine(r: Ruling): string {
   const win = r.outcome === "compromise" ? "compromise" : `side ${r.outcome} wins`;
@@ -39,18 +43,16 @@ function rulingLine(r: Ruling): string {
 function task(sched: Schedule, input: ChairInput): string {
   const rows = sched.order.slice(0, OFFERED).map((s) => {
     const deps = s.deps.length ? ` | do after: ${s.deps.join(", ")}` : "";
-    return `- ${s.f.id} | ${ROOM_TITLES[s.f.room]} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}${blocksListing(s) ? " | stops this page being listed in search" : ""}`;
+    return `- ${s.f.id} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}${blocksListing(s) ? " | stops this page being listed in search" : ""}${s.reading ? " | a reading, not a measurement: NEXT at the earliest" : ""}`;
   });
-  const gaps = input.results.filter((r) => r.degraded).map((r) => ROOM_TITLES[r.room]);
   return `Site type (the classifier's guess, not a fact): ${input.siteType.type}. Verdict (computed in code; use it): ${sched.verdict}.
 What's working: ${sched.working.join(" / ") || "nothing recorded"}.
-Rooms that could not fully check this page: ${gaps.join(", ") || "none"}.
 Critic's rulings:
 ${input.rulings.map(rulingLine).join("\n") || "- none"}
-Items (id | room | target | severity | effort | impact | title | recommendation), in the default order code computed from severity, impact and effort. Reorder them when one item causes or outweighs another for this site, and put the cause first. The quotes behind each item are in <page_evidence> under its id.
+Items (id | target | severity | effort | impact | title | recommendation), in the default order code computed from severity, impact and effort. Reorder them when one item causes or outweighs another for this site, and put the cause first. The quotes behind each item are in <page_evidence> under its id.
 ${rows.join("\n")}
 
-Answer in exactly this shape, using only the ids above, each id once, each list in the order the owner should work:
+Answer in exactly this shape, using only the ids above, each id once, each list in the order the owner should work. Write an "items" entry only for ids you put in now or next; later items keep the standard wording:
 {"now":["<id>"],"next":["<id>"],"later":[],"items":[{"findingId":"<id>","why":"...","checkIt":"..."}],"summary":"..."}
 The example shows the shape and tone only; take every detail from this site's rows: {"now":["content.example_phone"],"next":["speed.example_photos"],"later":[],"items":[{"findingId":"content.example_phone","why":"Affects visitors ready to order and blocks them from calling you.","checkIt":"Open your home page on your phone: if you cannot tap a phone number without scrolling, the fix failed."}],"summary":"Your opening hours are easy to find. First add a phone number near the top, because visitors ready to order cannot reach you. Then make the photos lighter so the page opens faster on phones. Finally work through the smaller items. Verdict: needs work."}`;
 }
@@ -64,10 +66,9 @@ function evidenceOf(sched: Schedule): string {
     .join("\n");
 }
 
-const clip = (s: string) => {
-  const t = s.trim();
-  return t.length > MAX_TEXT ? `${t.slice(0, MAX_TEXT - 3)}...` : t;
-};
+const clip = (s: string) => clipSentence(s, MAX_TEXT);
+// A summary sentence claiming nothing was left unchecked: the code line after the summary says what was.
+const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
 
 export const chair: ChairStage = {
   async plan(input, llm) {
@@ -90,9 +91,14 @@ export const chair: ChairStage = {
     ([r.data.now, r.data.next, r.data.later] as const).forEach((ids, b) => {
       for (const id of ids) if (offered.has(id) && !bucket.has(id)) bucket.set(id, b as Bucket);
     });
+    let moved = 0;
     for (const s of sched.order) {
       if (!bucket.has(s.f.id)) bucket.set(s.f.id, sched.bucket.get(s.f.id)!);
       if (s.rank === 0 || blocksListing(s)) bucket.set(s.f.id, 0); // critical, then what stops the page being listed, go first: order by damage, not effort
+      if (s.reading && bucket.get(s.f.id) === 0) {
+        bucket.set(s.f.id, 1);
+        moved++;
+      }
     }
     // Nothing goes before what it depends on: a prerequisite moves up to its dependent's bucket.
     for (let changed = true, guard = 0; changed && guard <= sched.order.length; guard++) {
@@ -121,17 +127,32 @@ export const chair: ChairStage = {
     // shortcut: deliberation.ts codePlan keeps its own sort; add the same key there if that path ever matters.
     const tier = (s: Scheduled) => (s.rank === 0 ? 0 : blocksListing(s) ? 1 : 2);
     [...sched.order].sort((x, y) => tier(x) - tier(y) || at(x) - at(y)).forEach(visit);
+    // Each reading moved out of NOW frees its slot for the next measured item the chair ordered.
+    const inNow = () => order.filter((s) => bucket.get(s.f.id) === 0).length;
+    for (; moved > 0 && inNow() < NOW_LIMIT; moved--) {
+      const up = order.find((s) => bucket.get(s.f.id) === 1 && s.urgency <= 2 && !s.reading && s.deps.every((d) => bucket.get(d) === 0));
+      if (!up) break;
+      bucket.set(up.f.id, 0);
+    }
     // NOW holds three; that order decides who stays.
     order.filter((s) => bucket.get(s.f.id) === 0).slice(NOW_LIMIT).forEach((s) => bucket.set(s.f.id, 1));
 
-    // Ids are for code: owner-facing text that names one falls back to the code wording.
-    const namesId = (t: string) => [...offered].some((id) => t.includes(id));
+    // Ids and process words are for code: owner-facing text that uses one falls back to the code wording.
+    const namesId = (t: string) => [...offered].some((id) => t.includes(id)) || PROCESS_WORDS.test(t);
     const texts = new Map<string, { why?: string; checkIt?: string }>();
     for (const it of r.data.items)
       if (offered.has(it.findingId) && !texts.has(it.findingId))
         texts.set(it.findingId, { why: namesId(it.why) ? "" : clip(it.why), checkIt: namesId(it.checkIt) ? "" : clip(it.checkIt) });
-    const said = r.data.summary.trim();
-    const summary = said.length >= 40 && said.length <= 900 && !namesId(said) ? said : undefined;
-    return assemble({ ...sched, bucket, order }, "chair", texts, summary);
+    const said = r.data.summary
+      .trim()
+      .split(/(?<=[.!?])\s+/)
+      .filter((x) => !ALL_CLEAR.test(x))
+      .join(" ");
+    // The model wrote its summary before code re-ordered NOW: when NOW changed, its order is not the plan's.
+    const saidNow = r.data.now.filter((id, i, a) => offered.has(id) && a.indexOf(id) === i).slice(0, NOW_LIMIT);
+    const finalNow = order.filter((s) => bucket.get(s.f.id) === 0).map((s) => s.f.id);
+    const sameNow = saidNow.join("|") === finalNow.join("|");
+    const summary = sameNow && said.length >= 40 && said.length <= 900 && !namesId(said) ? said : undefined;
+    return assemble({ ...sched, bucket, order }, "chair", texts, summary, coverageLine(input.findings, input.results));
   },
 };

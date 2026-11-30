@@ -5,7 +5,9 @@
 import {
   ROOM_TITLES,
   type ActionPlan,
+  type AuditRoomId,
   type Conflict,
+  type DegradedReason,
   type Finding,
   type PlanItem,
   type RoomResult,
@@ -39,14 +41,46 @@ export function codeRulings(conflicts: Conflict[]): Ruling[] {
       ruling:
         c.rule ??
         (winner
-          ? `${ROOM_TITLES[winner.room]}'s point is more severe, so it goes first.`
-          : "Both points stand: do the one that protects visitors first, then check the other."),
-      reason: "Ruled by code because no AI ruling was available: the more severe finding wins and a tie becomes a compromise.",
+          ? `The more serious finding (${winner.severity} against ${(winner === c.a ? c.b : c.a).severity}) goes first: ${winner.recommendation}`
+          : `Both findings are rated ${c.a.severity}, so neither change goes ahead alone: make one change to ${c.a.target.replace(/_/g, " ")} that meets both points.`),
+      reason: winner ? "Decided by a fixed rule: the more serious finding goes first." : "Decided by a fixed rule: equal findings are both kept.",
       tradeoff: c.tradeoff,
       severity: stronger(c.a.severity, c.b.severity),
       by: "code",
     };
   });
+}
+
+// What a degraded room could not do, in owner words: never a room name.
+const TOPIC: Record<AuditRoomId, string> = {
+  searchability: "search and sharing tags",
+  speed: "page speed",
+  shield: "the security checks",
+  access: "accessibility in a real browser",
+  relevance: "the reading of your message",
+  content: "the reading of your text",
+  "text-slop": "the check for generic wording",
+  "design-slop": "the design check",
+  coach: "the comparison with leading sites",
+  scout: "the site type",
+};
+const REASON: Record<DegradedReason, string> = {
+  llm_unavailable: "the AI reading did not run",
+  psi_unavailable: "Google's test did not run",
+  low_coverage: "the page's HTML gave it too little to read",
+  timeout: "it ran out of time",
+  error: "it failed",
+  not_built: "not available",
+};
+
+// The plan summary's closing line on what was not checked, written by code from the run's own results.
+export function coverageLine(findings: Finding[], results: RoomResult[]): string {
+  const parts = results.filter((r) => r.degraded).map((r) => `${TOPIC[r.room]} (${REASON[r.degraded!.reason]})`);
+  const cov = findings.find((f) => f.target === "audit_coverage" && f.status !== "measured" && f.title.includes(":"));
+  if (cov) parts.push(cov.title.slice(cov.title.indexOf(":") + 1).trim().replace(/[.\s]+$/, ""));
+  const n = results.reduce((k, r) => k + (r.working?.lines.filter((l) => l.result === "not-measured").length ?? 0), 0);
+  if (n) parts.push(`${n} scored check${n === 1 ? "" : "s"} marked "not measured" on the cards`);
+  return ["This audit read one page, once.", ...(parts.length ? [`Not checked: ${parts.slice(0, 3).join("; ")}.`] : [])].join(" ");
 }
 
 const IMPACT_RANK = { high: 0, medium: 1, low: 2 } as const;
@@ -80,7 +114,7 @@ export function codePlan(findings: Finding[], rulings: Ruling[], results: RoomRe
       (a, b) =>
         rank(a) - rank(b) || IMPACT_RANK[a.impact] - IMPACT_RANK[b.impact] || EFFORT_RANK[a.effort] - EFFORT_RANK[b.effort],
     );
-  const urgent = candidates.filter((f) => rank(f) <= 2);
+  const urgent = candidates.filter((f) => rank(f) <= 2 && f.confidence !== "hypothesis");
   const now = urgent.slice(0, NOW_LIMIT);
   const rest = candidates.filter((f) => !now.includes(f));
   const next = rest.slice(0, 7);
@@ -97,9 +131,9 @@ export function codePlan(findings: Finding[], rulings: Ruling[], results: RoomRe
     now: now.map((f) => toItem(f, findings)),
     next: next.map((f) => toItem(f, findings)),
     later: later.map((f) => toItem(f, findings)),
-    summary: top.length
-      ? `Ordered by code from the rooms' findings, most damaging first. Start with: ${top.join("; ")}.`
-      : "The rooms found nothing urgent to fix.",
+    summary: `${
+      top.length ? `Ordered by code from the rooms' findings, most damaging first. Start with: ${top.join("; ")}.` : "The rooms found nothing urgent to fix."
+    } ${coverageLine(findings, results)}`,
     verdict,
     working,
     by: "code",
