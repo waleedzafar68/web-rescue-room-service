@@ -7,6 +7,7 @@
 import { load } from "cheerio";
 import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
+import { isHomePage } from "@/lib/collect/headline";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore } from "@/lib/score";
 import { ADDRESSES_AGENTS, LINK_LIKE, shareIn, wordCount } from "../relevance/terms";
@@ -36,6 +37,18 @@ import {
 } from "./signals";
 
 const cut = (s: string, n = 300) => (s.length > n ? s.slice(0, n) : s);
+// Words of the text, with a line of four or more words that repeats (a block printed several times) counted once.
+function uniqueWordCount(text: string): number {
+  const seen = new Set<string>();
+  let n = 0;
+  for (const line of text.split("\n")) {
+    const w = wordCount(line);
+    if (w >= 4 && seen.has(line)) continue;
+    seen.add(line);
+    n += w;
+  }
+  return n;
+}
 function fact(id: string, value: FactValue, label: string, source: Fact["source"] = "html", evidence?: string | null): Fact {
   return evidence ? { id, value, source, label, evidence: cut(evidence) } : { id, value, source, label };
 }
@@ -60,17 +73,18 @@ export const room: Room = {
     const title = $("title").first().text().replace(/\s+/g, " ").trim();
     const linkFact = (k: keyof typeof links, label: string) => fact(`content.link_${k}`, links[k] !== null, label, "html", links[k]);
     const letter = letterOpening(ctx.html);
-    const empty = emptyStateLine(main.text);
+    // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
+    const empty = emptyStateLine(main.pageText);
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
 
     return [
       fact("content.extraction_method", main.method, "How the main text was extracted", "derived"),
-      fact("content.word_count", words, "Words of main text in the server HTML", "derived"),
+      fact("content.word_count", uniqueWordCount(main.text), "Words of main text in the server HTML (a repeated block counted once)", "derived"),
       fact("content.main_text_excerpt", cut(main.text, 6000), "Main text of the page (start)"),
       fact("content.js_shell", words < 50 && jsSignals.length > 0, "Main text needs JavaScript to appear", "derived"),
       fact("content.js_signals", jsSignals, "Signs the page is built in the browser", "html"),
-      fact("content.is_home_page", new URL(ctx.finalUrl).pathname.replace(/\/+$/, "") === "", "Audited page is the home page", "derived"),
+      fact("content.is_home_page", isHomePage(ctx), "Audited page is the home page", "derived"),
       fact("content.lang", lang, "Declared page language"),
       fact("content.is_english", english, "Text reads as English (readability and spelling need it)", "derived"),
       fact("content.flesch_reading_ease", read?.fre ?? null, "Flesch Reading Ease (higher is easier)", "derived"),

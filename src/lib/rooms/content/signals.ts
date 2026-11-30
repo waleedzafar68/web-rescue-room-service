@@ -343,16 +343,29 @@ const EMPTY_LINE = new RegExp(
   String.raw`^(?:0\s+(?:[\p{L}-]+\s+)?(?:${LIST_NOUN}|found)\b|no\s+(?:[\p{L}-]+\s+){0,2}${LIST_NOUN}(?:\s+(?:found|available))?\b|(?:loading|please wait)\s*(?:…|\.{1,3})?$|.*\b(?:showing|found)\s+0\b)`,
   "iu",
 );
+// Any language: a short line that opens with a count of zero and a word, and holds no other digit. Not a comment or like counter.
+const ZERO_COUNT = /^[\s(\[（]*0\s+\p{L}[^\d]*$/u;
+const COUNTER_WORD = /\b(comments?|replies|likes|shares|views|votes|reactions|followers)\b/i;
 export function emptyStateLine(text: string): string | null {
-  return text.split("\n").map((l) => l.trim()).find((l) => wordCount(l) <= 8 && EMPTY_LINE.test(l)) ?? null;
+  return (
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => wordCount(l) <= 8 && (EMPTY_LINE.test(l) || (ZERO_COUNT.test(l) && !COUNTER_WORD.test(l)))) ?? null
+  );
 }
 
+// The alt attribute read from the snippet's own text: the snippet can be cut inside a later
+// attribute, where a parser finds no element at all.
+const SNIPPET_ALT = /^\s*<img\b[^>]*?\salt\s*=\s*(["'])([\s\S]*?)\1/i;
 export function mainImageInHtml(html: string, snippet: string | null): boolean | null {
   if (!snippet) return null;
-  const img = load(snippet)("img").first();
-  if (!img.length || !/^\s*<img\b/i.test(snippet)) return null;
+  const m = SNIPPET_ALT.exec(snippet);
+  if (!m) return null;
+  // Decode entities as a parser would (&amp; is &).
+  const raw = load(`<img alt=${m[1]}${m[2]}${m[1]}>`)("img").attr("alt") ?? "";
   // Lighthouse cuts long values with "…"; the PSI trim cuts a long snippet with "...".
-  const alt = (img.attr("alt") ?? "").replace(/\s+/g, " ").trim().replace(/(?:…|\.\.\.)$/, "").trim();
+  const alt = raw.replace(/\s+/g, " ").trim().replace(/(?:…|\.\.\.)$/, "").trim();
   if (alt.length < 3) return null;
   const $ = load(html);
   const lower = alt.toLowerCase();

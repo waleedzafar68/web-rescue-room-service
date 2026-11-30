@@ -10,6 +10,7 @@ import type { AnyNode, Element } from "domhandler";
 import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
 import { isVerbatim } from "@/lib/llm";
+import { isHomePage, pageH1s } from "@/lib/collect/headline";
 import { emptyStateLine, extractMain, IMAGE_NOT_IN_HTML, looksEnglish, mainImageInHtml, PARTIAL_HTML } from "../content/signals";
 import { headlineOf } from "../coach/extract";
 import { blockText } from "../scout/text";
@@ -78,8 +79,10 @@ export const room: Room = {
   async collect(ctx): Promise<Fact[]> {
     const $ = load(ctx.html);
     const title = clean($("title").first().text());
-    // The first H1 with text, read as the coach reads it (a <br> is a space, a repeated copy is dropped).
-    const h1El = $("h1").toArray().find((el) => clean($(el).text()));
+    // The first H1 of the page itself with text (not one in a cookie pop-up), read as the coach reads
+    // it (a <br> is a space, a repeated copy is dropped).
+    const h1El = pageH1s($).find((el) => clean($(el).text()));
+    const h1InDialogOnly = !h1El && $("h1").toArray().some((el) => clean($(el).text()));
     const head = h1El ? headlineOf($, h1El) : { headline: "", rest: "" };
     const h1 = head.headline || null;
     const subline = h1El ? underHeadline($, h1El, head.rest).join(" ") || null : null;
@@ -90,7 +93,8 @@ export const room: Room = {
       .filter(Boolean)
       .slice(0, 8);
     // Main text (Defuddle, else strip-tags) without the headline, so the H1 cannot vouch for the title.
-    const main = (await extractMain(ctx.html, ctx.finalUrl)).text;
+    const extracted = await extractMain(ctx.html, ctx.finalUrl);
+    const main = extracted.text;
     const h1Lines = new Set(h1El ? [h1, clean($(h1El).text()), ...blockText(h1El).split("\n")] : []);
     const body = h1 ? main.split("\n").filter((l) => !h1Lines.has(l)).join("\n") : main;
     const words = wordCount(body);
@@ -99,19 +103,21 @@ export const room: Room = {
     const facts: Fact[] = [
       fact("rel.title", title || null, "Page title", "html", title),
       fact("rel.h1", h1, "Main headline (first H1)", "html", h1 ?? undefined),
+      fact("rel.h1_in_dialog_only", h1InDialogOnly, "The page's only main heading (H1) is inside a pop-up"),
       fact("rel.meta_description", description, "Meta description", "html", description ?? undefined),
       fact("rel.headings", headings, "First subheadings (H2, H3)"),
       fact("rel.body_word_count", words, "Words of body text in the server HTML"),
       fact("rel.top_body_terms", top, "Words the page text uses most"),
       fact("rel.page_excerpt", cut(firstWords(body, 400), 3000), "Opening text of the page"),
       fact("rel.subline", subline, "Line under the headline", "html", subline ?? undefined),
-      fact("rel.is_home_page", new URL(ctx.finalUrl).pathname.replace(/\/+$/, "") === "", "Audited page is the home page", "derived"),
+      fact("rel.is_home_page", isHomePage(ctx), "Audited page is the home page", "derived"),
       fact("rel.reads_english", looksEnglish($("html").attr("lang")?.trim() || null, body), "Text reads as English", "derived"),
     ];
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
     facts.push(fact("rel.main_image_in_html", mainImageInHtml(ctx.html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : undefined));
-    const empty = emptyStateLine(body);
+    // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
+    const empty = emptyStateLine(extracted.pageText);
     facts.push(fact("rel.empty_state", empty, "A line of the server HTML that reads as an empty list (\"0 results\", \"Loading\")", "html", empty ?? undefined));
 
     const measurable = words >= 30;
@@ -225,20 +231,24 @@ export const room: Room = {
           recommendation: `Rewrite the title around what the page is actually about; its text uses words like ${listTerms(val("rel.top_body_terms"))} most.`,
           evidence: title ? [cut(title, 200)] : undefined,
         });
-      if (!h1)
+      if (!h1) {
+        const inPopup = val("rel.h1_in_dialog_only") === true;
         add({
           id: "relevance.h1_missing",
           kind: "issue",
-          title: "No main headline (H1) says what the page is about",
+          title: inPopup ? "The page's only main heading (H1) is inside a pop-up, not in the page itself" : "No main headline (H1) says what the page is about",
           severity: "medium",
           confidence: "confirmed",
-          factIds: ["rel.h1"],
+          factIds: inPopup ? ["rel.h1", "rel.h1_in_dialog_only"] : ["rel.h1"],
           target: "headings",
           action: "add",
           effort: "hours",
           impact: "medium",
-          recommendation: "Add one H1 headline at the top that names what the page offers, using the same words as the title.",
+          recommendation: inPopup
+            ? "Add one H1 headline in the page itself that names what the page offers, and give the pop-up's title a lower heading level."
+            : "Add one H1 headline at the top that names what the page offers, using the same words as the title.",
         });
+      }
       else if (!h1Shared.length)
         add({
           id: "relevance.headline_off_topic",

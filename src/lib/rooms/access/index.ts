@@ -12,6 +12,7 @@ import { blankAlt } from "@/lib/collect/alt";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
 import { jsShellSignals } from "../content/signals";
+import { blockText } from "../scout/text";
 import { promptFacts, rebuttal } from "../speed";
 import {
   ACCESS_SYSTEM,
@@ -70,6 +71,12 @@ function hasName($: CheerioAPI, el: El): boolean {
 const TOGGLE_VERB = /^(toggle|show|hide|expand|collapse|open|close)\b/i;
 // Words that make an image link's alt text a call to act (an advert line), not a long product name.
 const SENTENCE_VERB = /\b(sign up|subscribe|register|join|book|buy|order|get|find out|learn|discover|download|apply|call|click|try|visit|claim|donate|now)\b/i;
+// A line spoken to the reader. Not "us", which also matches "US".
+const ADDRESSES_READER = /\b(you|your|yours|our|we)\b/i;
+// A sentence, not a long name: eight words or more with end punctuation, a call to act or words to the reader.
+const isSentence = (alt: string) => alt.split(/\s+/).filter(Boolean).length >= 8 && (/[.!?]$/.test(alt) || SENTENCE_VERB.test(alt) || ADDRESSES_READER.test(alt));
+// A script's show/hide hook on a button whose state is added after load (data-menu-toggle, data-collapse-target).
+const TOGGLE_ATTR = /(^|-)(toggle|collapse|accordion|expand|disclosure)(-|$)/i;
 
 // The longest run of leading words that four or more show/hide button names share, leaving at
 // least one word that differs. Names of four or more words, grouped by their first three.
@@ -89,8 +96,9 @@ export function sharedOpening(names: string[]): { words: string; count: number }
   return { words: best[0].slice(0, k).join(" "), count: best.length };
 }
 
-// The plan's static rule list, read from server HTML (no JavaScript ran).
-export function htmlFacts(html: string): Fact[] {
+// The plan's static rule list, read from server HTML (no JavaScript ran). `at` resolves relative
+// link addresses; without it they resolve against a placeholder base.
+export function htmlFacts(html: string, at?: { url: string; finalUrl: string }): Fact[] {
   const $ = load(html, { sourceCodeLocationInfo: true });
   // Hidden from assistive tech when the element or any ancestor is aria-hidden (as axe-core treats
   // it), e.g. a newsletter form's honeypot field.
@@ -146,7 +154,9 @@ export function htmlFacts(html: string): Fact[] {
     ),
   ];
   push("generic_link_texts", generic.slice(0, 10), "Links whose text does not say where they go");
-  push("link_text_sample", [...new Set(linkTexts.filter((t) => t && t.length <= 80))].slice(0, 30), "Link texts on the page (first 30)");
+  // Block-aware, so two lines of one link read with a space between them, as the browser shows them.
+  const sampleTexts = links.map((el) => norm(blockText(el)));
+  push("link_text_sample", [...new Set(sampleTexts.filter((t) => t && t.length <= 80))].slice(0, 30), "Link texts on the page (first 30)");
 
   push("link_count", links.length, "Links on the page");
 
@@ -167,14 +177,24 @@ export function htmlFacts(html: string): Fact[] {
     return alt && !named && !shown && (!own || own.toLowerCase() === alt.toLowerCase()) ? [`${clip(alt, 120)} -> ${clip(($(el).attr("href") ?? "").trim(), 100)}`] : [];
   });
   push("image_links", [...new Set(imageLinks)].slice(0, 10), "Image links: alt text and where the link goes (first 10)");
+  const sentences = [...new Set(imageLinks)].filter((e) => isSentence(e.slice(0, e.lastIndexOf(" -> ")).trim())).sort((a, b) => b.length - a.length);
+  push("image_link_sentence_count", sentences.length, "Image links whose alt text reads out a sentence");
+  push("image_link_sentences", sentences.slice(0, 5), "Image links whose alt text reads out a sentence (first 5, longest first)");
 
   // Button names, as a screen reader would announce them.
   const buttons = $("button, [role=button], input[type=button i], input[type=submit i]").toArray().filter(visible);
   const buttonName = (el: El) => norm($(el).attr("aria-label") ?? "") || norm($(el).text()) || norm($(el).attr("value") ?? "");
   const names = [...new Set(buttons.map(buttonName).filter(Boolean))];
   push("button_name_sample", names.slice(0, 30).map((t) => clip(t, 120)), "Button names on the page (first 30)");
-  // Only buttons that show or hide something (aria-expanded or aria-controls): their state already says so.
-  const toggleNames = [...new Set(buttons.filter((el) => $(el).is("[aria-expanded], [aria-controls]")).map(buttonName).filter(Boolean))];
+  // Only buttons that show or hide something: aria-expanded or aria-controls, a name that starts
+  // "toggle", or a script's toggle attribute (the state is added after load). Their state says so.
+  const showHide = (el: El) =>
+    $(el).is("[aria-expanded], [aria-controls]") ||
+    /^toggle\b/i.test(buttonName(el)) ||
+    Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).some(
+      ([a, v]) => TOGGLE_ATTR.test(a) && (!/^data-(bs-)?toggle$/i.test(a) || /^(collapse|dropdown)$/i.test(v.trim())),
+    );
+  const toggleNames = [...new Set(buttons.filter(showHide).map(buttonName).filter(Boolean))];
   const opening = sharedOpening(toggleNames);
   push("button_shared_opening", opening?.words ?? null, "Words that several show/hide buttons all start with");
   push("button_shared_opening_count", opening?.count ?? 0, "Show/hide buttons that start with the same words");
@@ -196,6 +216,41 @@ export function htmlFacts(html: string): Fact[] {
   push("tab_links", tabLinks.length, "Links coded as tabs (tab-script attributes, two or more together)", tabLinks[0] ? tagOf(html, tabLinks[0]) : undefined);
   push("tab_link_texts", [...new Set(tabLinks.map((el) => norm($(el).text())).filter(Boolean))].slice(0, 10).map((t) => clip(t, 80)), "Texts of the links coded as tabs (first 10)");
   push("tab_roles", $("[role=tab], [role=tablist], [role=tabpanel], [aria-selected]").length, "Elements with tab roles or aria-selected");
+
+  // One link label, more than one address: host without www plus path, query and fragment ignored.
+  const base = at?.finalUrl ?? "https://page.invalid/";
+  const siteHost = new URL(base).hostname.toLowerCase().replace(/^www\./, "");
+  const address = (href: string) => {
+    if (/^(#|javascript:|mailto:|tel:)/i.test(href)) return null;
+    try {
+      const u = new URL(href, base);
+      if (!/^https?:$/.test(u.protocol)) return null;
+      const host = u.hostname.toLowerCase().replace(/^www\./, "");
+      const path = u.pathname.replace(/\/+$/, "");
+      return { key: `${host}${path}`, shown: host === siteHost ? path || "/" : `${host}${path}` };
+    } catch {
+      return null;
+    }
+  };
+  const tabSet = new Set(tabLinks);
+  const sameLabel = new Map<string, { label: string; keys: string[]; shown: string[] }>();
+  links.forEach((el, i) => {
+    if (tabSet.has(el)) return;
+    const label = (norm($(el).attr("aria-label") ?? "") || sampleTexts[i]).replace(/[‘’]/g, "'");
+    const bare = label.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+    if (label.split(" ").length < 2 || (label.match(/\p{L}/gu) ?? []).length < 3 || GENERIC_LINK_TEXT.test(bare)) return;
+    const to = address(($(el).attr("href") ?? "").trim());
+    if (!to) return;
+    const g = sameLabel.get(label.toLowerCase()) ?? { label, keys: [], shown: [] };
+    if (!g.keys.includes(to.key)) {
+      g.keys.push(to.key);
+      g.shown.push(to.shown);
+    }
+    sameLabel.set(label.toLowerCase(), g);
+  });
+  const twoPlaces = [...sameLabel.values()].filter((g) => g.keys.length > 1).sort((a, b) => b.keys.length - a.keys.length);
+  push("same_text_link_count", twoPlaces.length, "Link labels that lead to more than one address");
+  push("same_text_links", twoPlaces.slice(0, 10).map((g) => clip(`${clip(g.label, 80)} -> ${g.shown.join(" | ")}`, 300)), "Link labels that lead to more than one address (first 10, most addresses first)");
   push("live_regions", $('[aria-live]:not([aria-live="off" i]), [role=status], [role=alert], [role=log], output').length, "Live regions that announce changes");
 
   // Widgets whose behaviour a scan of the HTML cannot test.
@@ -451,7 +506,7 @@ export const STATIC_CHECKS: StaticCheck[] = [
         severity: "low",
         confidence: "likely",
         title: `${k} show/hide buttons all start with the same ${words} words, so the useful words come last`,
-        recommendation: `Put the words that differ first and drop the repeated opening: the open or closed state a show/hide button announces (aria-expanded) already says it shows or hides something. A screen-reader user moving from button to button then hears the topic at once, not the same ${words} words ${k} times.`,
+        recommendation: `Put the words that differ first and drop the repeated opening. A show/hide button should announce its open or closed state (aria-expanded); that state already says it shows or hides something. A screen-reader user moving from button to button then hears the topic at once, not the same ${words} words ${k} times.`,
         evidence: strs(F, "a11y.button_name_sample").filter((t) => t.toLowerCase().startsWith(opening.toLowerCase())).slice(0, 3),
       };
     },
@@ -493,17 +548,12 @@ export const STATIC_CHECKS: StaticCheck[] = [
     target: "link_text",
     slug: "image_link_names",
     check: "Image links have short names",
-    factIds: ["a11y.image_links"],
+    factIds: ["a11y.image_link_sentence_count", "a11y.image_link_sentences"],
     inLighthouse: false,
-    advisory: true, // a long name is not a failure (WCAG sets no length): shown, never scored
     extra: true,
     run: (F) => {
-      // A sentence, not a long name: eight words or more with a call to act or end punctuation.
-      const sentence = (alt: string) => alt.split(/\s+/).filter(Boolean).length >= 8 && (/[.!?]$/.test(alt) || SENTENCE_VERB.test(alt));
-      const wordy = strs(F, "a11y.image_links")
-        .filter((e) => sentence(e.slice(0, e.lastIndexOf(" -> ")).trim()))
-        .sort((a, b) => b.length - a.length);
-      const k = wordy.length;
+      const wordy = strs(F, "a11y.image_link_sentences");
+      const k = n(F, "a11y.image_link_sentence_count");
       return k
         ? {
             severity: "low",
@@ -512,6 +562,29 @@ export const STATIC_CHECKS: StaticCheck[] = [
             recommendation:
               'When an image is the whole link, a screen reader reads its alt text as the link\'s name. Start with the name of the page or service the link opens and keep it short, such as "[service name]: sign up", instead of repeating the wording on the picture.',
             evidence: wordy.slice(0, 3).map((x) => clip(x, 200)),
+          }
+        : null;
+    },
+  },
+  {
+    target: "link_text",
+    slug: "link_text_two_places",
+    check: "The same link words lead to one place",
+    factIds: ["a11y.same_text_link_count", "a11y.same_text_links"],
+    inLighthouse: false,
+    advisory: true,
+    extra: true,
+    run: (F) => {
+      if (F["a11y.lh_identical_links_same_purpose"]) return null; // Google's own check of this failed: its finding stands
+      const k = n(F, "a11y.same_text_link_count");
+      return k
+        ? {
+            severity: "low",
+            confidence: "likely",
+            title: `${k} link label${k === 1 ? " leads" : "s each lead"} to more than one address`,
+            recommendation:
+              "Links that read the same should open the same page: a visitor using a screen reader's list of links cannot tell them apart. This scan cannot tell whether these addresses are one page under two addresses or different pages, so check each. If the pages differ, give each link words that name its own page. If it is one page, link to one address everywhere.",
+            evidence: strs(F, "a11y.same_text_links").slice(0, 3).map((x) => clip(x, 200)),
           }
         : null;
     },
@@ -561,14 +634,21 @@ export function analyse(facts: Fact[]) {
     for (const f of facts) {
       if (!f.id.startsWith("a11y.lh_") || typeof f.value !== "object" || !f.value || Array.isArray(f.value) || !("audit" in f.value)) continue;
       const v = f.value as { audit: string; group: string | null; weight?: number; nodes: number };
-      const rule = LH_AUDITS[v.audit] ?? { target: GROUP_TARGETS[v.group ?? ""] ?? "aria_usage", severity: "medium" as Severity };
+      // An audit with no rule of its own outside the ARIA group keeps Google's own title: its group's
+      // target wording would describe a different problem.
+      const own = !LH_AUDITS[v.audit] && v.group !== "a11y-aria" ? (f.label ?? v.audit) : null;
+      const rule = LH_AUDITS[v.audit] ?? {
+        target: GROUP_TARGETS[v.group ?? ""] ?? "aria_usage",
+        severity: "medium" as Severity,
+        ...(own ? { title: clipSentence(own, 90), recommendation: `Fix the elements Google's test lists under "${own}".` } : {}),
+      };
       const base = ADVICE[rule.target];
       // An audit Google gives no weight does not move its own score, so it is never above low here.
       const severity = v.weight === 0 && severityRank(rule.severity) < severityRank("low") ? "low" : rule.severity;
       add(
         draft(
           rule.target,
-          { severity, confidence: "confirmed", title: rule.title ?? base?.title ?? clip(f.label ?? v.audit, 90), ...(f.evidence ? { evidence: [clip(f.evidence, 200)] } : {}) },
+          { severity, confidence: "confirmed", title: rule.title ?? base?.title ?? clipSentence(f.label ?? v.audit, 90), ...(f.evidence ? { evidence: [clip(f.evidence, 200)] } : {}) },
           [f.id],
           rule.recommendation ? { recommendation: rule.recommendation } : {},
         ),
@@ -697,7 +777,7 @@ export function analyse(facts: Fact[]) {
     CONFORMANCE_NOTE,
   ];
   const psiDetail = F["a11y.psi_status"]?.evidence ?? "Google's accessibility test was unavailable.";
-  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin };
+  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin, ownFailed: failed.length };
 }
 
 // No length limits here: one over-long item would void the whole answer. Code clips and slices.
@@ -710,7 +790,7 @@ export const room: Room = {
   id: "access",
 
   async collect(ctx: PageContext) {
-    const facts = htmlFacts(ctx.html);
+    const facts = htmlFacts(ctx.html, { url: ctx.url, finalUrl: ctx.finalUrl });
     const psi = await ctx.psi;
     const cat = psi.ok ? psi.categories.accessibility : undefined;
     facts.push({
@@ -770,7 +850,7 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"
             id: `access.review_${v.target}`,
             room: "access",
             kind: "advisory",
-            title: clip(`Suggested review: "${clip(v.quote, 50)}" may not help screen-reader users`, 90),
+            title: clipSentence(`Suggested review: "${clipSentence(v.quote, 50)}" may not help screen-reader users`, 90),
             severity: "low",
             status: "measured",
             confidence: "hypothesis",
@@ -779,7 +859,7 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"
             action: "change",
             effort: "hours",
             impact: "low",
-            recommendation: clip(v.note.trim(), 300),
+            recommendation: clipSentence(v.note, 300),
             evidence: [clip(v.quote, 200)],
           });
         usedLlm = top.length > 0 || reviews.length > 0;
@@ -790,7 +870,12 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"
       score: a.score,
       outOf: 100,
       ...(a.grade ? { grade: a.grade } : {}),
-      scoreLabel: a.psiOk ? LH_LABEL : FALLBACK_LABEL,
+      // The number stays Google's; the label says when the app's own checks found more.
+      scoreLabel: !a.psiOk
+        ? FALLBACK_LABEL
+        : a.ownFailed > 0
+          ? `${LH_LABEL} (${a.ownFailed} more issue${a.ownFailed > 1 ? "s" : ""} found by this audit's own checks ${a.ownFailed > 1 ? "are" : "is"} not counted in it)`
+          : LH_LABEL,
       working: a.working,
       findings,
       notes: a.notes,

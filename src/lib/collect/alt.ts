@@ -16,8 +16,12 @@ export function blankAlt($: CheerioAPI, imgs: El[]): { described: number; blank:
   });
   // Hidden from screen readers: under aria-hidden, or role presentation or none.
   const hidden = (el: El) => $(el).closest('[aria-hidden="true"]').length > 0 || /^(presentation|none)$/i.test(($(el).attr("role") ?? "").trim());
+  // The address a lazy loader fills in later: any attribute but src whose name ends in src, srcset
+  // or original (data-src, data-lazy-src, srcset, data-original), holding a real address.
+  const lazy = (el: El) =>
+    Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).find(([a, v]) => a !== "src" && /(src|srcset|original)$/i.test(a) && !!v.trim() && !/^data:/i.test(v.trim()))?.[1];
   // A data: source with nothing to load later is a placeholder or an inline icon, not a picture.
-  const placeholder = (el: El) => /^data:/i.test(($(el).attr("src") ?? "").trim()) && !$(el).attr("data-src") && !$(el).attr("srcset");
+  const placeholder = (el: El) => /^data:/i.test(($(el).attr("src") ?? "").trim()) && !lazy(el);
   // alt="" inside a link or button that has its own name is the right markup: a card's thumbnail
   // beside its headline, an icon beside its label (WCAG technique H2).
   const namedControl = (el: El) => {
@@ -29,7 +33,7 @@ export function blankAlt($: CheerioAPI, imgs: El[]): { described: number; blank:
   const blank = imgs.filter((el) => $(el).attr("alt") !== undefined && !($(el).attr("alt") ?? "").trim() && !tiny(el) && !hidden(el) && !placeholder(el) && !namedControl(el));
   const inLinks = blank.filter((el) => $(el).closest("a[href]").length > 0).length;
   const url = (el: El) =>
-    ([$(el).attr("data-src"), ($(el).attr("srcset") ?? "").trim().split(/[\s,]+/)[0], $(el).attr("src")].find((u) => u && !/^data:/i.test(u.trim())) ?? "").trim().split(/[?#]/)[0];
+    ([(lazy(el) ?? "").trim().split(/[\s,]+/)[0], $(el).attr("src")].find((u) => u && !/^data:/i.test(u.trim())) ?? "").trim().split(/[?#]/)[0];
   const raster = blank.some((el) => !/\.svg$/i.test(url(el)));
   return { described, blank, inLinks, allBlank: described === 0 && blank.length >= 5 && raster };
 }

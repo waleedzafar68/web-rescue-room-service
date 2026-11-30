@@ -275,6 +275,11 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(all(["Facebook", "Instagram", "LinkedIn", "YouTube", "X"].map((s) => `<a href="https://${s.toLowerCase()}.example/" aria-label="${s}"><img src="/icons/${s}.png" alt=""></a>`).join(""))).toBe(false);
   });
 
+  it("reads any lazy-loading attribute as the image's real source", () => {
+    const lazy = Array.from({ length: 6 }, (_, i) => `<img src="data:image/gif;base64,AAAA" data-lazy-src="/shots/s${i}.png" alt="">`).join("");
+    expect(factMap(htmlFacts(bakery(lazy)))["a11y.img_all_empty_alt"].value).toBe(true);
+  });
+
   it("agrees with Searchability on images hidden from screen readers", () => {
     const hidden = (wrap: (imgs: string) => string) => {
       const html = bakery(wrap(shots(6)));
@@ -370,7 +375,7 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     const { facts, result } = await run({ html, psi: samplePsi() }, llm);
     const long = "Sign up now for our free flood warning text messages -> https://alerts.tarnmouth.example/";
     expect(factMap(facts)["a11y.image_links"].value).toEqual([long, "Tarnmouth Council home -> /"]);
-    expect(result.findings.find((f) => f.id === "access.image_link_names")).toMatchObject({ kind: "advisory", severity: "low", confidence: "likely", target: "link_text", evidence: [long] });
+    expect(result.findings.find((f) => f.id === "access.image_link_names")).toMatchObject({ kind: "issue", severity: "low", confidence: "likely", target: "link_text", evidence: [long] });
     expect(llm.calls[0].evidence).toMatch(/Image links \(alt text -> address\)/);
   });
 
@@ -385,6 +390,65 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(result.findings.find((f) => f.id === "access.image_link_names")).toBeUndefined();
     const card = `<main><h1>Fernhill Bakery</h1><a href="/loaf"><img src="/loaf.jpg" alt="Large seeded sourdough loaf with rye and spelt flour"></a><a href="/loaf">Large seeded sourdough loaf with rye and spelt flour</a></main>`;
     expect(factMap(htmlFacts(card))["a11y.image_links"].value).toEqual([]);
+  });
+
+  it("recognises show/hide buttons by a toggle attribute or by calling themselves toggles", () => {
+    const count = (btn: (t: string, i: number) => string) => factMap(htmlFacts(council(topics.map(btn).join(""))))["a11y.button_shared_opening_count"].value;
+    expect(count((t, i) => `<button data-menu-toggle="m${i}"><span class="visually-hidden">Toggle sub-menu for ${t}</span></button>`)).toBe(5);
+    expect(count((t) => `<button data-bs-toggle="collapse">Show more options for ${t}</button>`)).toBe(5);
+    expect(count((t) => `<button>Toggle sub-menu for ${t}</button>`)).toBe(5);
+    expect(count((t) => `<button data-bs-toggle="modal">Open an account for ${t}</button>`)).toBe(0);
+    expect(count((t) => `<button>Open live chat with ${t}</button>`)).toBe(0);
+  });
+
+  it("counts every image link that reads out a sentence, and leaves product names alone", async () => {
+    const promo = (i: number) => `<a href="/offers/${i}"><img src="/promo/${i}.jpg" alt="Come and see what we grow on plot number ${i} this spring"></a>`;
+    const { facts, result } = await run({ html: council(Array.from({ length: 12 }, (_, i) => promo(i)).join("")), psi: samplePsi() });
+    expect(factMap(facts)["a11y.image_link_sentence_count"].value).toBe(12);
+    expect(factMap(facts)["a11y.image_link_sentences"].value).toHaveLength(5);
+    expect(result.findings.find((f) => f.id === "access.image_link_names")).toMatchObject({ kind: "issue", severity: "low", title: "12 image links read out a whole sentence instead of a short name" });
+  });
+
+  const AT = { url: "https://tarnmouth.example/", finalUrl: "https://tarnmouth.example/" };
+  it("notes a link label that leads to more than one address", async () => {
+    const body = `<a href="/roadworks/how-we-plan">How we plan roadworks</a><a href="/news/roadworks-update">How we plan roadworks</a><a href="/news/roadworks-update?from=hero">How we plan roadworks</a><a href="/bins">Bins</a>`;
+    expect(factMap(htmlFacts(council(body), AT))["a11y.same_text_links"].value).toEqual(["How we plan roadworks -> /roadworks/how-we-plan | /news/roadworks-update"]);
+    const { result } = await run({ url: AT.url, html: council(body), psi: samplePsi() });
+    expect(result.findings.find((f) => f.id === "access.link_text_two_places")).toMatchObject({ kind: "advisory", severity: "low", confidence: "likely", target: "link_text", title: "1 link label leads to more than one address" });
+  });
+
+  it("says nothing when repeated labels share an address, differ by query only, are generic, one word or tabs", () => {
+    const n = (body: string) => factMap(htmlFacts(council(body), AT))["a11y.same_text_link_count"].value;
+    expect(n(`<a href="/bins">Bin days</a><a href="/bins/">Bin days</a><a href="https://www.tarnmouth.example/bins#days">Bin days</a>`)).toBe(0);
+    expect(n(`<a href="/join?plan=a">Join the library</a><a href="/join?plan=b">Join the library</a>`)).toBe(0);
+    expect(n(`<a href="/a">Read more</a><a href="/b">Read more</a>`)).toBe(0);
+    expect(n(`<a href="/a">Bins</a><a href="/b">Bins</a>`)).toBe(0);
+    expect(n(`<a href="mailto:hello@tarnmouth.example">Email the council</a><a href="/contact">Email the council</a>`)).toBe(0);
+    expect(n(`<ul><li><a data-tab="a" href="#a">Bin days</a></li><li><a data-tab="b" href="#b">School places</a></li></ul><ul><li><a data-tab="c" href="#c">Bin days</a></li><li><a data-tab="d" href="#d">School places</a></li></ul>`)).toBe(0);
+  });
+
+  it("titles a Google check with no rule of its own by Google's own words", async () => {
+    const p = samplePsi() as OkPsi;
+    p.audits["td-has-header"] = { id: "td-has-header", title: "Cells in a large table have no header", description: "", score: 0, scoreDisplayMode: "binary", items: [] };
+    p.categories.accessibility!.auditRefs.push({ id: "td-has-header", weight: 7, group: "a11y-tables-lists" });
+    const { result } = await run({ html: CLEAN, psi: p });
+    expect(result.findings.find((f) => f.target === "aria_usage")).toMatchObject({ title: "Cells in a large table have no header", recommendation: 'Fix the elements Google\'s test lists under "Cells in a large table have no header".' });
+  });
+
+  it("says on Google's score when the audit's own checks found more", async () => {
+    const { result } = await run({ html: CLEAN.replace("<h1>Fresh bread daily</h1>", ""), psi: samplePsi() });
+    expect(result.score).toBe(82);
+    expect(result.scoreLabel).toMatch(/issues? found by this audit's own checks (is|are) not counted in it/);
+    expect((await run({ html: CLEAN, psi: samplePsi() })).result.scoreLabel).toBe("Google Lighthouse accessibility score");
+  });
+
+  it("cuts a suggested review at a word, not inside one", async () => {
+    const quote = "Wonderful handmade sourdough loaves baked fresh every single morning for everyone";
+    const html = `<main><h1>Fernhill Bakery</h1><img src="/a.jpg" alt="${quote}"></main>`;
+    const llm = fakeLlm(() => ({ top: [], review: [{ target: "image_alt", quote, note: `${"The description repeats the picture's caption word for word and says little else. ".repeat(6)}` }] }));
+    const f = (await run({ html, psi: samplePsi() }, llm)).result.findings.find((x) => x.id === "access.review_image_alt")!;
+    const words = `Suggested review: "${quote}" may not help screen-reader users ${f.recommendation}`.split(/\s+/);
+    for (const t of [f.title, f.recommendation]) expect(words).toContain(t.replace(/\.\.\.$/, "").split(" ").pop());
   });
 
   it("names what a scan cannot test, with this page's own counts", async () => {

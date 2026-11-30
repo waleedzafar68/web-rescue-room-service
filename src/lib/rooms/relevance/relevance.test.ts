@@ -169,6 +169,33 @@ describe("relevance room", () => {
   });
 });
 
+describe("relevance: the page's own headline and the home page", () => {
+  it("does not take a cookie dialog's heading as the headline", async () => {
+    const html = page("<title>Northgate Post: parcels and letters</title>", `<main><h2>Send a parcel</h2><p>${"Track and send parcels across the county. ".repeat(12)}</p></main><div class="cookie-modal" role="dialog"><h1>Cookie settings</h1><p>We use cookies to run this site.</p></div>`);
+    const { facts, result } = await run(html);
+    const F = factMap(facts);
+    expect(F["rel.h1"].value).toBeNull();
+    expect(F["rel.h1_in_dialog_only"].value).toBe(true);
+    expect(result.findings.find((f) => f.id === "relevance.h1_missing")!.title).toMatch(/inside a pop-up/);
+  });
+
+  it("keeps an H1 when only the body's class names cookies, and the headline beside a dialog's H1", async () => {
+    const body = `<main><h1>Tarnmouth Council</h1><p>${"Bins, schools and parking across the district. ".repeat(8)}</p></main>`;
+    const { facts } = await run(`<!doctype html><html lang="en"><head><title>Tarnmouth Council</title></head><body class="cookies-not-set">${body}</body></html>`);
+    expect(factMap(facts)["rel.h1"].value).toBe("Tarnmouth Council");
+    const both = await run(page("<title>Tarnmouth Council</title>", `<div role="dialog"><h1>Cookie settings</h1></div>${body}`));
+    expect(factMap(both.facts)["rel.h1"].value).toBe("Tarnmouth Council");
+    expect(factMap(both.facts)["rel.h1_in_dialog_only"].value).toBe(false);
+  });
+
+  it("takes the root address as the home page whatever path it redirects to", async () => {
+    const home = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/", html: PLUMBER }), finalUrl: "https://tarnmouth.example/site/" });
+    expect(factMap(home)["rel.is_home_page"].value).toBe(true);
+    const inner = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/prices", html: PLUMBER }), finalUrl: "https://tarnmouth.example/prices" });
+    expect(factMap(inner)["rel.is_home_page"].value).toBe(false);
+  });
+});
+
 describe("relevance: a first visit", () => {
   const SAAS: SiteTypeGuess = { type: "saas-software", confidence: "high", signals: [] };
   const FILL = "Clients pick a slot from your diary and pay a deposit. A text goes out the day before, and no-shows drop. ";
@@ -302,6 +329,20 @@ describe("relevance: a first visit", () => {
     const ids = result.findings.map((x) => x.id);
     for (const id of ["relevance.purpose_mismatch", "relevance.intent_unmet", "relevance.description_mismatch", "relevance.title_body_mismatch", "relevance.consistent"]) expect(ids).not.toContain(id);
     expect(ids).toContain("relevance.h1_missing");
+  });
+
+  it("withholds judgement on a list line in any language and a snippet cut inside a later attribute", async () => {
+    const cut = `<img width="280" height="208" alt="Pine Cabin &amp; Sauna" class="card" loading="lazy" srcset="${"/_img/s_280x208/uploads/pine-cabin-1x.webp 1x, ".repeat(8)}`.slice(0, 297) + "...";
+    const llm = fakeLlm(() => ({ purpose: { verdict: "no", quote: "Cabins in Norland", fix: "Show the cabins." }, intent: { verdict: "no", promise: "Cabins to rent in Norland", quote: "Cabins in Norland", fix: "List the cabins." } }));
+    const facts = await room.collect(fakePageContext({ html: LISTING.replace("0 cabins found. No results.", "( 0 mökkiä ja saunaa )"), url: "https://hutly.example/cabins?region=norland", psi: psiWithLcp(cut) }));
+    const result = await room.interpret({ facts, siteType: MKT }, llm);
+    const f = factMap(facts);
+    expect(f["rel.main_image_in_html"].value).toBe(false);
+    expect(f["rel.empty_state"].value).toBe("( 0 mökkiä ja saunaa )");
+    expect(llm.calls).toHaveLength(0);
+    expect(result.degraded?.reason).toBe("low_coverage");
+    const ids = result.findings.map((x) => x.id);
+    for (const id of ["relevance.purpose_mismatch", "relevance.intent_unmet"]) expect(ids).not.toContain(id);
   });
 
   it("judges as before when the main image is in the HTML or Google's test did not run", async () => {

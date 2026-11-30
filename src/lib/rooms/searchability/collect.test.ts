@@ -67,8 +67,19 @@ describe("htmlFacts", () => {
     const f = facts(page("", '<img src="a.jpg"><img src="b.jpg" alt=""><img src="c.jpg" alt="IMG_2041.jpg"><img src="d.jpg" alt="Dentist with a patient"><img src="e.jpg" alt="Pic"><img src="p.gif" width="1" height="1">'));
     expect(f["seo.image_count"].value).toBe(5);
     expect(f["seo.images_missing_alt"].value).toBe(1);
-    expect(f["seo.images_poor_alt"].value).toBe(2);
+    expect(f["seo.images_poor_alt"].value).toBe(1);
     expect(f["seo.images_missing_alt"].evidence).toContain("a.jpg");
+  });
+
+  it("takes a short alt such as a logo's name as fine, and a filename as poor", () => {
+    expect(facts(page("", '<img src="/logos/onyx.svg" alt="Onyx">'))["seo.images_poor_alt"].value).toBe(0);
+    expect(facts(page("", '<img src="/logos/onyx.svg" alt="IMG_0042.jpg">'))["seo.images_poor_alt"].value).toBe(1);
+  });
+
+  it("does not count a cookie dialog's heading as the page's H1", () => {
+    const f = facts(page("<title>Northgate Post</title>", '<main><h2>Send a parcel</h2></main><div class="cookie-modal" role="dialog"><h1>Cookie settings</h1></div>'));
+    expect(f["seo.h1_count"].value).toBe(0);
+    expect(facts(page("", "<main><h1>Tarnmouth Council</h1></main>").replace("<body>", '<body class="cookies-not-set">'))["seo.h1_count"].value).toBe(1);
   });
 
   it("parses JSON-LD types, including @graph, and counts broken blocks", () => {
@@ -246,6 +257,22 @@ describe("collectSearchability", () => {
     expect(f["seo.links_unverified"].value).toBe(3);
     expect(f["seo.links_cap_reached"].value).toBe(true);
     expect(f["seo.host_variant"].value).toMatchObject({ outcome: "error" });
+  });
+
+  it("finds a www address with a tracking query in a sitemap that lists the apex, and only that page", async () => {
+    const listed = (url: string, loc: string) =>
+      collectSearchability(
+        fakePageContext({
+          url,
+          html,
+          files: {
+            "https://www.dental.example/robots.txt": { body: "User-agent: *\nAllow: /\nSitemap: https://dental.example/sitemap.xml" },
+            "https://dental.example/sitemap.xml": { body: `<urlset><url><loc>${loc}</loc></url></urlset>` },
+          },
+        }),
+      ).then((f) => factMap(f)["sitemap.includes_page"].value);
+    expect(await listed("https://www.dental.example/prices?from=ad", "https://dental.example/prices")).toBe(true);
+    expect(await listed("https://dental.example/prices?id=5", "https://dental.example/prices?id=2")).toBe(false);
   });
 
   it("treats a home page served at the default /sitemap.xml as no sitemap", async () => {

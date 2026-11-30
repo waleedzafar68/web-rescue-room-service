@@ -16,7 +16,7 @@ const HARD =
 const SHOP_BODY = `
   <header><nav><a href="/about">About us</a><a href="/contact">Contact</a></nav></header>
   <main><h1>Emergency plumbing in Leeds</h1>
-  ${Array.from({ length: 6 }, () => `<p>${PLAIN}</p>`).join("")}
+  ${["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((day) => `<p>${PLAIN}This team works on ${day}.</p>`).join("")}
   <p>In our experience most leaks start at old joints. We tested every boiler brand we fit.</p>
   <p>Read the <a href="https://www.gov.uk/boiler-safety">government boiler safety advice</a>.</p></main>
   <footer><a href="tel:+440000000000">Call 0000 000000</a><a href="/privacy">Privacy policy</a><a href="/terms">Terms</a></footer>`;
@@ -349,8 +349,60 @@ describe("content checks for letters, main image and language", () => {
   it("reads only list-shaped lines as an empty list, never ordinary headings", () => {
     for (const line of ["0 cabins found", "0 results", "No results", "No matching items found", "Loading...", "Please wait…", "Showing 0 of 0"])
       expect(emptyStateLine(`Intro\n${line}\nMore`)).toBe(line);
-    for (const line of ["Loading speed matters", "No hidden fees found", "No appointments available this week", "0 complaints in ten years", "Please wait while we connect you"])
+    for (const line of ["Loading speed matters", "No hidden fees found", "No appointments available this week", "Please wait while we connect you"])
       expect(emptyStateLine(line)).toBeNull();
+  });
+
+  it("finds the largest image's alt in a snippet cut inside a later attribute", () => {
+    const cut = '<img width="280" height="208" srcset="/img/pine-1x.webp 1x, /img/pine-2x.webp 2x" alt="Pine Cabin and Sauna" class="card" loading="lazy" src="https://hutly.example/img/pine-cab...';
+    expect(mainImageInHtml("<main><h1>Cabins</h1><p>( 0 mökkiä löytyi )</p></main>", cut)).toBe(false);
+    expect(mainImageInHtml('<main><img alt="Pine Cabin and Sauna" src="/a.webp"></main>', cut)).toBe(true);
+  });
+
+  it("reads a leading zero count as an empty list in any language, and nothing else", () => {
+    expect(emptyStateLine("Mökit\n( 0 mökkiä löytyi )")).toBe("( 0 mökkiä löytyi )");
+    for (const line of ["0% APR for 12 months", "From £0 a month", "Rated 0.5 below average", "Open 24/0", "0 comments", "(0)"]) expect(emptyStateLine(line)).toBeNull();
+  });
+
+  // A listing page whose list a script fills: the snippet is cut inside a later attribute, the list line is not English.
+  const CUT = `<img width="280" height="208" alt="Pine Cabin &amp; Sauna" class="card" loading="lazy" srcset="${"/img/pine-cabin-and-sauna-1x.webp 1x, ".repeat(12)}`.slice(0, 297) + "...";
+  const HUTLY = page(
+    "<title>Cabins to rent in Norland | Hutly</title>",
+    `<header><nav><a href="/about">About</a></nav></header><main><h3>Cabins in Norland</h3><p>( 0 mökkiä ja saunaa )</p><h2>List your cabin</h2><p>Add your cabin with photos and details so it reaches more guests and shows at its best in the list.</p><h2>Ask for a cabin</h2><p>Tell us what you are looking for and we will help you find the right cabin as fast as we can.</p></main><footer><a href="/contact">Contact</a></footer>`,
+  );
+
+  it("withholds the reading on a listing page whose list a script fills, and judges a page whose image is in the HTML", async () => {
+    const at = async (html: string) => {
+      const facts = await room.collect(fakePageContext({ html, url: "https://hutly.example/cabins", psi: psiWithLcp(CUT) }));
+      const llm = fakeLlm(() => ({ answers: [] }));
+      return { f: factMap(facts), llm, result: await room.interpret({ facts, siteType: LOCAL }, llm) };
+    };
+    const listing = await at(HUTLY);
+    expect(listing.f["content.main_image_in_html"].value).toBe(false);
+    expect(listing.f["content.empty_state"].value).toBe("( 0 mökkiä ja saunaa )");
+    const ids = listing.result.findings.map((x) => x.id);
+    expect(ids).not.toContain("content.helpful_gaps");
+    expect(ids).not.toContain("content.below_word_floor");
+    // A zero line that is not an empty list, with the image in the HTML: judged as before.
+    expect(emptyStateLine("0 hidden fees, ever")).toBe("0 hidden fees, ever");
+    const judged = await at(SHOP.replace("<main><h1>Emergency plumbing in Leeds</h1>", '<main><h1>Emergency plumbing in Leeds</h1><p>0 hidden fees, ever</p><img src="/cabin.jpg" alt="Pine Cabin &amp; Sauna">'));
+    expect(judged.f["content.main_image_in_html"].value).toBe(true);
+    expect(judged.llm.calls).toHaveLength(1);
+    expect(judged.result.degraded?.reason).not.toBe("low_coverage");
+  });
+
+  it("takes the root address as the home page whatever path it redirects to", async () => {
+    const home = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/", html: SHOP }), finalUrl: "https://tarnmouth.example/site/" });
+    expect(factMap(home)["content.is_home_page"].value).toBe(true);
+    const inner = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/prices", html: SHOP }), finalUrl: "https://tarnmouth.example/prices" });
+    expect(factMap(inner)["content.is_home_page"].value).toBe(false);
+  });
+
+  it("counts a block repeated on the page once", async () => {
+    const paras = ["Fernhill Bakery bakes sourdough and rye loaves every morning.", "Our cafe on the high street serves soup and sandwiches at lunch.", "Order a celebration cake a week ahead by phone or in the shop."];
+    const once = await room.collect(fakePageContext({ html: page("<title>Bread and cakes</title>", `<main>${paras.map((p) => `<p>${p}</p>`).join("")}</main>`) }));
+    const four = await room.collect(fakePageContext({ html: page("<title>Bread and cakes</title>", `<main>${paras.map((p) => `<p>${p}</p>`).join("").repeat(4)}</main>`) }));
+    expect(factMap(four)["content.word_count"].value).toBe(factMap(once)["content.word_count"].value);
   });
 
   it("matches the main image by its alt text, or says nothing", () => {

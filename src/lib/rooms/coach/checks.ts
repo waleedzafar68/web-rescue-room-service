@@ -255,6 +255,12 @@ function conditionHolds(c: Condition, f: Facts): "unknown" | "na" | null {
   return new RegExp(c.present.pattern, "i").test(scopeText(f, c.present.scope)) ? "unknown" : null;
 }
 
+// Checks that look for English words: every pattern check, three shared ones, and freshness when
+// it has only the copyright line to go on. Number checks still run on other languages.
+const WORD_CHECKS = new Set(["you_over_we", "cta_label", "contact_route"]);
+const readsWords = (check: PlaybookCheck, f: Facts) =>
+  !!check.detect || WORD_CHECKS.has(check.shared?.id ?? "") || (check.shared?.id === "freshness" && !str(f.get("coach.newest_date")));
+
 export function runCheck(check: PlaybookCheck, f: Facts): CheckOutcome {
   let out: CheckOutcome;
   if (check.shared) {
@@ -296,7 +302,12 @@ export function runCheck(check: PlaybookCheck, f: Facts): CheckOutcome {
       if (held) return { ...out, result: held };
     }
     // A page that builds its content with JavaScript cannot be judged on its server HTML.
-    if (out.result === "fail" && (num(f.get("coach.word_count")) ?? 0) < 30 && check.shared?.id !== "font_families") return { ...out, result: "unknown" };
+    if (out.result === "fail" && check.shared?.id !== "font_families") {
+      if ((num(f.get("coach.word_count")) ?? 0) < 30) return { ...out, result: "unknown" };
+      if (f.get("coach.partial_html") === true) return { ...out, result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." };
+      if (f.get("coach.reads_english") === false && readsWords(check, f))
+        return { ...out, result: "unknown", you: "This check reads English wording, and this page is in another language, so it was not measured." };
+    }
   }
   return out;
 }

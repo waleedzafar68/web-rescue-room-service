@@ -4,8 +4,11 @@
 
 import { load, type CheerioAPI } from "cheerio";
 import type { AnyNode, Element } from "domhandler";
+import { inPopup, pageH1s } from "@/lib/collect/headline";
 import type { Fact, PageContext } from "@/lib/contracts";
+import { emptyStateLine, looksEnglish, mainImageInHtml } from "../content/signals";
 import { blockText, bodyText, clean, wordCount } from "../scout/text";
+import { lcpSnippet } from "../speed";
 
 const MAX_PAGE_TEXT = 20_000;
 const MAX_STYLESHEETS = 5;
@@ -157,7 +160,8 @@ function topNav($: CheerioAPI): string[] {
 
 const linkLine = ($: CheerioAPI, el: Element) => {
   const $el = $(el);
-  const text = clean($el.text()) || clean($el.attr("aria-label")) || clean($el.attr("title"));
+  // Block-aware, so two lines of one button ("<div>A</div><div>B</div>") read "A B", not "AB".
+  const text = clean(blockText(el)) || clean($el.attr("aria-label")) || clean($el.attr("title"));
   const href = $el.attr("href") ?? (el.name === "input" ? "input" : "button");
   return `${text.slice(0, 80)} | ${href.slice(0, 120)}`;
 };
@@ -182,11 +186,12 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   })();
   const brandNames = [...new Set([siteName, ...title.split(/\s[|–—-]\s|\s·\s|:\s/).map(clean).filter((s) => s && wordCount(s) <= 4), host].filter(Boolean))].slice(0, 6);
 
-  const h1s = $("h1").toArray().filter((el) => clean($(el).text()));
+  const h1s = pageH1s($).filter((el) => clean($(el).text()));
   const firstH1 = h1s[0];
   const { headline, rest } = firstH1 ? headlineOf($, firstH1) : { headline: "", rest: "" };
   const h1Pos = pos(firstH1);
-  const h2First = clean($("h2").first().text()).slice(0, 200);
+  const h2El = $("h2").toArray().find((el) => clean($(el).text()) && !$(el).closest("footer, nav").length && !inPopup($, el));
+  const h2First = h2El ? clean($(h2El).text()).slice(0, 200) : "";
 
   // The first text blocks after the H1 (the subhead).
   const subline: string[] = rest ? [rest.slice(0, 300)] : [];
@@ -267,6 +272,11 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   const pageTextFull = bodyText($);
   const pageText = pageTextFull.slice(0, MAX_PAGE_TEXT);
   const words = wordCount(pageTextFull);
+  const readsEnglish = looksEnglish($("html").attr("lang")?.trim() || null, pageTextFull);
+  // Scripts fill the page in: the largest image Google's browser showed is missing from the HTML and a line reads as an empty list.
+  const psi = await ctx.psi;
+  const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
+  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateLine(pageTextFull) !== null;
   const copyright = pageTextFull.match(/(?:©|\(c\)|copyright)\s*(?:(?:19|20)\d\d\s*[-–—]\s*)?((?:19|20)\d\d)/i);
 
   // The first screen: title, description, headline and the next 150 words after it.
@@ -323,6 +333,8 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
     fact("coach.hero_text", heroText, "html", "First screen: title, description, headline and the next 150 words"),
     fact("coach.page_text", pageText, "html", pageTextFull.length > MAX_PAGE_TEXT ? "Visible text of the page (cut at 20,000 characters)" : "Visible text of the page"),
     fact("coach.word_count", words, "derived", "Words of text in the server HTML"),
+    fact("coach.reads_english", readsEnglish, "derived", "Text reads as English"),
+    fact("coach.partial_html", partialHtml, "derived", "The server HTML is filled in by scripts after it loads"),
     fact("coach.link_index", linkIndex, "html", "Links and buttons (label | address)"),
     fact("coach.header_links", headerLinks, "html", "Header and menu links (label | address)"),
     fact("coach.footer_link_count", footerLinks, "html", "Links in the footer"),

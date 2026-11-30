@@ -98,6 +98,26 @@ describe("coach extraction", () => {
     const missing = fakePageContext({ url: "https://tasklyn.example/", html });
     expect(factMap(await room.collect(missing))["coach.fonts"].value).toBeNull();
   });
+
+  it("reads a link's lines with a space between them", async () => {
+    const html = page('<main><h1>Plan your week</h1><a class="btn" href="/signup"><div>Get started free</div><div>Training and design</div></a></main>');
+    const F = factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html })));
+    expect(F["coach.link_index"].value).toContain("Get started free Training and design | /signup");
+  });
+
+  it("does not take a cookie dialog's heading as the headline, nor a footer heading as the first section", async () => {
+    const cookie = page(`<main><h2>Send a parcel</h2><p>${"Track and send parcels across the county. ".repeat(12)}</p></main><div class="cookie-modal" role="dialog"><h1>Cookie settings</h1><p>We use cookies to run this site.</p></div><footer><h2>Northgate Post</h2></footer>`);
+    const collected = await room.collect(fakePageContext({ url: "https://northgate.example/", html: cookie }));
+    const F = factMap(collected);
+    expect(F["coach.h1"].value).toBeNull();
+    expect(F["coach.h1_count"].value).toBe(0);
+    const map: Facts = new Map(collected.map((f) => [f.id, f.value]));
+    for (const id of ["saas.h1_length", "saas.h1_not_brand_only"]) expect(runCheck(check(id), map).result).toBe("unknown");
+    const footerOnly = factMap(await room.collect(fakePageContext({ url: "https://northgate.example/", html: page("<main><h1>Send a parcel today</h1></main><footer><h2>Northgate Post</h2></footer>") })));
+    expect(footerOnly["coach.h2_first"].value).toBeNull();
+    const nav = factMap(await room.collect(fakePageContext({ url: "https://northgate.example/", html: page("<nav><h2>Menu</h2></nav><main><h1>Send a parcel today</h1><h2>Prices for every size</h2></main><footer><h2>Northgate Post</h2></footer>") })));
+    expect(nav["coach.h2_first"].value).toBe("Prices for every size");
+  });
 });
 
 describe("coach shared checks", () => {
@@ -167,6 +187,19 @@ describe("coach shared checks", () => {
 
   it("treats a client-rendered page as unknown rather than failing it", () => {
     expect(runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "", "coach.word_count": 5 })).result).toBe("unknown");
+  });
+
+  it("leaves English-wording checks unmeasured on a page in another language", () => {
+    const f = facts({ "coach.reads_english": false, "coach.page_text": "Aloita ilmaiseksi. Ei luottokorttia.", "coach.link_index": ["Aloita | /aloita"] });
+    expect(runCheck(check("saas.risk_reducer"), f).result).toBe("unknown");
+    expect(runCheck(check("saas.risk_reducer"), new Map([...f, ["coach.reads_english", true]])).result).toBe("fail");
+  });
+
+  it("does not judge a page whose HTML scripts fill in", () => {
+    const hero = PLAYBOOKS["marketplace-travel-hospitality"]!.checks.find((c) => c.id === "mkt.hero_numbers")!;
+    const f = facts({ "coach.partial_html": true, "coach.hero_text": "Hutly\n0 cabins" });
+    expect(runCheck(hero, f)).toMatchObject({ result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." });
+    expect(runCheck(hero, new Map([...f, ["coach.partial_html", false]])).result).toBe("fail");
   });
 
   it("fills known placeholders and brackets the rest", () => {
