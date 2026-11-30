@@ -270,8 +270,14 @@ export async function firstScreenCrop(full: { data: string; width: number; heigh
     const img = sharp(Buffer.from(b64, "base64"), { limitInputPixels: FULL_PAGE_MAX_PIXELS });
     const { width, height } = await img.metadata();
     if (!width || !height) return null;
-    const out = await img.extract({ left: 0, top: 0, width, height: Math.min(height, Math.round(width * aspect)) }).jpeg({ quality: 80 }).toBuffer();
-    return `data:image/jpeg;base64,${out.toString("base64")}`;
+    const top = img.extract({ left: 0, top: 0, width, height: Math.min(height, Math.round(width * aspect)) });
+    // PSI's own captures are low quality; step down until the crop fits the screenshot fact.
+    let uri = "";
+    for (const quality of [60, 45, 30, 20]) {
+      uri = `data:image/jpeg;base64,${(await top.clone().jpeg({ quality }).toBuffer()).toString("base64")}`;
+      if (uri.length <= SCREENSHOT_FACT_MAX) break;
+    }
+    return uri;
   } catch {
     return null;
   }
@@ -279,11 +285,12 @@ export async function firstScreenCrop(full: { data: string; width: number; heigh
 
 // The image the room reads. Google's first-screen screenshot can catch a page drawn by JavaScript
 // still on its loading screen, so for an empty app shell the room reads the first screen of the
-// full-page capture instead, taken after the page settled; failing that, the first-screen shot.
+// full-page capture instead, taken after the page settled, once the render confirmed it; failing that,
+// the first-screen shot.
 export type ScreenshotSource = "final" | "first_screen" | "final_may_show_loading";
 export async function designScreenshot(psi: Extract<PsiResult, { ok: true }>, render: RenderOutcome | undefined): Promise<{ uri: string; source: ScreenshotSource } | null> {
   if (!psi.screenshot) return null;
-  if (!render || render.status === "not-needed") return { uri: psi.screenshot, source: "final" };
+  if (render?.status !== "rendered") return { uri: psi.screenshot, source: "final" }; // a failed render runs as with no renderer
   let crop: string | null = null;
   if (psi.fullPageScreenshot) {
     const meta = await sharp(Buffer.from(psi.screenshot.replace(/^data:[^,]*,/, ""), "base64"))

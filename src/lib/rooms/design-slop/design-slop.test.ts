@@ -125,6 +125,19 @@ describe("first screen of the full-page capture", () => {
     expect(await firstScreenCrop({ ...FULL, width: 5_000, height: 5_000 }, 2)).toBeNull();
     expect(await firstScreenCrop({ ...FULL, data: "data:image/jpeg;base64,AAAA" }, 2)).toBeNull();
     expect(await firstScreenCrop({ ...FULL, data: "data:image/svg+xml;base64,PHN2Zz4=" }, 2)).toBeNull();
+    // declared size small, real image over 20 MP: the decoder's own pixel cap refuses it
+    const huge = await sharp({ create: { width: 5_000, height: 4_100, channels: 3, background: "#ffffff" } }).jpeg().toBuffer();
+    expect(await firstScreenCrop({ data: `data:image/jpeg;base64,${huge.toString("base64")}`, width: 40, height: 300 }, 2)).toBeNull();
+  });
+
+  it("keeps a busy first screen small enough to show", async () => {
+    const [w, h] = [412, 823];
+    const raw = Buffer.alloc(w * h * 3);
+    let seed = 1;
+    for (let i = 0; i < raw.length; i++) raw[i] = (seed = (seed * 1103515245 + 12345) >>> 0) >>> 24; // noise: the worst case for JPEG
+    const noisy = await sharp(raw, { raw: { width: w, height: h, channels: 3 } }).png().toBuffer();
+    const crop = await firstScreenCrop({ data: `data:image/png;base64,${noisy.toString("base64")}`, width: w, height: h }, 498 / 250);
+    expect(crop!.length).toBeLessThanOrEqual(140_000); // SCREENSHOT_FACT_MAX, so dslop.screenshot is still shown
   });
 
   it("uses the crop only for a page that needed a render, else falls back to the first-screen screenshot", async () => {
@@ -134,7 +147,8 @@ describe("first screen of the full-page capture", () => {
     const shell = await designScreenshot(psi, { status: "rendered", ms: 900 });
     expect(shell?.source).toBe("first_screen");
     expect(size(shell!.uri)).toEqual({ width: 40, height: 80 });
-    expect((await designScreenshot(psi, { status: "failed", reason: "renderer unavailable", ms: 0 }))?.source).toBe("first_screen");
+    expect(await designScreenshot(psi, { status: "failed", reason: "renderer unavailable", ms: 0 })).toEqual({ uri: psi.screenshot, source: "final" });
+    expect(await designScreenshot(psi, { status: "failed", reason: "timed out", ms: 9000 })).toEqual({ uri: psi.screenshot, source: "final" });
     for (const full of [null, { ...FULL, width: 5_000, height: 5_000 }, { ...FULL, data: "data:image/png;base64,AAAA" }])
       expect(await designScreenshot(psiWith(full), { status: "rendered", ms: 900 })).toEqual({ uri: psi.screenshot, source: "final_may_show_loading" });
   });
