@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { PsiResult, SiteTypeGuess } from "@/lib/contracts";
 import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { QUESTIONS, scoreChecklist, type Judged, type QuestionId } from "./checklist";
+import { codePlanFor } from "../chair/plan";
 import { room } from "./index";
 import { byline, contactDetails, emptyStateLine, extractMain, firstHandTerms, jsShellSignals, letterOpening, looksEnglish, mainImageInHtml, pageDate, readability, readingBand, spelling, trustLinks } from "./signals";
 
@@ -16,7 +17,7 @@ const HARD =
 const SHOP_BODY = `
   <header><nav><a href="/about">About us</a><a href="/contact">Contact</a></nav></header>
   <main><h1>Emergency plumbing in Leeds</h1>
-  ${Array.from({ length: 6 }, () => `<p>${PLAIN}</p>`).join("")}
+  ${["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((day) => `<p>${PLAIN}This team works on ${day}.</p>`).join("")}
   <p>In our experience most leaks start at old joints. We tested every boiler brand we fit.</p>
   <p>Read the <a href="https://www.gov.uk/boiler-safety">government boiler safety advice</a>.</p></main>
   <footer><a href="tel:+440000000000">Call 0000 000000</a><a href="/privacy">Privacy policy</a><a href="/terms">Terms</a></footer>`;
@@ -194,13 +195,17 @@ describe("content room", () => {
 
   it("keeps a long 'missing' sentence, cut to length, and drops one that carries an address", async () => {
     const long = `The page never names a finished job, a price, a town it works in or a person a customer would speak to, ${"so a reader cannot tell this firm from any other one nearby. ".repeat(2)}`;
-    const answers = (missing: string) => ({ answers: [{ q: "Q2", verdict: "no", quote: "", missing, factIds: [] }, { q: "Q3", verdict: "no", quote: "", missing: "No examples of past work.", factIds: [] }] });
-    const a = await run(SHOP, fakeLlm(() => answers(long)));
+    const answers = (missing: string) => ({ answers: [{ q: "Q2", verdict: "no", quote: "We fix leaks fast.", missing, factIds: [] }, { q: "Q3", verdict: "no", quote: "Our vans carry the parts most homes need.", missing: "No examples of past work.", factIds: [] }] });
+    // An inner page: a home page is not asked Q2.
+    const inner = "https://shop.example/plumbing";
+    const a = await run(SHOP, fakeLlm(() => answers(long)), LOCAL, inner);
     expect(a.result.usedLlm).toBe(true);
     const said = a.result.findings.find((x) => x.id === "content.helpful_gaps")!.recommendation.split("Missing here: ")[1];
     expect(said).toMatch(/^The page never names a finished job/);
-    expect(said.length).toBeLessThanOrEqual(160 + " No examples of past work.".length);
-    const b = await run(SHOP, fakeLlm(() => answers("See harbour-deals.example.net/offer and www.evil.example for the real prices.")));
+    // Clipped at a sentence end within 200 characters, never mid-word.
+    expect(said.split(" No examples of past work.")[0].length).toBeLessThanOrEqual(200);
+    expect(said).toMatch(/^[^]*nearby\. No examples of past work\./);
+    const b = await run(SHOP, fakeLlm(() => answers("See harbour-deals.example.net/offer and www.evil.example for the real prices.")), LOCAL, inner);
     const rec = b.result.findings.find((x) => x.id === "content.helpful_gaps")!.recommendation;
     expect(rec).not.toMatch(/harbour-deals|evil/);
     expect(rec).toMatch(/No examples of past work\./);
@@ -217,15 +222,16 @@ describe("content room", () => {
   it("uses verbatim LLM answers for reader questions and computes the score in code", async () => {
     const llm = fakeLlm(() => ({
       answers: [
-        { q: "Q2", verdict: "no", quote: "", missing: "The page never names a finished job or a price.", factIds: [] },
+        { q: "Q2", verdict: "no", quote: "We fix leaks fast.", missing: "The page never names a finished job or a price.", factIds: [] },
         { q: "Q3", verdict: "partly", quote: "Our vans carry the parts most homes need.", factIds: ["content.word_count"] },
         { q: "Q9", verdict: "no", quote: "We clean up when the job is done.", factIds: [] },
-        { q: "Q1", verdict: "no", quote: "", factIds: [] }, // a "no" with neither a quote nor what is missing: ignored
+        { q: "Q1", verdict: "no", quote: "", factIds: [] }, // a "no" with no quote: ignored
         { q: "Q5", verdict: "no", quote: "", factIds: [] }, // code-only question: ignored
       ],
     }));
-    const codeOnly = await run(SHOP);
-    const { result } = await run(SHOP, llm);
+    // An inner page: a home page is not asked Q2.
+    const codeOnly = await run(SHOP, undefined, LOCAL, "https://shop.example/plumbing");
+    const { result } = await run(SHOP, llm, LOCAL, "https://shop.example/plumbing");
     expect(llm.calls).toHaveLength(1);
     expect(llm.calls[0].evidence).toContain("We fix leaks fast.");
     expect(result.usedLlm).toBe(true);
@@ -233,7 +239,9 @@ describe("content room", () => {
     const gaps = result.findings.find((x) => x.id === "content.helpful_gaps")!;
     expect(gaps.recommendation).toMatch(/Missing here: The page never names a finished job or a price\./);
     expect(gaps.recommendation).not.toMatch(/Google's questions/);
-    expect(gaps.evidence).toEqual(["We clean up when the job is done."]);
+    expect(gaps.evidence).toEqual(["We fix leaks fast.", "We clean up when the job is done."]);
+    expect(gaps).toMatchObject({ confidence: "hypothesis", title: "The text reads as generic: little original detail or first-hand experience" });
+    expect(gaps.recommendation).toMatch(/This is the AI's reading of the text, not a measurement\.$/);
     expect(result.findings.map((x) => x.id)).toContain("content.who_clear");
     expect(result.score).toBeLessThan(codeOnly.result.score!);
   });
@@ -250,6 +258,65 @@ describe("content room", () => {
     const { result } = await run(hostile, llm);
     expect(result.usedLlm).toBe(false);
     expect(result.score).toBe(codeOnly.result.score);
+  });
+
+  it("sets aside a model no that has no quote, and never overturns a code answer", async () => {
+    // Inside the main text, where citations are counted: five other sites in all.
+    const cited = SHOP_BODY.replace("</main>", ["a", "b", "c", "d"].map((x) => `<p>See the <a href="https://${x}.example.org/report">${x} report</a>.</p>`).join("") + "</main>");
+    const llm = fakeLlm(() => ({ answers: [
+      { q: "Q2", verdict: "no", quote: "", missing: "The page never says what makes this shop different.", factIds: [] },
+      { q: "Q6", verdict: "no", quote: "", missing: "No sources.", factIds: [] } ] }));
+    const { result } = await run(page("<title>Fernhill Bakery</title>", cited), llm, LOCAL, "https://bakery.example/flour-tests");
+    expect(result.findings.find((f) => f.id === "content.helpful_gaps")).toBeUndefined();
+    expect(result.findings.find((f) => f.id === "content.no_sources")).toBeUndefined();
+    expect(result.working!.lines.find((l) => l.check.startsWith("Q2"))).toMatchObject({ result: "not-measured" });
+    expect(result.working!.lines.find((l) => l.check.startsWith("Q6"))).toMatchObject({ result: "pass" });
+  });
+
+  it("reads a copyright line that sits before the page's scripts", async () => {
+    const html = page("", `<main><h1>Tasklyn</h1><p>${"Plan the week with your team. ".repeat(30)}</p></main><p>Copyright @ 2024 Tasklyn Ltd</p><script>${"var a=1;".repeat(600)}</script>`);
+    const { f, result } = await run(html);
+    expect(f["content.copyright_owner"].value).toMatch(/Tasklyn/);
+    expect(result.findings.some((x) => x.id === "content.who_unclear")).toBe(false);
+  });
+
+  it("does not put article questions to the model on a home page", async () => {
+    const llm = fakeLlm(() => ({ answers: [{ q: "Q1", verdict: "no", quote: "We fix leaks fast.", missing: "No first-hand account.", factIds: [] }] }));
+    const bare = SHOP.replace(/<p>In our experience[^]*?<\/p>/, "");
+    const { result } = await run(bare, llm, LOCAL, "https://tarnmouth.example/");
+    expect(llm.calls[0].task).not.toMatch(/^Q[126]:/m);
+    expect(llm.calls[0].task).toMatch(/^Q3:/m);
+    expect(result.findings.some((x) => x.id === "content.helpful_gaps")).toBe(false);
+    expect(result.working!.lines.find((l) => l.check.startsWith("Q2"))!.check).toMatch(/\(about articles and guides, not asked of a home page\)$/);
+    // Q6 keeps its code answer (one other site linked).
+    expect(result.working!.lines.find((l) => l.check.startsWith("Q6"))).toMatchObject({ result: "partial", check: expect.stringMatching(/\(code\)$/) });
+  });
+
+  it("titles a gap by the question that failed, and labels the model's readings", async () => {
+    const llm = fakeLlm(() => ({ answers: [
+      { q: "Q3", verdict: "no", quote: "Our vans carry the parts most homes need.", missing: "No list of the jobs done.", factIds: [] },
+      { q: "Q6", verdict: "no", quote: "We fix leaks fast.", missing: "", factIds: [] } ] }));
+    const uncited = SHOP.replace(/<p>Read the [^]*?<\/p>/, "");
+    const { result } = await run(uncited, llm, LOCAL, "https://shop.example/plumbing");
+    expect(result.findings.find((x) => x.id === "content.helpful_gaps")).toMatchObject({ title: "The page does not cover its topic in much depth", severity: "low", confidence: "hypothesis" });
+    expect(result.findings.find((x) => x.id === "content.no_sources")).toMatchObject({ confidence: "hypothesis" });
+  });
+
+  it("does not take a link that only mentions about for an About link", async () => {
+    const { f } = await run(SHOP.replace('<a href="/about">About us</a>', '<a href="/change">Tell us about a change in circumstances</a>'));
+    expect(f["content.link_about"].value).toBe(false);
+    const byPath = await run(SHOP.replace('<a href="/about">About us</a>', '<a href="/about-us/">Our company</a>'));
+    expect(byPath.f["content.link_about"].value).toBe(true);
+  });
+
+  it("does not praise an address that is only in structured data", async () => {
+    const ld = SHOP.replace('"name":"Joe\'s Plumbing",', '"name":"Joe\'s Plumbing","address":{"@type":"PostalAddress","streetAddress":"1 Mill Lane"},').replace(/<a href="tel:[^"]*">[^<]*<\/a>/, "");
+    const { f, result } = await run(ld);
+    expect(f["content.contact_details"].value).toEqual(["address in structured data"]);
+    expect(result.findings.some((x) => x.id === "content.contact_found")).toBe(false);
+    expect(result.findings.some((x) => x.id === "content.contact_missing")).toBe(false);
+    const shown = await run(SHOP.replace("</main>", "<address>1 Mill Lane, Leeds</address></main>"));
+    expect(shown.result.findings.find((x) => x.id === "content.contact_found")?.recommendation).toBe("Keep the phone and street address visible on every page.");
   });
 
   it("falls back to code when the LLM is unavailable", async () => {
@@ -270,8 +337,15 @@ describe("content checks for letters, main image and language", () => {
     expect(f["content.letter_opening"].value).toMatchObject({ text: "Dear Neighbour" });
     expect((f["content.letter_opening"].value as { at: number }).at).toBeGreaterThanOrEqual(0.7);
     const letter = result.findings.find((x) => x.id === "content.letter_mid_page")!;
-    expect(letter).toMatchObject({ kind: "advisory", confidence: "hypothesis", severity: "low", target: "page_layout", evidence: ["Dear Neighbour"] });
+    expect(letter).toMatchObject({ kind: "issue", confidence: "hypothesis", severity: "low", target: "page_layout", evidence: ["Dear Neighbour"] });
     expect(letter.recommendation).toMatch(/untested reading/);
+    expect(letter.recommendation).toMatch(/Keep the letter's own voice; the question is only where it sits\.$/);
+    // An issue reaches the plan, but a reading never caps the score.
+    const plan = codePlanFor({ findings: result.findings, rulings: [], results: [result], siteType: LOCAL });
+    expect([...plan.next, ...plan.later].map((i) => i.findingId)).toContain("content.letter_mid_page");
+    const without = await run(COOP().replace(/<div class="letter">[^]*?<\/div>/, `<div>${PARA.repeat(2)}</div>`), undefined, LOCAL, "https://sunshare.example/");
+    expect(without.result.findings.some((x) => x.id === "content.letter_mid_page")).toBe(false);
+    expect(result.score).toBe(without.result.score);
   });
 
   it("needs a letter's shape, not a line that starts with Dear", () => {
@@ -349,8 +423,60 @@ describe("content checks for letters, main image and language", () => {
   it("reads only list-shaped lines as an empty list, never ordinary headings", () => {
     for (const line of ["0 cabins found", "0 results", "No results", "No matching items found", "Loading...", "Please wait…", "Showing 0 of 0"])
       expect(emptyStateLine(`Intro\n${line}\nMore`)).toBe(line);
-    for (const line of ["Loading speed matters", "No hidden fees found", "No appointments available this week", "0 complaints in ten years", "Please wait while we connect you"])
+    for (const line of ["Loading speed matters", "No hidden fees found", "No appointments available this week", "Please wait while we connect you"])
       expect(emptyStateLine(line)).toBeNull();
+  });
+
+  it("finds the largest image's alt in a snippet cut inside a later attribute", () => {
+    const cut = '<img width="280" height="208" srcset="/img/pine-1x.webp 1x, /img/pine-2x.webp 2x" alt="Pine Cabin and Sauna" class="card" loading="lazy" src="https://hutly.example/img/pine-cab...';
+    expect(mainImageInHtml("<main><h1>Cabins</h1><p>( 0 mökkiä löytyi )</p></main>", cut)).toBe(false);
+    expect(mainImageInHtml('<main><img alt="Pine Cabin and Sauna" src="/a.webp"></main>', cut)).toBe(true);
+  });
+
+  it("reads a leading zero count as an empty list in any language, and nothing else", () => {
+    expect(emptyStateLine("Mökit\n( 0 mökkiä löytyi )")).toBe("( 0 mökkiä löytyi )");
+    for (const line of ["0% APR for 12 months", "From £0 a month", "Rated 0.5 below average", "Open 24/0", "0 comments", "(0)"]) expect(emptyStateLine(line)).toBeNull();
+  });
+
+  // A listing page whose list a script fills: the snippet is cut inside a later attribute, the list line is not English.
+  const CUT = `<img width="280" height="208" alt="Pine Cabin &amp; Sauna" class="card" loading="lazy" srcset="${"/img/pine-cabin-and-sauna-1x.webp 1x, ".repeat(12)}`.slice(0, 297) + "...";
+  const HUTLY = page(
+    "<title>Cabins to rent in Norland | Hutly</title>",
+    `<header><nav><a href="/about">About</a></nav></header><main><h3>Cabins in Norland</h3><p>( 0 mökkiä ja saunaa )</p><h2>List your cabin</h2><p>Add your cabin with photos and details so it reaches more guests and shows at its best in the list.</p><h2>Ask for a cabin</h2><p>Tell us what you are looking for and we will help you find the right cabin as fast as we can.</p></main><footer><a href="/contact">Contact</a></footer>`,
+  );
+
+  it("withholds the reading on a listing page whose list a script fills, and judges a page whose image is in the HTML", async () => {
+    const at = async (html: string) => {
+      const facts = await room.collect(fakePageContext({ html, url: "https://hutly.example/cabins", psi: psiWithLcp(CUT) }));
+      const llm = fakeLlm(() => ({ answers: [] }));
+      return { f: factMap(facts), llm, result: await room.interpret({ facts, siteType: LOCAL }, llm) };
+    };
+    const listing = await at(HUTLY);
+    expect(listing.f["content.main_image_in_html"].value).toBe(false);
+    expect(listing.f["content.empty_state"].value).toBe("( 0 mökkiä ja saunaa )");
+    const ids = listing.result.findings.map((x) => x.id);
+    expect(ids).not.toContain("content.helpful_gaps");
+    expect(ids).not.toContain("content.below_word_floor");
+    // A zero line that is not an empty list, with the image in the HTML: judged as before.
+    expect(emptyStateLine("0 hidden fees, ever")).toBe("0 hidden fees, ever");
+    const judged = await at(SHOP.replace("<main><h1>Emergency plumbing in Leeds</h1>", '<main><h1>Emergency plumbing in Leeds</h1><p>0 hidden fees, ever</p><img src="/cabin.jpg" alt="Pine Cabin &amp; Sauna">'));
+    expect(judged.f["content.main_image_in_html"].value).toBe(true);
+    expect(judged.llm.calls).toHaveLength(1);
+    expect(judged.result.degraded?.reason).not.toBe("low_coverage");
+  });
+
+  it("takes the root address as the home page whatever path it redirects to", async () => {
+    const home = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/", html: SHOP }), finalUrl: "https://tarnmouth.example/site/" });
+    expect(factMap(home)["content.is_home_page"].value).toBe(true);
+    const inner = await room.collect({ ...fakePageContext({ url: "https://tarnmouth.example/prices", html: SHOP }), finalUrl: "https://tarnmouth.example/prices" });
+    expect(factMap(inner)["content.is_home_page"].value).toBe(false);
+  });
+
+  it("counts a block repeated on the page once", async () => {
+    const paras = ["Fernhill Bakery bakes sourdough and rye loaves every morning.", "Our cafe on the high street serves soup and sandwiches at lunch.", "Order a celebration cake a week ahead by phone or in the shop."];
+    const once = await room.collect(fakePageContext({ html: page("<title>Bread and cakes</title>", `<main>${paras.map((p) => `<p>${p}</p>`).join("")}</main>`) }));
+    const four = await room.collect(fakePageContext({ html: page("<title>Bread and cakes</title>", `<main>${paras.map((p) => `<p>${p}</p>`).join("").repeat(4)}</main>`) }));
+    expect(factMap(four)["content.word_count"].value).toBe(factMap(once)["content.word_count"].value);
   });
 
   it("matches the main image by its alt text, or says nothing", () => {

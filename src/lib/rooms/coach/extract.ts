@@ -4,8 +4,11 @@
 
 import { load, type CheerioAPI } from "cheerio";
 import type { AnyNode, Element } from "domhandler";
+import { inPopup, pageH1s } from "@/lib/collect/headline";
 import type { Fact, PageContext } from "@/lib/contracts";
+import { emptyStateLine, looksEnglish, mainImageInHtml } from "../content/signals";
 import { blockText, bodyText, clean, wordCount } from "../scout/text";
+import { lcpSnippet } from "../speed";
 
 const MAX_PAGE_TEXT = 20_000;
 const MAX_STYLESHEETS = 5;
@@ -72,6 +75,10 @@ const ICON_FONTS = /icon|awesome|glyph|material symbols|katex|emoji|symbol|dashi
 // Code and default fallbacks that are never a brand choice.
 const FALLBACK_FONTS = /^(menlo|monaco|consolas|courier( new)?|sfmono-regular|liberation mono|times( new roman)?|segoe ui emoji|apple color emoji|noto color emoji)$/i;
 const WEIGHT_SUFFIX = /[-_ ]?(thin|hairline|extralight|ultralight|light|book|regular|normal|medium|semibold|demibold|bold|extrabold|ultrabold|black|heavy|italic|oblique|roman|variable|vf)$/i;
+const WEIGHT_ONLY = new RegExp(`^${WEIGHT_SUFFIX.source.replace("[-_ ]?", "")}`, "i");
+const FOUNDRY_SUFFIX = /(?:\s+(?:LT|MT|Std|Pro|Com|W0\d|\d{2,3}))+$/i;
+// Custom properties that hold a setting, not a family ("--font-weight: medium", "--font-selector: ...").
+const NOT_A_FAMILY = /selector|size|weight|style|feature|variation|display/i;
 
 // Distinct typefaces actually used: the first family of each font-family stack (and of font
 // custom properties), counted, plus Google Fonts links. A family seen in a single declaration is
@@ -83,6 +90,9 @@ export function fontFamilies(css: string, googleHrefs: string[]): string[] {
     if (FALLBACK_FONTS.test(name)) return;
     // One family, not one per weight file: "Fenomen-Sans-Bold" and "Fenomen-Sans-Light" are one.
     for (let i = 0; i < 3 && WEIGHT_SUFFIX.test(name) && name.replace(WEIGHT_SUFFIX, "").length > 2; i++) name = name.replace(WEIGHT_SUFFIX, "");
+    // "Lumen Sans LT Std" is "Lumen Sans"; a name that is only a weight ("roman") is no family.
+    name = name.replace(FOUNDRY_SUFFIX, "");
+    if (WEIGHT_ONLY.test(name)) return;
     if (!/^[\p{L}]/u.test(name) || /^var\(/i.test(name) || GENERIC_FONTS.test(name) || FALLBACK_FONTS.test(name) || ICON_FONTS.test(name) || name.length > 40) return;
     const key = name.toLowerCase().replace(/[-_ ]/g, "");
     const cur = counts.get(key) ?? { name, n: 0 };
@@ -93,7 +103,7 @@ export function fontFamilies(css: string, googleHrefs: string[]): string[] {
   // Custom properties are matched whole and the "font" test runs in code, and the shorthand scan is
   // bounded: the old patterns backtracked quadratically on crafted CSS ("-----...", " font: font: ...").
   for (const m of css.matchAll(/(?<![\w-])--([\w-]*)\s*:\s*([^;}]+)/gi))
-    if (/font/i.test(m[1]) && /["'a-z]/i.test(m[2]) && !/^\s*\d/.test(m[2])) bump(m[2].split(",")[0], 2);
+    if (/font/i.test(m[1]) && !NOT_A_FAMILY.test(m[1]) && /["'a-z]/i.test(m[2]) && !/^\s*\d/.test(m[2])) bump(m[2].split(",")[0], 2);
   for (const m of css.matchAll(/(?:^|[;{\s])font\s*:[^;}]{0,200}?\d(?:px|rem|em|%)(?:\/[\d.]+\w*)?\s+([^;},]+)/gi)) bump(m[1], 1);
   for (const href of googleHrefs) {
     for (const m of href.matchAll(/family=([^&:]+)/g)) for (const f of decodeURIComponent(m[1]).split("|")) bump(f.replace(/\+/g, " ").split(":")[0], 2);
@@ -157,7 +167,8 @@ function topNav($: CheerioAPI): string[] {
 
 const linkLine = ($: CheerioAPI, el: Element) => {
   const $el = $(el);
-  const text = clean($el.text()) || clean($el.attr("aria-label")) || clean($el.attr("title"));
+  // Block-aware, so two lines of one button ("<div>A</div><div>B</div>") read "A B", not "AB".
+  const text = clean(blockText(el)) || clean($el.attr("aria-label")) || clean($el.attr("title"));
   const href = $el.attr("href") ?? (el.name === "input" ? "input" : "button");
   return `${text.slice(0, 80)} | ${href.slice(0, 120)}`;
 };
@@ -182,11 +193,12 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   })();
   const brandNames = [...new Set([siteName, ...title.split(/\s[|–—-]\s|\s·\s|:\s/).map(clean).filter((s) => s && wordCount(s) <= 4), host].filter(Boolean))].slice(0, 6);
 
-  const h1s = $("h1").toArray().filter((el) => clean($(el).text()));
+  const h1s = pageH1s($).filter((el) => clean($(el).text()));
   const firstH1 = h1s[0];
   const { headline, rest } = firstH1 ? headlineOf($, firstH1) : { headline: "", rest: "" };
   const h1Pos = pos(firstH1);
-  const h2First = clean($("h2").first().text()).slice(0, 200);
+  const h2El = $("h2").toArray().find((el) => clean($(el).text()) && !$(el).closest("footer, nav").length && !inPopup($, el));
+  const h2First = h2El ? clean($(h2El).text()).slice(0, 200) : "";
 
   // The first text blocks after the H1 (the subhead).
   const subline: string[] = rest ? [rest.slice(0, 300)] : [];
@@ -235,9 +247,9 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
     else if (el.name === "img" && /\b(ui|dashboard|screen(shot)?|app|interface|product|demo)\b/i.test(`${$(el).attr("alt") ?? ""} ${$(el).attr("src") ?? ""}`)) media.product_image++;
   }
 
-  const linkIndex = $("a[href], button, input[placeholder]")
+  const linkIndex = $("a[href], button, input[placeholder], input[type=submit i][value], input[type=button i][value]")
     .toArray()
-    .map((el) => (el.name === "input" ? `${clean($(el).attr("placeholder"))} | input` : linkLine($, el)))
+    .map((el) => (el.name === "input" ? `${clean($(el).attr("placeholder")) || clean($(el).attr("value"))} | input` : linkLine($, el)))
     .filter((l) => !l.startsWith(" |"))
     .slice(0, 400);
   const headerLinks = $("header a[href], header button, nav a[href]")
@@ -267,6 +279,11 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   const pageTextFull = bodyText($);
   const pageText = pageTextFull.slice(0, MAX_PAGE_TEXT);
   const words = wordCount(pageTextFull);
+  const readsEnglish = looksEnglish($("html").attr("lang")?.trim() || null, pageTextFull);
+  // Scripts fill the page in: the largest image Google's browser showed is missing from the HTML and a line reads as an empty list.
+  const psi = await ctx.psi;
+  const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
+  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateLine(pageTextFull) !== null;
   const copyright = pageTextFull.match(/(?:©|\(c\)|copyright)\s*(?:(?:19|20)\d\d\s*[-–—]\s*)?((?:19|20)\d\d)/i);
 
   // The first screen: title, description, headline and the next 150 words after it.
@@ -307,7 +324,10 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
 
   // you/your against we/our/us, outside testimonials (customers say "we" about themselves).
   $("blockquote, [class*='testimonial'], [class*='Testimonial'], [itemtype$='/Review']").remove();
-  const voiceText = bodyText($);
+  // Customers' quoted words are not the page's own voice: spans of 40 to 1,200 characters in quotation marks.
+  const QUOTED = /“[^”]{40,1200}”|"[^"]{40,1200}"/g;
+  const voiceText = bodyText($).replace(QUOTED, " ");
+  const quotedShare = pageText.length ? Math.round(((pageText.match(QUOTED) ?? []).join("").length / pageText.length) * 100) / 100 : 0;
   const you = (voiceText.match(/\byou(?:r|rs|rself|'re|’re|'ll|’ll|'ve|’ve)?\b/gi) ?? []).length;
   const we = (voiceText.match(/\b(?:we|our|ours|us|we're|we’re|we've|we’ve)\b/gi) ?? []).filter((m) => m !== "US").length;
 
@@ -323,6 +343,8 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
     fact("coach.hero_text", heroText, "html", "First screen: title, description, headline and the next 150 words"),
     fact("coach.page_text", pageText, "html", pageTextFull.length > MAX_PAGE_TEXT ? "Visible text of the page (cut at 20,000 characters)" : "Visible text of the page"),
     fact("coach.word_count", words, "derived", "Words of text in the server HTML"),
+    fact("coach.reads_english", readsEnglish, "derived", "Text reads as English"),
+    fact("coach.partial_html", partialHtml, "derived", "The server HTML is filled in by scripts after it loads"),
     fact("coach.link_index", linkIndex, "html", "Links and buttons (label | address)"),
     fact("coach.header_links", headerLinks, "html", "Header and menu links (label | address)"),
     fact("coach.footer_link_count", footerLinks, "html", "Links in the footer"),
@@ -336,6 +358,7 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
     fact("coach.sentence_count", sentences.length, "derived", "Paragraph sentences measured"),
     fact("coach.you_count", you, "derived", "Times the page says you or your"),
     fact("coach.we_count", we, "derived", "Times the page says we, our or us (outside testimonials)"),
+    fact("coach.quoted_share", quotedShare, "derived", "Share of the page text inside quotation marks"),
     fact("coach.testimonials", quotes, "html", "Testimonials found, and how many carry a name"),
     fact("coach.hero_media", media, "html", "Video, pictures or product images near the top"),
     fact("coach.fonts", fonts, "stylesheet", sheets.length ? `Typefaces in use (inline CSS and ${sheetsRead} of ${sheets.length} stylesheets read)` : "Typefaces in use (inline CSS)"),

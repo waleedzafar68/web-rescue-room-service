@@ -65,7 +65,7 @@
     },
     {
       "id": "gov.concrete_facts", "title": "State the cost, the time it takes or who to call",
-      "shared": null, "detect": { "kind": "regex", "scope": ["page", "links"], "pattern": "[$£€]\\s?\\d|\\b\\d+\\s?(days?|weeks?|hours?|minutes?)\\b|\\b\\d{3,4}[\\s-]?\\d{3,4}\\b|tel:" },
+      "shared": null, "detect": { "kind": "regex", "scope": ["page", "links"], "pattern": "[$£€]\\s?\\d[\\d,.]*(?![\\d,.])(?!\\s?(?:million|billion|bn|m|k)\\b)|\\b\\d+\\s?(days?|weeks?|hours?|minutes?)\\b|\\b\\d{3,4}[\\s-]?\\d{3,4}\\b|tel:" },
       "applies_to": "all", "exemplar_pass": ["govuk", "usagov", "canada", "servicensw", "govsg"], "level": "pattern", "owner": "coach",
       "target": "pricing_info", "action": "add", "effort": "hours",
       "template": "People want to know the cost, how long it takes and who to call. State at least one of these plainly, for example 'It costs [fee] and takes [days] working days.'",

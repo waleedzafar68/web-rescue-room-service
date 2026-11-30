@@ -9,7 +9,11 @@ import robotsParser from "robots-parser";
 import { gunzipSync } from "node:zlib";
 import type { Fact, FactSource, FactValue, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
 import { blankAlt } from "@/lib/collect/alt";
+import { pageH1s } from "@/lib/collect/headline";
 import { sameSite } from "@/lib/guard";
+import { emptyStateLine, mainImageInHtml } from "../content/signals";
+import { bodyText as pageText } from "../scout/text";
+import { lcpSnippet } from "../speed";
 
 export function fact(id: string, value: FactValue, source: FactSource, label: string, evidence?: string | null): Fact {
   const f: Fact = { id, value, source, label };
@@ -219,7 +223,8 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.canonical_to_home", toRoot && !homeLike(pageUrl) && !!ownTag, "The canonical tag points at the home page, while the page's og:url or a language tag names its own inner address", ownTag, "derived");
 
   // Headings.
-  const h1s = $("h1").toArray().map((el) => clean($(el).text()));
+  // The page's own H1s: one inside a cookie or consent pop-up is not the page's heading.
+  const h1s = pageH1s($).map((el) => clean($(el).text()));
   add("seo.h1_count", h1s.length, "Number of H1 headings");
   add("seo.h1_texts", h1s.filter(Boolean).slice(0, 3).map((t) => t.slice(0, 120)), "H1 text", h1s.find(Boolean));
   add("seo.h1_empty_count", h1s.filter((t) => !t).length, "Empty H1 headings in the server HTML");
@@ -243,15 +248,16 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
       return !(i.attr("width") === "1" && i.attr("height") === "1") && i.attr("aria-hidden") !== "true" && i.attr("role") !== "presentation";
     });
   const missing = imgs.filter((el) => $(el).attr("alt") === undefined);
-  // claude-seo gate: alt text 10 to 125 characters and not a filename.
+  // claude-seo gate: alt text at most 125 characters and not a filename. A short alt is often right (a logo's name).
   const poor = imgs.filter((el) => {
     const alt = clean($(el).attr("alt"));
-    return !!alt && (/\.(jpe?g|png|gif|webp|svg|avif)$/i.test(alt) || /^(img|image|dsc|photo|screenshot)[-_ ]?\d+$/i.test(alt) || chars(alt) < 10 || chars(alt) > 125);
+    return !!alt && (/\.(jpe?g|png|gif|webp|svg|avif)$/i.test(alt) || /^(img|image|dsc|photo|screenshot)[-_ ]?\d+$/i.test(alt) || chars(alt) > 125);
   });
   add("seo.image_count", imgs.length, "Images in the server HTML");
   add("seo.images_missing_alt", missing.length, "Images with no alt attribute", missing[0] ? $.html(missing[0]).slice(0, 300) : null);
-  add("seo.images_poor_alt", poor.length, "Images whose alt text is a filename, under 10 or over 125 characters",poor[0] ? $.html(poor[0]).slice(0, 300) : null);
+  add("seo.images_poor_alt", poor.length, "Images whose alt text is a filename or over 125 characters", poor[0] ? $.html(poor[0]).slice(0, 300) : null);
   const blank = blankAlt($, imgs);
+  add("seo.images_described", blank.described, "Images with alt text that describes them");
   add("seo.images_empty_alt", blank.blank.length, "Images marked as decoration (alt=\"\")", blank.blank[0] ? $.html(blank.blank[0]).slice(0, 300) : null);
   add("seo.images_all_empty_alt", blank.allBlank, "Every image is marked as decoration and none has alt text", null, "derived");
 
@@ -470,8 +476,10 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null): Promi
     }
   }
   if (parsed.format === "invalid") return facts;
-  const keys = new Set(parsed.locs.map((l) => { try { return pageKey(l); } catch { return l; } }));
-  const inSitemap = keys.has(pageKey(ctx.finalUrl)) || keys.has(pageKey(ctx.url));
+  // Host without www, path without trailing slashes, and query; a tracking query on a listed page still counts.
+  const keys = new Set(parsed.locs.map((l) => { try { return selfKey(l); } catch { return l; } }));
+  const noQuery = (u: string) => selfKey(u.replace(/[?#].*$/, ""));
+  const inSitemap = [ctx.finalUrl, ctx.url].some((u) => keys.has(selfKey(u)) || keys.has(noQuery(u)));
   const locations = parsed.locs.filter((l) => LOCATION_PATH.test(l));
   const latest = parsed.lastmods.filter((d) => !Number.isNaN(Date.parse(d))).sort().at(-1) ?? null;
   facts.push(
@@ -593,5 +601,9 @@ export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   const alsoThisPage = [ctx.url, ...(typeof canonical === "string" && canonical !== "invalid" ? [canonical] : []), ...(ogUrl ? [ogUrl] : [])];
   const [site, links, variant, psi] = await Promise.all([robotsAndSitemap(ctx, ogImage), linkSample(ctx, alsoThisPage), hostVariant(ctx), ctx.psi]);
   if (ctx.htmlTruncated) html.push(fact("seo.html_truncated", true, "html", "The page HTML was cut at 3 MB before parsing"));
+  // The largest image Google's browser showed is missing from the HTML, and a line reads as an empty list.
+  const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
+  const emptyLine = imageInHtml === false ? emptyStateLine(pageText(load(ctx.html))) : null;
+  html.push(fact("seo.partial_html", imageInHtml === null ? null : !imageInHtml && emptyLine !== null, "derived", "The server HTML is filled in by scripts after it loads", emptyLine));
   return [...html, ...site, ...links, ...variant, ...psiFacts(psi, html)];
 }

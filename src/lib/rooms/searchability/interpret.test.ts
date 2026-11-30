@@ -190,6 +190,68 @@ describe("interpretSearchability scoring", () => {
   });
 });
 
+describe("searchability round 2: share tags, sitemaps, alt text, canonicals and partial HTML", () => {
+  it("names only the share tag that is missing", async () => {
+    const { result } = await run(GOOD_HTML.replace('<meta name="twitter:card" content="summary_large_image">', ""));
+    expect(result.findings.find((f) => f.id === "searchability.social_preview")!.recommendation).toBe("Add twitter:card. The other share tags are already there.");
+  });
+
+  it("reports the first of several sitemaps lying empty as low, and does not score the sitemap", async () => {
+    const files = {
+      ...GOOD_FILES,
+      "https://dental.example/robots.txt": { body: "User-agent: *\nAllow: /\nSitemap: https://dental.example/a.xml\nSitemap: https://dental.example/b.xml" },
+      "https://dental.example/a.xml": { body: "<urlset></urlset>" },
+    };
+    const { result } = await run(GOOD_HTML, files);
+    expect(result.findings.find((f) => f.id === "searchability.sitemap_invalid")).toMatchObject({ severity: "low", confidence: "likely", title: "The first of 2 sitemaps named in robots.txt lists no pages; the others were not read" });
+    expect(result.working!.lines.find((l) => l.check === "XML sitemap found and lists pages")).toMatchObject({ result: "not-measured" });
+  });
+
+  it("names a sitemap index as an index", async () => {
+    const files = {
+      ...GOOD_FILES,
+      "https://dental.example/sitemap.xml": { body: "<sitemapindex><sitemap><loc>https://dental.example/pages.xml</loc></sitemap><sitemap><loc>https://dental.example/posts.xml</loc></sitemap></sitemapindex>" },
+      "https://dental.example/pages.xml": { body: "<urlset><url><loc>https://dental.example/</loc></url><url><loc>https://dental.example/about</loc></url></urlset>" },
+    };
+    const { result } = await run(GOOD_HTML, files);
+    expect(result.findings.find((f) => f.id === "searchability.sitemap_present")!.title).toBe("The sitemap index lists 2 sitemaps (2 pages in the first one read)");
+  });
+
+  it("does not pass the alt line when every image is marked as decoration inside a named link", async () => {
+    const linked = Array.from({ length: 8 }, (_, i) => `<a href="/team/${i}"><img src="/team/${i}.jpg" alt=""> Dentist number ${i}</a>`).join("");
+    const { result } = await run(GOOD_HTML.replace('<img src="/team.jpg" alt="Our dentists in the Leeds practice">', linked));
+    expect(result.working!.lines.find((l) => l.check.startsWith("Images have useful alt text"))).toMatchObject({
+      result: "not-measured",
+      check: "Images have useful alt text: none of the 8 images has any; all are marked as decoration",
+    });
+  });
+
+  it("raises one canonical finding when an inner page also names the home page", async () => {
+    const pageUrl = "https://dental.example/services/implants";
+    const html = GOOD_HTML.replace('<meta property="og:title"', `<meta property="og:url" content="${pageUrl}"><meta property="og:title"`);
+    const files = { ...GOOD_FILES, "https://dental.example/about": { headers: { "content-type": "text/html" }, body: '<html><head><title>About the practice | Smile Studio</title><link rel="canonical" href="https://dental.example/"></head></html>' } };
+    const facts = await collectSearchability(fakePageContext({ url: pageUrl, html, files, psi: samplePsi() }));
+    const result = interpretSearchability({ facts, siteType: OTHER_SITE });
+    const canon = result.findings.filter((f) => f.target === "canonical");
+    expect(canon.map((f) => f.id)).toEqual(["searchability.canonical_elsewhere"]);
+    expect(canon[0].factIds).toContain("seo.child_page");
+    expect(canon[0].recommendation).toMatch(/An inner page does the same, so this is likely a site-wide setting\.$/);
+  });
+
+  it("marks the server-HTML line partial when scripts fill a listing page in", async () => {
+    const psi = samplePsi() as Extract<PsiResult, { ok: true }>;
+    psi.audits["lcp-breakdown-insight"] = { id: "lcp-breakdown-insight", title: "LCP breakdown", description: "", score: null, scoreDisplayMode: "informative", items: [{ snippet: '<img alt="Pine Cabin &amp; Sauna" src="/cabins/pine.webp">' }] };
+    const listing = GOOD_HTML.replace(`<p>${LONG_TEXT}</p>`, `<h3>Cabins in Norland</h3><p>( 0 mökkiä ja saunaa )</p><p>${LONG_TEXT}</p>`);
+    const facts = await collectSearchability(fakePageContext({ url: URL_, html: listing, files: GOOD_FILES, psi }));
+    expect(factMap(facts)["seo.partial_html"].value).toBe(true);
+    const line = interpretSearchability({ facts, siteType: OTHER_SITE }).working!.lines.find((l) => l.check === "Key tags and text are in the server HTML")!;
+    expect(line).toMatchObject({ result: "partial" });
+    expect(line.factIds).toContain("seo.partial_html");
+    const full = await collectSearchability(fakePageContext({ url: URL_, html: GOOD_HTML, files: GOOD_FILES, psi }));
+    expect(factMap(full)["seo.partial_html"].value).toBe(false);
+  });
+});
+
 describe("LLM enrichment", () => {
   const badPage = GOOD_HTML.replace("Family Dental Care in Leeds | Smile Studio", "Home").replace(/<meta name="description"[^>]+>/, "");
 

@@ -73,6 +73,11 @@ interface Check {
   weight: number;
 }
 
+type ChildPage = { url: string; title: string | null; description?: string | null; canonical: string | null; canonical_status: string };
+// The inner page's canonical names the home page.
+const childCanonicalHome = (c: ChildPage | null) =>
+  !!c && c.canonical_status === "other_page" && !!c.canonical && new URL(c.canonical).pathname === "/" && new URL(c.url).pathname !== "/";
+
 export function interpretSearchability(input: InterpretInput): RoomResult {
   const byId = new Map(input.facts.map((f) => [f.id, f]));
   const has = (id: string) => byId.has(id);
@@ -159,7 +164,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         factIds: ids("seo.zero_counters"), evidence: [ev("seo.zero_counters") ?? ""],
       }));
     }
-    line("Key tags and text are in the server HTML", 5, clientOnly.length || shell ? 0 : zeros ? 0.6 : 1, ids("seo.client_rendered_tags", "seo.app_shell", "seo.zero_counters"));
+    const partial = v("seo.partial_html") === true;
+    line("Key tags and text are in the server HTML", 5, clientOnly.length || shell ? 0 : zeros || partial ? 0.6 : 1, ids("seo.client_rendered_tags", "seo.app_shell", "seo.zero_counters", ...(partial ? ["seo.partial_html"] : [])));
   }
 
   // 3. Title: present, 30-60 characters, one tag (claude-seo quality gates).
@@ -221,6 +227,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   }
 
   // 5. Canonical, from this page's own HTML only.
+  let siteWideCanonical = false;
   {
     const status = str("seo.canonical_status");
     const canon = str("seo.canonical");
@@ -237,10 +244,12 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     } else if (status === "other_page" && v("seo.canonical_to_home") === true) {
       // Shown to be an inner page (its og:url or a language tag gives its own address): an inner page
       // can be a real copy of a sibling, but hardly ever of the home page. Unproven, it stays medium.
+      // An inner page doing the same is one site-wide repair, so it is folded in here.
+      siteWideCanonical = childCanonicalHome((v("seo.child_page") ?? null) as ChildPage | null);
       findings.push(finding({ slug: "canonical_elsewhere", severity: "high", target: "canonical", impact: "high", confidence: "confirmed",
         title: "The canonical tag tells search engines this page is a copy of the home page",
-        recommendation: `Point the canonical tag at this page's own address instead of the home page (${canon}); as it stands search engines are told to list the home page and leave this page out.`,
-        factIds: [...fIds, ...ids("seo.canonical_to_home")], evidence: evid, learnMoreUrl: LEARN.canonical }));
+        recommendation: `Point the canonical tag at this page's own address instead of the home page (${canon}); as it stands search engines are told to list the home page and leave this page out.${siteWideCanonical ? " An inner page does the same, so this is likely a site-wide setting." : ""}`,
+        factIds: [...fIds, ...ids("seo.canonical_to_home"), ...(siteWideCanonical ? ids("seo.child_page") : [])], evidence: evid, learnMoreUrl: LEARN.canonical }));
     } else if (status === "other_page" || status === "other_site") {
       findings.push(finding({ slug: "canonical_elsewhere", severity: status === "other_site" ? "high" : "medium", target: "canonical", impact: "high", confidence: "likely",
         title: status === "other_site" ? "The canonical tag hands this page's credit to another site" : "The canonical tag says this page is a copy of a different page",
@@ -260,7 +269,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const fIds = ids("seo.h1_count", "seo.h1_empty_count", "seo.h1_texts");
     if (count === 0) {
       findings.push(finding({ slug: "h1_missing", severity: "medium", target: "headings", action: "add",
-        title: "No main heading (H1) on the page",
+        title: "No main heading (H1) in the page's own content",
         recommendation: "Add one H1 that states what the page is about in plain words.", factIds: fIds }));
     } else if (empty) {
       findings.push(finding({ slug: "h1_empty", severity: "medium", target: "headings",
@@ -331,8 +340,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     }
     if (poor) {
       findings.push(finding({ slug: "image_alt_poor", severity: "low", target: "image_alt", impact: "low",
-        title: `${poor} image${poor > 1 ? "s have" : " has"} alt text that is a filename, too short or too long`,
-        recommendation: "Describe what each image shows in 10 to 125 characters, not a filename.", factIds: fIds, evidence: [ev("seo.images_poor_alt") ?? ""], learnMoreUrl: LEARN.images }));
+        title: `${poor} image${poor > 1 ? "s have" : " has"} alt text that is a filename or too long`,
+        recommendation: "Describe what each image shows in up to 125 characters, not a filename.", factIds: fIds, evidence: [ev("seo.images_poor_alt") ?? ""], learnMoreUrl: LEARN.images }));
     }
     // alt="" is right for decoration, but not for every one of several real pictures.
     const allEmpty = v("seo.images_all_empty_alt") === true && missing === 0;
@@ -343,7 +352,10 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         recommendation: "Add short alt text to images that show something; keep alt=\"\" only for decoration.",
         factIds: ids("seo.image_count", "seo.images_empty_alt", "seo.images_all_empty_alt"), evidence: [ev("seo.images_empty_alt") ?? ""], learnMoreUrl: LEARN.images }));
     }
-    line("Images have useful alt text", 8, total ? Math.max(0, 1 - (missing + poor + (allEmpty ? empty : 0)) / total) : null, [...fIds, ...(allEmpty ? ids("seo.images_empty_alt", "seo.images_all_empty_alt") : [])]);
+    // Every image carries alt="" and none has a description, but too few to call it a fault: not measured, not a pass.
+    const allDecor = total > 0 && has("seo.images_described") && num("seo.images_described") === 0 && missing === 0 && poor === 0 && !allEmpty;
+    if (allDecor) line(`Images have useful alt text: none of the ${total} images has any; all are marked as decoration`, 8, null, ids("seo.image_count", "seo.images_described", "seo.images_empty_alt"));
+    else line("Images have useful alt text", 8, total ? Math.max(0, 1 - (missing + poor + (allEmpty ? empty : 0)) / total) : null, [...fIds, ...(allEmpty ? ids("seo.images_empty_alt", "seo.images_all_empty_alt") : [])]);
   }
 
   // 9. Structured data: JSON-LD that parses and carries a schema.org @type.
@@ -380,7 +392,10 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       const lacking = [!og.title && "og:title", !og.description && "og:description", !og.image && "og:image", !v("seo.twitter_card") && "twitter:card"].filter(Boolean);
       findings.push(finding({ slug: "social_preview", severity: present === 0 || !og.image ? "medium" : "low", target: "social_preview", action: "add", impact: present === 0 ? "medium" : "low",
         title: present === 0 ? "No share preview tags, so links shared on social media look bare" : `Share preview is missing ${lacking.join(", ")}`,
-        recommendation: "Add Open Graph tags (og:title, og:description, og:image at 1200x630) and twitter:card.", factIds: fIds, learnMoreUrl: LEARN.og }));
+        recommendation: present === 0
+          ? "Add Open Graph tags (og:title, og:description, og:image at 1200x630) and twitter:card."
+          : `Add ${lacking.join(", ")}${lacking.includes("og:image") ? " (an image of 1200x630)" : ""}.${present === 3 ? " The other share tags are already there." : ""}`,
+        factIds: fIds, learnMoreUrl: LEARN.og }));
     }
     line("Share preview tags (Open Graph and Twitter)", 6, present / 4, fIds);
     if (v("robots.og_image_blocked") === true) {
@@ -446,10 +461,17 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const format = str("sitemap.format");
     const count = num("sitemap.url_count");
     const fIds = ids("sitemap.format", "sitemap.status", "sitemap.url_count", "sitemap.url", "sitemap.includes_page", "sitemap.child_error");
+    // robots.txt names several sitemaps and the one read is empty: the others may hold the pages.
+    const named = list("robots.sitemaps");
+    const firstOfMany = named.length > 1 && has("sitemap.url_count") && count === 0;
     if (format === "not_found") {
       findings.push(finding({ slug: "sitemap_missing", severity: "low", target: "sitemap", action: "add",
         title: "No XML sitemap found",
         recommendation: "Publish /sitemap.xml listing every page you want found, and name it in robots.txt.", factIds: fIds, learnMoreUrl: LEARN.sitemap }));
+    } else if (firstOfMany) {
+      findings.push(finding({ slug: "sitemap_invalid", severity: "low", target: "sitemap", confidence: "likely",
+        title: `The first of ${named.length} sitemaps named in robots.txt lists no pages; the others were not read`,
+        recommendation: "Regenerate the sitemap as XML with one <loc> per page.", factIds: [...fIds, ...ids("robots.sitemaps")], evidence: [str("sitemap.url")], learnMoreUrl: LEARN.sitemap }));
     } else if (format === "invalid" || (has("sitemap.url_count") && count === 0)) {
       findings.push(finding({ slug: "sitemap_invalid", severity: "medium", target: "sitemap",
         title: format === "invalid" ? "The sitemap is not a valid XML sitemap" : "The sitemap lists no pages",
@@ -459,14 +481,16 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: "The sitemap does not list this page",
         recommendation: "Add this page's address to the sitemap.", factIds: fIds, learnMoreUrl: LEARN.sitemap }));
     }
-    const fraction = !format || (format === "index" && !has("sitemap.url_count")) ? null
+    const fraction = !format || (format === "index" && !has("sitemap.url_count")) || firstOfMany ? null
       : format === "not_found" || format === "invalid" || count === 0 ? 0
       : v("sitemap.includes_page") === false ? 0.6 : 1;
     line("XML sitemap found and lists pages", 6, fraction, fIds);
     if (fraction === 1) {
       findings.push(finding({ slug: "sitemap_present", kind: "strength", severity: "info", target: "sitemap", action: "keep", impact: "medium",
-        title: `XML sitemap lists ${count}${v("sitemap.truncated") ? "+" : ""} page${count === 1 ? "" : "s"}`,
-        recommendation: "Keep the sitemap updated automatically when pages change.", factIds: fIds }));
+        title: format === "index"
+          ? `The sitemap index lists ${num("sitemap.child_count")} sitemaps (${count}${v("sitemap.truncated") ? "+" : ""} pages in the first one read)`
+          : `XML sitemap lists ${count}${v("sitemap.truncated") ? "+" : ""} page${count === 1 ? "" : "s"}`,
+        recommendation: "Keep the sitemap updated automatically when pages change.", factIds: [...fIds, ...ids("sitemap.child_count")] }));
     }
   }
 
@@ -513,7 +537,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
 
   // 17. One inner page: its own title and canonical (competitive-website-audit).
   {
-    const child = (v("seo.child_page") ?? null) as { url: string; title: string | null; description?: string | null; canonical: string | null; canonical_status: string } | null;
+    const child = (v("seo.child_page") ?? null) as ChildPage | null;
     if (child) {
       const sameTitle = !!child.title && child.title === str("seo.title");
       const flat = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -524,13 +548,13 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
           recommendation: "Write a description for each page that says what that page offers; a shared default makes every page look the same in search results.",
           factIds: ids("seo.child_page", "seo.meta_description"), evidence: [child.description!] }));
       }
-      const toHome = child.canonical_status === "other_page" && !!child.canonical && new URL(child.canonical).pathname === "/" && new URL(child.url).pathname !== "/";
+      const toHome = childCanonicalHome(child);
       if (sameTitle) {
         findings.push(finding({ slug: "duplicate_titles", severity: "low", target: "title_tag", impact: "medium",
           title: "Inner pages reuse the home page's title",
           recommendation: "Give every page its own title that names its topic.", factIds: ids("seo.child_page", "seo.title"), evidence: [child.title!] }));
       }
-      if (toHome) {
+      if (toHome && !siteWideCanonical) {
         findings.push(finding({ slug: "child_canonical_home", severity: "high", target: "canonical", impact: "high",
           title: "An inner page tells search engines it is a copy of the home page",
           recommendation: "Make each page's canonical tag point to its own address; a site-wide canonical to the home page hides the inner pages.", factIds: ids("seo.child_page"), evidence: [ev("seo.child_page") ?? ""], learnMoreUrl: LEARN.canonical }));

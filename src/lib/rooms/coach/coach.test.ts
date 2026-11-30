@@ -55,10 +55,17 @@ describe("coach extraction", () => {
 
   it("counts typefaces in use, ignoring generics, icon fonts and one-off families", () => {
     const css = "body{font-family:\"Inter\",sans-serif}h1{font-family:Inter}.i{font-family:FontAwesome}.i2{font-family:FontAwesome}.x{font-family:Rare}:root{--font-display:'Fraunces', serif}";
-    expect(fontFamilies(css, ["https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400&family=Lato"])).toEqual(["Inter", "Fraunces", "Roboto Slab", "Lato"]);
+    // A custom property named for a setting (--font-display, --font-weight) is not read as a family.
+    expect(fontFamilies(css, ["https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400&family=Lato"])).toEqual(["Inter", "Roboto Slab", "Lato"]);
+    expect(fontFamilies(":root{--font-heading:'Fraunces', serif}", [])).toEqual(["Fraunces"]);
     const weights = ".a{font-family:Fenomen-Sans-Bold}.b{font-family:Fenomen-Sans-Light}.c{font-family:'Brand' !important}.d{font-family:Brand}.e{font-family:var(--f)}.f{font-family:var(--f)}.g{font-family:Menlo}.h{font-family:Menlo}";
     expect(fontFamilies(weights, [])).toEqual(["Fenomen-Sans", "Brand"]);
     expect(fontFamilies("p{font: italic bold 16px/1.5 'Lora', serif} h1{font:700 2rem Lora}", [])).toEqual(["Lora"]);
+  });
+
+  it("lists typefaces, not coded names or weights", () => {
+    expect(fontFamilies('p{--font-selector:QWJjRGVmR2hpSmts;font-family:"Lumen Sans Medium"} h1{font-family:"Lumen Sans Bold"} b{font-family:roman} i{font-family:roman}', [])).toEqual(["Lumen Sans"]);
+    expect(fontFamilies(".a{font-family:'Lumen Sans LT Std'}.b{font-family:'Lumen Sans 55'}", [])).toEqual(["Lumen Sans"]);
   });
 
   it("reads crafted 1 MB CSS in linear time", () => {
@@ -97,6 +104,36 @@ describe("coach extraction", () => {
     expect(factMap(await room.collect(ctx))["coach.fonts"].value).toEqual(["Inter"]);
     const missing = fakePageContext({ url: "https://tasklyn.example/", html });
     expect(factMap(await room.collect(missing))["coach.fonts"].value).toBeNull();
+  });
+
+  it("reads a link's lines with a space between them", async () => {
+    const html = page('<main><h1>Plan your week</h1><a class="btn" href="/signup"><div>Get started free</div><div>Training and design</div></a></main>');
+    const F = factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html })));
+    expect(F["coach.link_index"].value).toContain("Get started free Training and design | /signup");
+  });
+
+  it("lists a submit button's label and measures how much of the page is quoted", async () => {
+    const said = `"${"Tasklyn changed how our whole team plans the week, and we would never go back to the old way. ".repeat(2).trim()}"`;
+    const html = page(`<main><h1>Plan your week</h1><form><input type="submit" value="Start free trial"></form><p>${said}</p><p>${said}</p><p>We help teams plan.</p></main>`);
+    const F = factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html })));
+    expect(F["coach.link_index"].value).toContain("Start free trial | input");
+    expect(Number(F["coach.quoted_share"].value)).toBeGreaterThan(0.5);
+    // The quoted "we" are not the page's own voice.
+    expect(F["coach.we_count"].value).toBe(1);
+  });
+
+  it("does not take a cookie dialog's heading as the headline, nor a footer heading as the first section", async () => {
+    const cookie = page(`<main><h2>Send a parcel</h2><p>${"Track and send parcels across the county. ".repeat(12)}</p></main><div class="cookie-modal" role="dialog"><h1>Cookie settings</h1><p>We use cookies to run this site.</p></div><footer><h2>Northgate Post</h2></footer>`);
+    const collected = await room.collect(fakePageContext({ url: "https://northgate.example/", html: cookie }));
+    const F = factMap(collected);
+    expect(F["coach.h1"].value).toBeNull();
+    expect(F["coach.h1_count"].value).toBe(0);
+    const map: Facts = new Map(collected.map((f) => [f.id, f.value]));
+    for (const id of ["saas.h1_length", "saas.h1_not_brand_only"]) expect(runCheck(check(id), map).result).toBe("unknown");
+    const footerOnly = factMap(await room.collect(fakePageContext({ url: "https://northgate.example/", html: page("<main><h1>Send a parcel today</h1></main><footer><h2>Northgate Post</h2></footer>") })));
+    expect(footerOnly["coach.h2_first"].value).toBeNull();
+    const nav = factMap(await room.collect(fakePageContext({ url: "https://northgate.example/", html: page("<nav><h2>Menu</h2></nav><main><h1>Send a parcel today</h1><h2>Prices for every size</h2></main><footer><h2>Northgate Post</h2></footer>") })));
+    expect(nav["coach.h2_first"].value).toBe("Prices for every size");
   });
 });
 
@@ -146,14 +183,16 @@ describe("coach shared checks", () => {
     expect(runCheck(check("saas.testimonial_named"), facts({ "coach.testimonials": { total: 2, named: 1 } })).vars.n).toBe("1");
     expect(runCheck(check("saas.font_families"), facts({ "coach.fonts": ["Inter", "Lobster", "Oswald"] })).result).toBe("fail");
     expect(runCheck(check("saas.font_families"), facts({ "coach.fonts": null })).result).toBe("unknown");
-    expect(runCheck(check("saas.product_visual"), facts({ "coach.hero_media": { video: 1, picture: 0, product_image: 0, embed: 0 } })).result).toBe("pass");
+    expect(runCheck(check("saas.product_visual"), facts({ "coach.h1": "Plan your week", "coach.hero_media": { video: 1, picture: 0, product_image: 0, embed: 0 } })).result).toBe("pass");
     const one = PLAYBOOKS["nonprofit-charity"]!.checks.find((c) => c.id === "np.single_h1")!;
     expect(runCheck(one, facts({ "coach.h1_count": 4 })).result).toBe("fail");
   });
 
   it("regex checks report the matched span and honour unknown_when", () => {
-    const risk = runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "Start today. No credit card required." }));
-    expect(risk).toMatchObject({ result: "pass", span: "Start today. No credit card required." });
+    // risk_reducer also reads link labels, so its match is not quoted as page text.
+    expect(runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "Start today. No credit card required." })).result).toBe("pass");
+    const updated = PLAYBOOKS["government-public-sector"]!.checks.find((c) => c.id === "gov.freshness")!;
+    expect(runCheck(updated, facts({ "coach.page_text": "Bins and recycling\nLast updated 3 March 2026." }))).toMatchObject({ result: "pass", span: "Last updated 3 March 2026." });
     const prices = check("saas.prices_shown");
     expect(runCheck(prices, facts({ "coach.page_text": "Simple plans", "coach.link_index": ["Pricing | /pricing"] })).result).toBe("unknown");
     expect(runCheck(prices, facts({ "coach.page_text": "Simple plans", "coach.link_index": [] })).result).toBe("fail");
@@ -167,6 +206,61 @@ describe("coach shared checks", () => {
 
   it("treats a client-rendered page as unknown rather than failing it", () => {
     expect(runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "", "coach.word_count": 5 })).result).toBe("unknown");
+  });
+
+  it("leaves English-wording checks unmeasured on a page in another language", () => {
+    const f = facts({ "coach.reads_english": false, "coach.page_text": "Aloita ilmaiseksi. Ei luottokorttia.", "coach.link_index": ["Aloita | /aloita"] });
+    expect(runCheck(check("saas.risk_reducer"), f).result).toBe("unknown");
+    expect(runCheck(check("saas.risk_reducer"), new Map([...f, ["coach.reads_english", true]])).result).toBe("fail");
+  });
+
+  it("does not judge a page whose HTML scripts fill in", () => {
+    const hero = PLAYBOOKS["marketplace-travel-hospitality"]!.checks.find((c) => c.id === "mkt.hero_numbers")!;
+    const f = facts({ "coach.partial_html": true, "coach.hero_text": "Hutly\n0 cabins" });
+    expect(runCheck(hero, f)).toMatchObject({ result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." });
+    expect(runCheck(hero, new Map([...f, ["coach.partial_html", false]])).result).toBe("fail");
+  });
+
+  it("counts a demo or call link as a second path, and a bare contact link as not measured", () => {
+    for (const l of ["Book Demo | ./contact", "Launch demo | https://demo.tasklyn.example/", "Book a call | https://cal.example/tasklyn", "Talk to an expert | /sales"])
+      expect(runCheck(check("saas.sales_lane"), facts({ "coach.link_index": ["Get started | /signup", l] })).result).toBe("pass");
+    expect(runCheck(check("saas.sales_lane"), facts({ "coach.link_index": ["Get started | /signup", "Contact us | /contact-us/"] })).result).toBe("unknown");
+    expect(runCheck(check("saas.sales_lane"), facts({ "coach.link_index": ["Get started | /signup", "Pricing | /pricing"] })).result).toBe("fail");
+  });
+
+  it("counts a free-trial button as a risk reducer", () => {
+    expect(runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "Plan your week in one board.", "coach.link_index": ["Try for free | /signup"] })).result).toBe("pass");
+    expect(runCheck(check("saas.risk_reducer"), facts({ "coach.page_text": "Free shipping on boards.", "coach.link_index": ["Buy | /buy"] })).result).toBe("fail");
+  });
+
+  it("does not count a digit inside a name as a number", () => {
+    const heroNumber = PLAYBOOKS["enterprise-corporate"]!.checks.find((c) => c.id === "ent.hero_number")!;
+    const hero = (t: string, brands: string[] = []) => runCheck(heroNumber, facts({ "coach.hero_text": t, "coach.brand_names": brands }));
+    expect(hero("RT2 Rail\nRT2 is the new line. RT2 opens next year.").result).toBe("fail");
+    expect(hero("3M Freight keeps goods moving.", ["3M Freight"]).result).toBe("fail");
+    expect(hero("Tasklyn\n12,000 teams plan their week here").result).toBe("pass");
+    expect(hero("Plans from £49 a month").result).toBe("pass");
+    // The page-wide figure count follows the same rule.
+    expect(runCheck(check("saas.numeric_proof"), facts({ "coach.page_text": "RT2 Rail. 3M Freight. A4 paper. 98% renew. 40% fewer meetings. 1,200+ teams.", "coach.brand_names": ["3M Freight"] })).span).toBe("98%");
+  });
+
+  it("does not count a budget in millions as a fee", () => {
+    const concrete = PLAYBOOKS["government-public-sector"]!.checks.find((c) => c.id === "gov.concrete_facts")!;
+    expect(runCheck(concrete, facts({ "coach.page_text": "£24 million invested in the new library.", "coach.link_index": [] })).result).not.toBe("pass");
+    expect(runCheck(concrete, facts({ "coach.page_text": "It costs £24 and takes 10 days.", "coach.link_index": [] })).result).toBe("pass");
+  });
+
+  it("leaves a one-link menu, a page with no headline and a mostly quoted page unmeasured", () => {
+    expect(runCheck(check("saas.nav_top_level"), facts({ "coach.nav_labels": ["Home"] })).result).toBe("unknown");
+    expect(runCheck(check("saas.product_visual"), facts({ "coach.h1": null, "coach.hero_media": { video: 0, picture: 0, product_image: 0, embed: 0 } })).result).toBe("unknown");
+    const voice = runCheck(check("saas.you_over_we"), facts({ "coach.you_count": 2, "coach.we_count": 9, "coach.quoted_share": 0.6 }));
+    expect(voice).toMatchObject({ result: "unknown", you: "Most of this page is quoted customer words, so the page's own voice was not measured." });
+  });
+
+  it("calls a headline generic when only the name and a greeting are left", () => {
+    const c = check("saas.h1_not_brand_only");
+    expect(runCheck(c, facts({ "coach.h1": "Tasklyn | Home", "coach.brand_names": ["Tasklyn"] })).result).toBe("fail");
+    expect(runCheck(c, facts({ "coach.h1": "Tasklyn plans your week", "coach.brand_names": ["Tasklyn"] })).result).toBe("pass");
   });
 
   it("fills known placeholders and brackets the rest", () => {
@@ -204,6 +298,12 @@ describe("coach interpret (code only)", () => {
     const weak = await run(WEAK);
     const numbers = weak.result.findings.find((f) => f.target === "proof_numbers");
     if (numbers) expect(numbers.kind).toBe("needs-input");
+  });
+
+  it("ends no recommendation with a promise about a fresh audit", async () => {
+    const { result } = await run(WEAK);
+    expect(result.findings.length).toBeGreaterThan(0);
+    for (const f of result.findings) expect(f.recommendation).not.toMatch(/fresh audit/);
   });
 
   it("drops expired quotes and never quotes an exemplar for 'other'", async () => {

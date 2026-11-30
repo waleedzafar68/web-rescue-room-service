@@ -7,6 +7,8 @@
 import { load } from "cheerio";
 import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
+import { isHomePage } from "@/lib/collect/headline";
+import { clipSentence } from "@/lib/findings";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore } from "@/lib/score";
 import { ADDRESSES_AGENTS, LINK_LIKE, shareIn, wordCount } from "../relevance/terms";
@@ -36,6 +38,18 @@ import {
 } from "./signals";
 
 const cut = (s: string, n = 300) => (s.length > n ? s.slice(0, n) : s);
+// Words of the text, with a line of four or more words that repeats (a block printed several times) counted once.
+function uniqueWordCount(text: string): number {
+  const seen = new Set<string>();
+  let n = 0;
+  for (const line of text.split("\n")) {
+    const w = wordCount(line);
+    if (w >= 4 && seen.has(line)) continue;
+    seen.add(line);
+    n += w;
+  }
+  return n;
+}
 function fact(id: string, value: FactValue, label: string, source: Fact["source"] = "html", evidence?: string | null): Fact {
   return evidence ? { id, value, source, label, evidence: cut(evidence) } : { id, value, source, label };
 }
@@ -60,17 +74,18 @@ export const room: Room = {
     const title = $("title").first().text().replace(/\s+/g, " ").trim();
     const linkFact = (k: keyof typeof links, label: string) => fact(`content.link_${k}`, links[k] !== null, label, "html", links[k]);
     const letter = letterOpening(ctx.html);
-    const empty = emptyStateLine(main.text);
+    // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
+    const empty = emptyStateLine(main.pageText);
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
 
     return [
       fact("content.extraction_method", main.method, "How the main text was extracted", "derived"),
-      fact("content.word_count", words, "Words of main text in the server HTML", "derived"),
+      fact("content.word_count", uniqueWordCount(main.text), "Words of main text in the server HTML (a repeated block counted once)", "derived"),
       fact("content.main_text_excerpt", cut(main.text, 6000), "Main text of the page (start)"),
       fact("content.js_shell", words < 50 && jsSignals.length > 0, "Main text needs JavaScript to appear", "derived"),
       fact("content.js_signals", jsSignals, "Signs the page is built in the browser", "html"),
-      fact("content.is_home_page", new URL(ctx.finalUrl).pathname.replace(/\/+$/, "") === "", "Audited page is the home page", "derived"),
+      fact("content.is_home_page", isHomePage(ctx), "Audited page is the home page", "derived"),
       fact("content.lang", lang, "Declared page language"),
       fact("content.is_english", english, "Text reads as English (readability and spelling need it)", "derived"),
       fact("content.flesch_reading_ease", read?.fre ?? null, "Flesch Reading Ease (higher is easier)", "derived"),
@@ -139,6 +154,8 @@ export const room: Room = {
     const who = [val("content.byline"), val("content.publisher"), val("content.copyright_owner"), val("content.link_about") || null, val("content.link_team") || null].filter(Boolean).length;
     const rate = val("content.misspelling_rate") as number | null;
     const overlap = val("content.title_body_overlap") as number | null;
+    // A home page is not an article: experience, original research and sources are not put to the model there.
+    const notAsked = new Set<QuestionId>(val("content.is_home_page") === true && type !== "publisher-media-blog" ? ["Q1", "Q2", "Q6"] : []);
 
     set("Q1", tier(list("content.firsthand_terms").length, 2, 1, null), "content.firsthand_terms");
     set("Q2", null, "content.main_text_excerpt");
@@ -167,17 +184,18 @@ export const room: Room = {
     if (otherLanguage)
       notes.push("This page is not in English, so the checks that look for Contact, About, Privacy and Terms links by their English names could not run. Links that were found still count.");
     if (llm && !jsShell && !partial && words >= 50) {
-      const r = await askLlm(llm, facts, excerpt, siteType);
+      const r = await askLlm(llm, facts, excerpt, siteType, notAsked);
       if (r.ok) {
-        const asked = r.data.answers.filter((a) => QUESTIONS.find((x) => x.id === a.q)?.llm);
+        const asked = r.data.answers.filter((a) => QUESTIONS.find((x) => x.id === a.q)?.llm && !notAsked.has(a.q as QuestionId));
         allUnknown = asked.length > 0 && asked.every((a) => a.verdict === "unknown");
         for (const a of r.data.answers) {
           const q = QUESTIONS.find((x) => x.id === a.q);
           const quote = a.quote.trim();
           const quoteOk = quote !== "" && isVerbatim(quote, excerpt) && !ADDRESSES_AGENTS.test(quote);
           const missing = a.missing.trim();
-          // "unknown" leaves the question unanswered; a "no" must show the gap (a quote) or name it.
-          if (!q?.llm || a.verdict === "unknown" || (a.verdict !== "no" && !quoteOk) || (a.verdict === "no" && !quoteOk && !missing)) continue;
+          // "unknown" leaves the question unanswered; every verdict, "no" included, needs a quote. A code
+          // answer stands, and a question not asked of this page is not answered.
+          if (!q?.llm || a.verdict === "unknown" || !quoteOk || judged[q.id].answer !== null || notAsked.has(q.id)) continue;
           judged[q.id] = { answer: a.verdict, by: "llm", factIds: have("content.main_text_excerpt", ...a.factIds), quote: quoteOk ? quote : undefined };
           if (missing && a.verdict !== "yes" && !ADDRESSES_AGENTS.test(missing) && !LINK_LIKE.test(missing)) gapsSaid.set(q.id, missing);
           usedLlm = true;
@@ -220,7 +238,7 @@ export const room: Room = {
         action: "add",
         effort: "half-day",
         impact: "high",
-        recommendation: "Add an About page linked from every page, naming the business and the people behind it.",
+        recommendation: "No About link was found on this page. Link an About page from every page, naming the business and the people behind it.",
       });
     else if (j.Q5.answer === "yes")
       add({
@@ -257,6 +275,8 @@ export const room: Room = {
         impact: "medium",
         recommendation: "Show the author's name, a one-line bio and the publish date on every article.",
       });
+    // Only what a visitor sees: an address in structured data alone is not on the page.
+    const shown = list("content.contact_details").filter((d) => d !== "address in structured data");
     if (!jsShell && !contactOk && !otherLanguage)
       add({
         id: "content.contact_missing",
@@ -271,7 +291,7 @@ export const room: Room = {
         impact: "high",
         recommendation: "Put a Contact link in the header or footer, and a phone number or email address on the page.",
       });
-    else if (!jsShell && list("content.contact_details").length)
+    else if (!jsShell && shown.length)
       add({
         id: "content.contact_found",
         kind: "strength",
@@ -283,7 +303,7 @@ export const room: Room = {
         action: "keep",
         effort: "hours",
         impact: "low",
-        recommendation: `Keep the ${joinAnd(list("content.contact_details").map((d) => d.replace(/ link$/, "")))} visible on every page.`,
+        recommendation: `Keep the ${joinAnd(shown.map((d) => d.replace(/ link$/, "")))} visible on every page.`,
       });
     const missingPolicies = [val("content.link_privacy") !== true && "privacy policy", val("content.link_terms") !== true && "terms"].filter(Boolean);
     if (!jsShell && missingPolicies.length && !otherLanguage)
@@ -323,15 +343,19 @@ export const room: Room = {
       add({
         id: "content.helpful_gaps",
         kind: "issue",
-        title: "The text reads as generic: little original detail or first-hand experience",
+        title: gaps.includes("Q1") || gaps.includes("Q2")
+          ? "The text reads as generic: little original detail or first-hand experience"
+          : gaps.includes("Q3")
+            ? "The page does not cover its topic in much depth"
+            : "The page reads as written for search engines more than for readers",
         severity: gaps.length >= 2 ? "medium" : "low",
-        confidence: "likely",
+        confidence: "hypothesis",
         factIds: ["content.main_text_excerpt", "content.firsthand_terms", "content.word_count"],
         target: "body_copy",
         action: "add",
         effort: "multi-day",
         impact: "high",
-        recommendation: `Add what only you can say: real examples, numbers, photos and named people.${gaps.some((q) => gapsSaid.has(q)) ? ` Missing here: ${gaps.flatMap((q) => (gapsSaid.has(q) ? [cut(gapsSaid.get(q)!, 160)] : [])).join(" ")}` : ""}`,
+        recommendation: `Add what only you can say: real examples, numbers, photos and named people.${gaps.some((q) => gapsSaid.has(q)) ? ` Missing here: ${gaps.flatMap((q) => (gapsSaid.has(q) ? [clipSentence(gapsSaid.get(q)!, 200)] : [])).join(" ")}` : ""} This is the AI's reading of the text, not a measurement.`,
         evidence: gaps.flatMap((q) => (j[q].quote ? [cut(j[q].quote!, 200)] : [])).slice(0, 3),
       });
     else if (j.Q2.answer === "yes" && j.Q3.answer === "yes")
@@ -355,7 +379,7 @@ export const room: Room = {
         kind: "issue",
         title: "Claims on the page are not backed by sources",
         severity: "low",
-        confidence: "likely",
+        confidence: "hypothesis",
         factIds: ["content.external_citations", "content.main_text_excerpt"],
         target: "sources",
         action: "add",
@@ -387,12 +411,12 @@ export const room: Room = {
       });
 
     // A letter part-way down the home page: a second beginning after the offer has been made. Whether
-    // it breaks the flow is a reading, not a measurement: an advisory, never scored.
+    // it breaks the flow is a reading, not a measurement: a low issue, never scored.
     const letter = val("content.letter_opening") as { text: string; at: number } | null | undefined;
     if (letter && val("content.is_home_page") === true && !jsShell)
       add({
         id: "content.letter_mid_page",
-        kind: "advisory",
+        kind: "issue",
         title: `Part-way down, the page starts again as a letter ("${cut(letter.text, 40)}")`,
         severity: "low",
         confidence: "hypothesis",
@@ -401,7 +425,7 @@ export const room: Room = {
         action: "change",
         effort: "hours",
         impact: "low",
-        recommendation: `About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with "${letter.text}". A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. Consider moving the letter to its own page, such as About, or folding its points into the sections above. This is an untested reading of the page's flow, not a visitor test.`,
+        recommendation: `About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with "${letter.text}". A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. Consider moving the letter to its own page, such as About, or folding its points into the sections above. This is an untested reading of the page's flow, not a visitor test. Keep the letter's own voice; the question is only where it sits.`,
         evidence: [cut(letter.text, 200)],
       });
 
@@ -438,8 +462,9 @@ export const room: Room = {
       });
 
     // Score: checklist arithmetic, capped by the worst scored issue.
-    const { raw, lines } = scoreChecklist(judged);
-    const scored = findings.filter((f) => f.id !== "content.hard_to_read");
+    const { raw, lines } = scoreChecklist(judged, notAsked);
+    // Readings never cap the score.
+    const scored = findings.filter((f) => f.id !== "content.hard_to_read" && f.id !== "content.letter_mid_page");
     const final = raw === null ? null : finalScore(raw, scored);
     const advisory = (check: string, ...ids: string[]): ScoreLine => ({ check, result: "advisory", points: 0, factIds: have(...ids) });
     if (final) {
@@ -477,15 +502,15 @@ const ContentAnswers = z.object({
         q: z.string(),
         verdict: z.enum(["yes", "partly", "no", "unknown"]),
         quote: z.string().default(""),
-        missing: z.string().default(""), // cut to 160 where used, so a long sentence does not void the answer
+        missing: z.string().default(""), // clipped to 200 where used, so a long sentence does not void the answer
         factIds: z.array(z.string()).default([]),
       }),
     )
     .max(12),
 });
 
-function askLlm(llm: LlmClient, facts: Fact[], excerpt: string, siteType: SiteTypeGuess | null) {
-  const asked = QUESTIONS.filter((q) => q.llm);
+function askLlm(llm: LlmClient, facts: Fact[], excerpt: string, siteType: SiteTypeGuess | null, notAsked: ReadonlySet<QuestionId>) {
+  const asked = QUESTIONS.filter((q) => q.llm && !notAsked.has(q.id));
   return llm.json({
     system: `You are the Content room. Answer Google's helpful-content self-assessment questions about one page, each with yes, partly or no.
 The site type is "${siteType?.type ?? "other"}"; judge depth relative to what that kind of page needs, never by word count alone.

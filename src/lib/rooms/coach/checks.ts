@@ -48,9 +48,17 @@ const GENERIC_CTA = /^(learn more|read more|click here|submit|more|go|send|more 
 const GENERIC_H1 = /^(welcome|home|hello|homepage|untitled|hi)\b/i;
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Text with every name the site goes by taken out.
+const withoutBrands = (text: string, brands: string[]) => brands.reduce((t, b) => (b.trim().length > 1 ? t.replace(new RegExp(escapeRe(b.trim()), "gi"), " ") : t), text);
+
 function headlineIsGeneric(h1: string, brands: string[]): boolean {
-  return GENERIC_H1.test(h1) || brands.some((b) => norm(b).length > 1 && norm(b) === norm(h1));
+  // "Tasklyn | Home" is a greeting too, once the name is taken out.
+  const left = withoutBrands(h1, brands).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return GENERIC_H1.test(h1) || !left || GENERIC_H1.test(left) || brands.some((b) => norm(b).length > 1 && norm(b) === norm(h1));
 }
+// A digit inside a name ("RT2", "3M Freight") is not a figure: names with a digit are taken out first.
+const withoutDigitBrands = (text: string, f: Facts) => withoutBrands(text, list(f.get("coach.brand_names")).filter((b) => /\d/.test(b)));
 
 const quoteOf = (s: string, max = 100) => (s.length > max ? `${s.slice(0, max - 3)}...` : s);
 
@@ -122,8 +130,9 @@ const SHARED: Record<string, Shared> = {
     return { result: ok ? "pass" : "fail", you: `Your first button after the headline says "${cta}".`, vars: { cta, label: cta }, factIds: ["coach.primary_cta"], span: cta };
   },
   hero_number(p, f) {
-    const hero = str(f.get("coach.hero_text")).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
-    const tokens: string[] = (hero.match(/(?:[$£€]\s?)?\d[\d,.]*\s?(?:%|\+|k\b|m\b|million|billion|x\b)?/gi) ?? []).map((t) => t.trim().replace(/[.,]+$/, ""));
+    const hero = withoutDigitBrands(str(f.get("coach.hero_text")), f).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
+    // A number token never touches a letter.
+    const tokens: string[] = (hero.match(/(?<![\p{L}\p{N}.])(?:[$£€]\s?)?\d[\d,.]*\s?(?:%|\+|k\b|m\b|million|billion|x\b)?(?![\p{L}\d])/giu) ?? []).map((t) => t.trim().replace(/[.,]+$/, ""));
     const ok = tokens.length >= Number(p.min ?? 1);
     return {
       result: ok ? "pass" : "fail",
@@ -134,8 +143,8 @@ const SHARED: Record<string, Shared> = {
     };
   },
   stat_count(p, f) {
-    const text = str(f.get("coach.page_text")).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
-    const re = p.bare ? /\b\d[\d,.]*\+?(?:\s?%)?/g : /\d[\d,.]*\s?(?:%|\+|[KMBT]\b|x\b)|[$£€]\s?\d[\d,.]*/g;
+    const text = withoutDigitBrands(str(f.get("coach.page_text")), f).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
+    const re = p.bare ? /(?<![\p{L}\p{N}.])\d[\d,.]*\+?(?:\s?%)?(?![\p{L}\d])/gu : /(?<![\p{L}\p{N}.])(?:\d[\d,.]*\s?(?:%|\+|[KMBT]\b|x\b)|[$£€]\s?\d[\d,.]*)/gu;
     const tokens: string[] = (text.match(re) ?? []).map((t) => t.trim().replace(/[.,]+$/, ""));
     const ok = tokens.length >= Number(p.min ?? 3);
     return {
@@ -149,6 +158,7 @@ const SHARED: Record<string, Shared> = {
   nav(p, f) {
     const labels = list(f.get("coach.nav_labels"));
     if (!labels.length) return { result: "unknown", you: "No menu was found in the server HTML.", vars: {}, factIds: ["coach.nav_labels"] };
+    if (labels.length < 2) return { result: "unknown", you: "Only one top menu link was found in the server HTML, so the menu was not measured.", vars: {}, factIds: ["coach.nav_labels"] };
     const vague = typeof p.vague === "string" ? new RegExp(p.vague, "i") : null;
     const maxWords = Number(p.max_words ?? 99);
     const bad = labels.find((l) => wordCount(l) > maxWords || vague?.test(l));
@@ -191,6 +201,8 @@ const SHARED: Record<string, Shared> = {
     const you = num(f.get("coach.you_count")) ?? 0;
     const we = num(f.get("coach.we_count")) ?? 0;
     if (you + we < 6) return { result: "unknown", you: "There is too little body text to judge the voice.", vars: { you: String(you), we: String(we) }, factIds: ["coach.you_count", "coach.we_count"] };
+    if ((num(f.get("coach.quoted_share")) ?? 0) > 0.5)
+      return { result: "unknown", you: "Most of this page is quoted customer words, so the page's own voice was not measured.", vars: { you: String(you), we: String(we) }, factIds: ["coach.quoted_share", "coach.you_count", "coach.we_count"] };
     return {
       result: you >= Number(p.ratio ?? 1) * we ? "pass" : "fail",
       you: `Your page says "you/your" ${you} times and "we/our/us" ${we} times.`,
@@ -210,6 +222,8 @@ const SHARED: Record<string, Shared> = {
     return { result: ok ? "pass" : "fail", you: ok ? "Your page links a phone, email or contact page." : "Your page has no phone, email or contact link.", vars: {}, factIds: ["coach.link_index"] };
   },
   hero_media(_p, f) {
+    // With no headline there is no first screen to scan.
+    if (!str(f.get("coach.h1"))) return { result: "unknown", you: "Your page has no main headline in its HTML, so the first screen was not measured.", vars: {}, factIds: ["coach.h1"] };
     const m = (f.get("coach.hero_media") ?? {}) as Record<string, number>;
     const total = (m.video ?? 0) + (m.picture ?? 0) + (m.product_image ?? 0) + (m.embed ?? 0);
     return { result: total ? "pass" : "fail", you: total ? "Your first screen shows video, pictures or product images." : "Your first screen shows no product image, picture or video in the HTML.", vars: {}, factIds: ["coach.hero_media"] };
@@ -255,6 +269,12 @@ function conditionHolds(c: Condition, f: Facts): "unknown" | "na" | null {
   return new RegExp(c.present.pattern, "i").test(scopeText(f, c.present.scope)) ? "unknown" : null;
 }
 
+// Checks that look for English words: every pattern check, three shared ones, and freshness when
+// it has only the copyright line to go on. Number checks still run on other languages.
+const WORD_CHECKS = new Set(["you_over_we", "cta_label", "contact_route"]);
+const readsWords = (check: PlaybookCheck, f: Facts) =>
+  !!check.detect || WORD_CHECKS.has(check.shared?.id ?? "") || (check.shared?.id === "freshness" && !str(f.get("coach.newest_date")));
+
 export function runCheck(check: PlaybookCheck, f: Facts): CheckOutcome {
   let out: CheckOutcome;
   if (check.shared) {
@@ -296,7 +316,12 @@ export function runCheck(check: PlaybookCheck, f: Facts): CheckOutcome {
       if (held) return { ...out, result: held };
     }
     // A page that builds its content with JavaScript cannot be judged on its server HTML.
-    if (out.result === "fail" && (num(f.get("coach.word_count")) ?? 0) < 30 && check.shared?.id !== "font_families") return { ...out, result: "unknown" };
+    if (out.result === "fail" && check.shared?.id !== "font_families") {
+      if ((num(f.get("coach.word_count")) ?? 0) < 30) return { ...out, result: "unknown" };
+      if (f.get("coach.partial_html") === true) return { ...out, result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." };
+      if (f.get("coach.reads_english") === false && readsWords(check, f))
+        return { ...out, result: "unknown", you: "This check reads English wording, and this page is in another language, so it was not measured." };
+    }
   }
   return out;
 }

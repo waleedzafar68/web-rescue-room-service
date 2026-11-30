@@ -40,14 +40,16 @@ export const CHECKLIST_METHOD =
   "Google's helpful-content questions, grouped by E-E-A-T weight (experience 20, expertise 25, authoritativeness 25, trust 30): each answered question earns an equal share of its group's weight (yes full, partly half, no none); unanswered questions and empty groups leave the total, which is scaled to 100.";
 
 // Weighted sum: a group's weight is split evenly over its answered questions; groups with no
-// answer leave the denominator. raw is null when nothing was answered.
-export function scoreChecklist(judged: Record<QuestionId, Judged>): { raw: number | null; lines: ScoreLine[] } {
+// answer leave the denominator. raw is null when nothing was answered. notAsked: questions kept from
+// the model on this page (article questions on a home page).
+export function scoreChecklist(judged: Record<QuestionId, Judged>, notAsked: ReadonlySet<QuestionId> = new Set()): { raw: number | null; lines: ScoreLine[] } {
   const answered = (b: Bucket) => QUESTIONS.filter((q) => q.bucket === b && judged[q.id].answer !== null).length;
   let earned = 0;
   let possible = 0;
   const lines: ScoreLine[] = QUESTIONS.map((q) => {
     const j = judged[q.id];
-    const how = j.by === "llm" ? "AI judgement with quote" : j.answer !== null ? "code" : q.llm ? "needs the AI reader" : "could not run";
+    const how =
+      j.by === "llm" ? "AI judgement with quote" : j.answer !== null ? "code" : notAsked.has(q.id) ? "about articles and guides, not asked of a home page" : q.llm ? "needs the AI reader" : "could not run";
     const label = `${q.id} ${q.text} (${how})`;
     if (j.answer === null) return { check: label, result: "not-measured", points: 0, factIds: j.factIds };
     const share = BUCKET_WEIGHTS[q.bucket] / answered(q.bucket);

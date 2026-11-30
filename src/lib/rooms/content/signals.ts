@@ -5,7 +5,7 @@ import { load, type CheerioAPI } from "cheerio";
 import { flesch } from "flesch";
 import { syllable } from "syllable";
 import { CHROME, visibleText, wordCount } from "../relevance/terms";
-import { bodyText } from "../scout/text";
+import { blockText, bodyText } from "../scout/text";
 
 
 // Main text: Defuddle over linkedom (PLAN's first choice), with a strip-tags fallback when it is
@@ -182,9 +182,10 @@ function nameOf(v: unknown): string | null {
 
 const clean = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
 
-// "© 2026 Example Ltd" or "Copyright Example Ltd" in the footer names the owner.
+// "© 2026 Example Ltd" or "Copyright Example Ltd" in the footer names the owner. Visible text only:
+// inline scripts after the line would otherwise fill the last 2,000 characters.
 export function copyrightOwner($: CheerioAPI): string | null {
-  const text = clean($("footer").text() || $("body").text().slice(-2000));
+  const text = clean(blockText($("footer").toArray()) || bodyText($).slice(-2000));
   const m = text.match(/(?:©|\(c\)|copyright)\s*(?:\d{4}(?:\s*[-–]\s*\d{4})?)?\s*[^.|]{2,60}/i);
   return m ? clean(m[0]).slice(0, 80) : null;
 }
@@ -232,13 +233,15 @@ export function pageDate(
 
 // Trust and policy links (claude-seo trust signals and Agentic-SEO-Skill's link check, MIT).
 export const LINK_PATTERNS = {
-  about: /\babout\b|who we are|our story/i,
+  // Link text; the address has its own pattern (ABOUT_PATH), so "Tell us about a change" is not an About link.
+  about: /^about\b|\babout (us|the|our)\b|who we are|our story/i,
   contact: /contact|get in touch/i,
   privacy: /privacy/i,
   terms: /\bterms\b|conditions|\blegal\b/i,
   team: /\b(?:our )?team\b|\bleadership\b|\bstaff\b|\bour people\b/i,
   editorial: /editorial|corrections|fact.?check|ethics policy|standards/i,
 } as const;
+const ABOUT_PATH = /\/about(-us|_us)?(\/|$|[.?#])|\/who-we-are|\/our-story/i;
 
 export function trustLinks($: CheerioAPI): Record<keyof typeof LINK_PATTERNS, string | null> {
   const links = $("a[href]")
@@ -246,7 +249,8 @@ export function trustLinks($: CheerioAPI): Record<keyof typeof LINK_PATTERNS, st
     .get();
   const out = {} as Record<keyof typeof LINK_PATTERNS, string | null>;
   for (const [k, re] of Object.entries(LINK_PATTERNS) as [keyof typeof LINK_PATTERNS, RegExp][]) {
-    const hit = links.find((l) => l.text.length <= 60 && (re.test(l.text) || re.test(l.href.replace(/^https?:\/\/[^/]+/i, ""))));
+    const path = k === "about" ? ABOUT_PATH : re;
+    const hit = links.find((l) => l.text.length <= 60 && (re.test(l.text) || path.test(l.href.replace(/^https?:\/\/[^/]+/i, ""))));
     out[k] = hit ? hit.text || hit.href : null;
   }
   return out;
@@ -256,7 +260,8 @@ export function contactDetails($: CheerioAPI): string[] {
   const out: string[] = [];
   if ($('a[href^="tel:"]').length) out.push("phone link");
   if ($('a[href^="mailto:"]').length) out.push("email link");
-  if ($("address").length || jsonLdValues($, "streetAddress").length || jsonLdValues($, "address").length) out.push("street address");
+  if ($("address").toArray().some((el) => clean($(el).text()))) out.push("street address");
+  else if (jsonLdValues($, "streetAddress").length || jsonLdValues($, "address").length) out.push("address in structured data");
   return out;
 }
 
@@ -343,16 +348,29 @@ const EMPTY_LINE = new RegExp(
   String.raw`^(?:0\s+(?:[\p{L}-]+\s+)?(?:${LIST_NOUN}|found)\b|no\s+(?:[\p{L}-]+\s+){0,2}${LIST_NOUN}(?:\s+(?:found|available))?\b|(?:loading|please wait)\s*(?:…|\.{1,3})?$|.*\b(?:showing|found)\s+0\b)`,
   "iu",
 );
+// Any language: a short line that opens with a count of zero and a word, and holds no other digit. Not a comment or like counter.
+const ZERO_COUNT = /^[\s(\[（]*0\s+\p{L}[^\d]*$/u;
+const COUNTER_WORD = /\b(comments?|replies|likes|shares|views|votes|reactions|followers)\b/i;
 export function emptyStateLine(text: string): string | null {
-  return text.split("\n").map((l) => l.trim()).find((l) => wordCount(l) <= 8 && EMPTY_LINE.test(l)) ?? null;
+  return (
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => wordCount(l) <= 8 && (EMPTY_LINE.test(l) || (ZERO_COUNT.test(l) && !COUNTER_WORD.test(l)))) ?? null
+  );
 }
 
+// The alt attribute read from the snippet's own text: the snippet can be cut inside a later
+// attribute, where a parser finds no element at all.
+const SNIPPET_ALT = /^\s*<img\b[^>]*?\salt\s*=\s*(["'])([\s\S]*?)\1/i;
 export function mainImageInHtml(html: string, snippet: string | null): boolean | null {
   if (!snippet) return null;
-  const img = load(snippet)("img").first();
-  if (!img.length || !/^\s*<img\b/i.test(snippet)) return null;
+  const m = SNIPPET_ALT.exec(snippet);
+  if (!m) return null;
+  // Decode entities as a parser would (&amp; is &).
+  const raw = load(`<img alt=${m[1]}${m[2]}${m[1]}>`)("img").attr("alt") ?? "";
   // Lighthouse cuts long values with "…"; the PSI trim cuts a long snippet with "...".
-  const alt = (img.attr("alt") ?? "").replace(/\s+/g, " ").trim().replace(/(?:…|\.\.\.)$/, "").trim();
+  const alt = raw.replace(/\s+/g, " ").trim().replace(/(?:…|\.\.\.)$/, "").trim();
   if (alt.length < 3) return null;
   const $ = load(html);
   const lower = alt.toLowerCase();
