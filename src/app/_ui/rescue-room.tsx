@@ -414,7 +414,7 @@ export function RescueRoom() {
       )}
 
       <footer className="mt-10 border-t-2 border-ink py-6 text-sm text-ink-soft">
-        <p>Built for the SSI Agent-A-Thon 2026. Checks are passive and use public data only. Category examples quote public pages; those companies are not affiliated with this app.</p>
+        <p>Checks are passive and use public data only. Category examples quote public pages; those companies are not affiliated with this app.</p>
       </footer>
     </div>
   );

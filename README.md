@@ -4,6 +4,26 @@ Paste a website address and a panel of specialist agents audits it, argues about
 
 This is the service copy of the app first built for the SSI Agent-A-Thon 2026. It calls DeepSeek and Anthropic directly with the owner's own keys, puts sign-in in front of every live audit, caps spend per user and per day, and can run one audit under up to five model configurations side by side to compare them. It never uses the competition's LiteLLM gateway.
 
+## How the agents work together
+
+```mermaid
+flowchart TD
+  U[Website address] --> G[Guard: sign-in, spend caps, AI budget]
+  G --> F[Fetch the page and Google PageSpeed once]
+  F --> C[Ten rooms collect facts in parallel, in code]
+  C --> S[Scout names the site type]
+  S --> R[Eight specialist rooms interpret their facts]
+  R --> B[Benchmark coach compares with the best sites in that category]
+  B --> P[Code merges duplicates, drops findings without evidence, finds disagreements]
+  P -->|only when two rooms disagree| RB[The two rooms rebut each other]
+  RB --> K[Critic rules on each disagreement]
+  P -->|no disagreements| CH
+  K --> CH[Chair writes one plan]
+  CH --> O[NOW, at most three / NEXT / LATER]
+```
+
+Every step streams to the page as it happens, so you watch each specialist report, the critic rule and the chair write. If an AI call fails or the budget runs out, code fallbacks fill in and the page says so.
+
 ## What it checks
 
 | Room | What it looks at |
