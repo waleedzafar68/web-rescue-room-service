@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Browser } from "playwright";
 import type { SafeResponse } from "../contracts";
 import { createSafeFetch, isBlockedAddress, type SafeFetchOptions } from "../safeFetch";
+import { TOTAL_BYTES_PER_RUN } from "./fetcher";
 import { blockWebSocket, createRouteHandler, needsRender, renderedWording, renderPage, RENDERER_UNAVAILABLE } from "./render";
 
 const PAGE = "https://app.example/";
@@ -111,6 +112,28 @@ describe("the route handler", () => {
     expect(over.calls.abort).toEqual(["blockedbyclient"]);
   });
 
+  it("stops fetching once the run's byte budget is spent", async () => {
+    const fetch = vi.fn(async (_url: string, opts: SafeFetchOptions) => res({ body: Buffer.alloc(opts.maxBytes ?? 0) }));
+    const h = handler(fetch);
+    for (let i = 0; i < 6; i++) await h(fakeRoute({ url: `${PAGE}chunk-${i}.js`, type: "script" }).route);
+    const over = fakeRoute({ url: `${PAGE}one-more.js`, type: "script" });
+    await h(over.route);
+    expect(fetch).toHaveBeenCalledTimes(TOTAL_BYTES_PER_RUN / 5_000_000);
+    expect(over.calls.abort).toEqual(["blockedbyclient"]);
+  });
+
+  it("refuses everything, the page itself included, once the audit is cancelled", async () => {
+    const fetch = vi.fn(async () => res());
+    const ac = new AbortController();
+    ac.abort();
+    const h = createRouteHandler({ url: PAGE, html: SHELL, fetch, signal: ac.signal, deadline: Date.now() + 15_000 });
+    for (const r of [fakeRoute({ url: PAGE, type: "document", nav: true }), fakeRoute({ url: `${PAGE}app.js`, type: "script" })]) {
+      await h(r.route);
+      expect(r.calls.abort).toEqual(["blockedbyclient"]);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("closes websockets before they connect", async () => {
     const ws = { close: vi.fn(async () => undefined) };
     await blockWebSocket(ws);
@@ -157,6 +180,59 @@ describe("renderPage", () => {
     expect(close).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
   });
+});
+
+// A browser whose page shows 80 words at finalUrl; it records the calls the render makes.
+function fakeBrowser(opts: { finalUrl?: string } = {}) {
+  const calls: string[] = [];
+  let contextOptions: Record<string, unknown> | undefined;
+  const page = {
+    on: () => undefined,
+    goto: async () => void calls.push("goto"),
+    waitForLoadState: async () => undefined,
+    url: () => opts.finalUrl ?? PAGE,
+    evaluate: async (_fn: unknown, max?: number) => (max === undefined ? 80 : `<html><body><div id="root"><p>${WORDS}</p></div></body></html>`),
+  };
+  const context = {
+    route: async (pattern: string) => void calls.push(`route ${pattern}`),
+    routeWebSocket: async () => void calls.push("routeWebSocket"),
+    newPage: async () => (calls.push("newPage"), page),
+    on: () => undefined,
+    close: async () => undefined,
+  };
+  const close = vi.fn(async () => undefined);
+  const browser = async () =>
+    ({
+      newContext: async (o: Record<string, unknown>) => ((contextOptions = o), context),
+      close,
+    }) as unknown as Browser;
+  return { browser, calls, close, contextOptions: () => contextOptions };
+}
+
+describe("renderPage with a browser", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const input = { url: PAGE, html: SHELL, signal: new AbortController().signal };
+
+  it("blocks workers and downloads and routes every request before the page opens", async () => {
+    vi.stubEnv("RENDER_JS", "1");
+    const b = fakeBrowser();
+    const r = await renderPage(input, { browser: b.browser });
+    expect(r.outcome.status).toBe("rendered");
+    expect(r.html).toContain("word79");
+    expect(b.contextOptions()).toMatchObject({ serviceWorkers: "block", acceptDownloads: false, permissions: [] });
+    expect(b.calls).toEqual(["route **/*", "routeWebSocket", "newPage", "goto"]);
+  });
+
+  it("keeps a page whose script changed its path, and drops one on another origin", async () => {
+    vi.stubEnv("RENDER_JS", "1");
+    expect((await renderPage(input, { browser: fakeBrowser({ finalUrl: `${PAGE}en?x=1` }).browser })).outcome.status).toBe("rendered");
+    expect((await renderPage(input, { browser: fakeBrowser({ finalUrl: "https://elsewhere.example/" }).browser })).outcome).toMatchObject({
+      status: "failed",
+      reason: "the page left its own address",
+    });
+    expect((await renderPage(input, { browser: fakeBrowser({ finalUrl: "about:blank" }).browser })).outcome).toMatchObject({ status: "failed" });
+  });
+
 });
 
 describe("renderedWording", () => {

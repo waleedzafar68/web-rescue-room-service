@@ -139,6 +139,11 @@ function withoutHash(raw: string): string | null {
   }
 }
 
+const originOf = (raw: string) => {
+  const u = withoutHash(raw);
+  return u ? new URL(u).origin : null;
+};
+
 // WebSockets are closed before they connect (no connectToServer).
 export function blockWebSocket(ws: Pick<WebSocketRoute, "close">): Promise<void> {
   return ws.close({ code: 1008, reason: "Blocked by a passive audit" }).catch(() => undefined);
@@ -243,7 +248,8 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     });
     await settle(page, deadline);
     if (stopped) throw new Error("stopped");
-    if (withoutHash(page.url()) !== withoutHash(input.url)) return failed("the page left its own address", elapsed());
+    // A script may change the path or query (history.pushState); a new origin or scheme means it left.
+    if (originOf(page.url()) !== originOf(input.url)) return failed("the page left its own address", elapsed());
     const html = await page.evaluate((max) => {
       const h = document.documentElement.outerHTML;
       return typeof h === "string" && h.length <= max ? h : null;
