@@ -89,12 +89,13 @@ function safeDecode(s: string): string {
 const pick = (hits: Hit[]) => hits.slice(0, 10).map((h) => ({ label: h.label, quote: h.quote }));
 
 export async function collect(ctx: PageContext): Promise<Fact[]> {
+  const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
   const facts: Fact[] = [];
   const add: Add = (id, value, source, label, evidence) => {
     facts.push({ id: `tslop.${id}`, value, source, label, ...(evidence ? { evidence: evidence.slice(0, 300) } : {}) });
   };
 
-  const t = pageText(ctx.html, ctx.finalUrl);
+  const t = pageText(html, ctx.finalUrl);
   const bodyText = t.body.join("\n");
   const bodyWords = words(bodyText);
   const english = isEnglish(t.lang, bodyWords);
@@ -112,7 +113,7 @@ export async function collect(ctx: PageContext): Promise<Fact[]> {
   add("code_fences", pick(fences), "html", "Literal ``` in the rendered text (outside code blocks)", fences[0]?.quote);
 
   // A2: template placeholders and default theme credits.
-  const placeholderSeeds = CLIENT_TEMPLATE_MARKERS.test(ctx.html)
+  const placeholderSeeds = CLIENT_TEMPLATE_MARKERS.test(html)
     ? PLACEHOLDER_PHRASES
     : [...PLACEHOLDER_PHRASES, { label: "Unfilled {{ token }}", re: MUSTACHE_TOKEN }];
   const placeholders = [
@@ -188,7 +189,7 @@ export async function collect(ctx: PageContext): Promise<Fact[]> {
   );
 
   // E: trust signals.
-  trustFacts(ctx.html, t.body, add);
+  trustFacts(html, t.body, add);
 
   // F and G need fetches; run them together.
   await Promise.all([imageFacts(ctx, t.alts, add), sitemapFacts(ctx, add)]);

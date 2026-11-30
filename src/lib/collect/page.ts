@@ -86,13 +86,18 @@ function srcsetUrls(srcset: string | undefined): string[] {
     .filter(Boolean);
 }
 
+// Parses HTML under both caps. Throws PageTooComplexError past MAX_DEPTH or MAX_ELEMENTS.
+export function loadCapped(html: string) {
+  capHtmlparser2(html);
+  return load(html, { treeAdapter: depthCapped });
+}
+
 // Every resource URL the server HTML references, resolved against <base href> when present.
 // `extra` holds URLs a browser also fetches that rooms do not need as lists (inline-style url(),
 // preloads, iframes), so the fetcher may request them.
 // Throws PageTooComplexError past MAX_DEPTH or MAX_ELEMENTS.
 export function extractResources(html: string, pageUrl: string): PageResources & { extra: string[] } {
-  capHtmlparser2(html);
-  const $ = load(html, { treeAdapter: depthCapped });
+  const $ = loadCapped(html);
   const base = absolute($("base[href]").first().attr("href"), pageUrl) ?? pageUrl;
   const lists: Record<keyof PageResources | "extra", Set<string>> = {
     stylesheets: new Set(),

@@ -25,6 +25,7 @@ import {
   type DegradedReason,
   type Fact,
   type Finding,
+  type PageContext,
   type PsiResult,
   type Rebuttal,
   type Room,
@@ -36,6 +37,7 @@ import {
 } from "./contracts";
 import { buildPageContext, type PageOutcome } from "./collect/page";
 import { runPsi } from "./collect/psi";
+import { renderFailedNote, renderedNote, renderedWording, renderPage, RENDERER_UNAVAILABLE, type Rendered } from "./collect/render";
 import { detectConflicts, prepass } from "./conflicts";
 import { codePlan, codeRulings, enforceNowLimit } from "./deliberation";
 import type { LlmRunClient } from "./llm";
@@ -47,12 +49,29 @@ const MAX_FACT_BYTES = 150_000;
 const SCOUT_WAIT_MS = 60_000; // other rooms stop waiting for Scout after this and use "other"
 const STAGE_GRACE_MS = 20_000; // critic and chair may run this far past the run deadline
 
+// Rooms that judge what a visitor reads or sees read the page after its JavaScript ran when the
+// server HTML is an empty app shell. Searchability, Shield and Speed judge what servers and
+// crawlers receive (most AI crawlers run no JavaScript), so they keep the server HTML.
+export const RENDERED_ROOMS: ReadonlySet<AuditRoomId> = new Set(["scout", "access", "relevance", "content", "text-slop", "design-slop", "coach"]);
+
+// A rendered room's facts and wording: "html" facts become "rendered", "server HTML" is reworded.
+function asRendered(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((f: Fact) =>
+    f && typeof f === "object"
+      ? { ...f, ...(f.source === "html" ? { source: "rendered" } : {}), ...(typeof f.label === "string" ? { label: renderedWording(f.label) } : {}) }
+      : f,
+  );
+}
+
 export interface AuditDeps {
   rooms: readonly Room[];
   critic: CriticStage;
   chair: ChairStage;
   buildPage: (url: string, extras: { psi: Promise<PsiResult>; siteType: Promise<SiteTypeGuess>; signal: AbortSignal }) => Promise<PageOutcome>;
   runPsi: (url: string, signal: AbortSignal) => Promise<PsiResult>;
+  // Runs JavaScript only when the server HTML is an empty app shell; never rejects.
+  render: (ctx: PageContext) => Promise<Rendered>;
   // Rooms still running at roomPhaseMs are cut; at runDeadlineMs outstanding requests abort.
   roomPhaseMs: number;
   runDeadlineMs: number;
@@ -65,6 +84,7 @@ export const DEFAULT_DEPS: AuditDeps = {
   chair,
   buildPage: (url, extras) => buildPageContext(url, extras),
   runPsi,
+  render: (ctx) => renderPage({ url: ctx.finalUrl, html: ctx.html, signal: ctx.signal }),
   roomPhaseMs: 200_000,
   runDeadlineMs: 240_000,
   heartbeatMs: 10_000,
@@ -197,6 +217,9 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
       return;
     }
     const ctx = page.ctx;
+    // One render per run, only for an empty app shell. Rooms in RENDERED_ROOMS wait for it; the rest start at once.
+    const rendering = d.render(ctx).catch((): Rendered => ({ outcome: { status: "failed", reason: "the browser failed", ms: 0 } }));
+    const visitorCtx = rendering.then((r): PageContext => ({ ...ctx, render: r.outcome, ...(r.outcome.status === "rendered" && r.html !== undefined ? { renderedHtml: r.html } : {}) }));
 
     const table = new Map<string, Fact>();
     const results = new Map<AuditRoomId, RoomResult>();
@@ -279,7 +302,9 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
         room.id,
         (async () => {
           try {
-            const facts = acceptFacts(room.id, await room.collect(ctx));
+            const roomCtx = RENDERED_ROOMS.has(room.id) ? await visitorCtx : ctx;
+            const raw = await room.collect(roomCtx);
+            const facts = acceptFacts(room.id, roomCtx.renderedHtml === undefined ? raw : asRendered(raw));
             send({ type: "facts", room: room.id, facts });
             return facts;
           } catch (err) {
@@ -306,6 +331,17 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
       let result: RoomResult;
       try {
         result = acceptResult(room.id, await room.interpret({ facts: input, siteType: site }, forStage(room.id)));
+        const render = RENDERED_ROOMS.has(room.id) ? (await rendering).outcome : null;
+        if (render?.status === "rendered") {
+          result = {
+            ...result,
+            findings: result.findings.map((f) => ({ ...f, title: renderedWording(f.title), recommendation: renderedWording(f.recommendation) })),
+            notes: [...result.notes.map(renderedWording), renderedNote(render.ms)],
+            ...(result.degraded ? { degraded: { ...result.degraded, detail: renderedWording(result.degraded.detail) } } : {}),
+          };
+        } else if (render?.status === "failed" && render.reason !== RENDERER_UNAVAILABLE) {
+          result = { ...result, notes: [...result.notes, renderFailedNote(render.reason)] };
+        }
       } catch (err) {
         logError(`${room.id} interpret`, err);
         result = failed(room.id, "error", "This room failed while interpreting its facts.");

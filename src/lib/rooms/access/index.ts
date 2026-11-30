@@ -809,7 +809,7 @@ export const room: Room = {
   id: "access",
 
   async collect(ctx: PageContext) {
-    const facts = htmlFacts(ctx.html, { url: ctx.url, finalUrl: ctx.finalUrl });
+    const facts = htmlFacts(ctx.renderedHtml ?? ctx.html, { url: ctx.url, finalUrl: ctx.finalUrl });
     const psi = await ctx.psi;
     const cat = psi.ok ? psi.categories.accessibility : undefined;
     facts.push({

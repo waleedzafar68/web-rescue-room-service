@@ -256,9 +256,11 @@ export type SiteSubtype =
 export type FactValue = string | number | boolean | null | FactValue[] | { [key: string]: FactValue };
 
 // Where a fact came from. "llm" is only for a per-item judgement a room's prompt returned
-// (yes / partly / no with a quote); code still computes every score from it.
+// (yes / partly / no with a quote); code still computes every score from it. "rendered" is the
+// page after its JavaScript ran (PageContext.renderedHtml); the pipeline sets it, rooms emit "html".
 export type FactSource =
   | "html"
+  | "rendered"
   | "headers"
   | "psi"
   | "robots"
@@ -531,6 +533,14 @@ export type PsiResult =
       detail: string;
     };
 
+// The JavaScript render of an empty app shell (src/lib/collect/render.ts). not-needed: the server
+// HTML has real text. failed: reason in plain words, "renderer unavailable" when Chromium is missing
+// or RENDER_JS=0 (the audit then runs exactly as without a renderer). ms: time spent rendering.
+export type RenderOutcome =
+  | { status: "rendered"; ms: number }
+  | { status: "not-needed" }
+  | { status: "failed"; reason: string; ms: number };
+
 // Everything a room's collect step may use. Built once per run from the guarded first fetch.
 // The page is always HTTP 200 HTML on the submitted site; anything else ends the run as
 // unreachable before rooms start.
@@ -548,6 +558,12 @@ export interface PageContext {
   redirects: RedirectHop[];
   // Raw server HTML as decoded text. Not rendered: no JavaScript ran.
   html: string;
+  // The page after its JavaScript ran (document.documentElement.outerHTML). Set only when the server
+  // HTML is an empty app shell and the render worked, and only for the rooms that judge what a
+  // visitor sees (RENDERED_ROOMS in src/lib/pipeline.ts). Read it as `ctx.renderedHtml ?? ctx.html`.
+  renderedHtml?: string;
+  // How that render went; set for the same rooms.
+  render?: RenderOutcome;
   // True when the HTML hit the size cap and was cut.
   htmlTruncated: boolean;
   // Null for an http:// final URL.

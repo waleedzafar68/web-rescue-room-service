@@ -32,7 +32,7 @@ const KIND: Record<ResourceKind, { count: number; maxBytes: number; timeoutMs: n
   },
   other: { count: 5, maxBytes: 1_000_000, timeoutMs: 10_000, accept: "*/*" },
 };
-const TOTAL_BYTES_PER_RUN = 30_000_000;
+export const TOTAL_BYTES_PER_RUN = 30_000_000; // also the renderer's byte cap (render.ts)
 const CONCURRENCY = 4;
 const MAX_DISCOVERED = 5_000;
 

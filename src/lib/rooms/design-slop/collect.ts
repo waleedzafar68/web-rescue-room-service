@@ -283,7 +283,7 @@ export async function collectDesign(ctx: PageContext): Promise<Fact[]> {
   const add = (id: string, value: FactValue, source: FactSource, label: string, evidence?: string | null) =>
     facts.push({ id: `dslop.${id}`, value, source, label, ...(evidence ? { evidence: evidence.slice(0, 300) } : {}) });
 
-  const html = ctx.html;
+  const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
   const $ = load(html);
   const host = (() => {
     try {

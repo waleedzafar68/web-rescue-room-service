@@ -60,10 +60,11 @@ export const room: Room = {
   id: "content",
 
   async collect(ctx): Promise<Fact[]> {
-    const $ = load(ctx.html);
-    const main = await extractMain(ctx.html, ctx.finalUrl);
+    const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
+    const $ = load(html);
+    const main = await extractMain(html, ctx.finalUrl);
     const words = wordCount(main.text);
-    const jsSignals = words < 50 ? jsShellSignals(ctx.html, $) : [];
+    const jsSignals = words < 50 ? jsShellSignals(html, $) : [];
     const lang = $("html").attr("lang")?.trim() || null;
     const english = looksEnglish(lang, main.text);
     const read = english ? readability(main.text) : null;
@@ -73,9 +74,9 @@ export const room: Room = {
     const links = trustLinks($);
     const title = $("title").first().text().replace(/\s+/g, " ").trim();
     const linkFact = (k: keyof typeof links, label: string) => fact(`content.link_${k}`, links[k] !== null, label, "html", links[k]);
-    const letter = letterOpening(ctx.html);
+    const letter = letterOpening(html);
     // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
-    const empty = emptyStateIn(ctx.html);
+    const empty = emptyStateIn(html);
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
 
@@ -113,7 +114,7 @@ export const room: Room = {
       // Against the whole visible page text: Defuddle drops a headline that repeats the title.
       fact("content.title_body_overlap", words >= 30 && title ? shareIn(title, main.pageText) : null, "Share of title words found in the page text", "derived", title),
       fact("content.letter_opening", letter, "A letter opening part-way down the page", "html", letter?.text),
-      fact("content.main_image_in_html", mainImageInHtml(ctx.html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : null),
+      fact("content.main_image_in_html", mainImageInHtml(html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : null),
       fact("content.empty_state", empty, "A line of the server HTML that reads as an empty list (\"0 results\", \"Loading\")", "html", empty),
       // A page with a wrong lang attribute can still be English. Only clearly English text overrules the
       // attribute: 15% common English words, where 8% is the floor when no attribute says otherwise

@@ -71,7 +71,8 @@ const fact = (id: string, value: Fact["value"], source: Fact["source"], label: s
 });
 
 async function collect(ctx: PageContext): Promise<Fact[]> {
-  const $ = load(ctx.html);
+  const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
+  const $ = load(html);
   const host = (() => {
     try {
       return new URL(ctx.finalUrl).hostname.toLowerCase();
@@ -85,7 +86,7 @@ async function collect(ctx: PageContext): Promise<Fact[]> {
   const ogType = clean($('meta[property="og:type"]').attr("content")).toLowerCase();
   const h1 = clean($("h1").first().text()).slice(0, 200);
   const types = schemaTypes($);
-  const platforms = PLATFORMS.filter((p) => p.test(ctx.html, ctx.headers, generator)).map((p) => p.name);
+  const platforms = PLATFORMS.filter((p) => p.test(html, ctx.headers, generator)).map((p) => p.name);
   const labels = $("a, button")
     .map((_, el) => clean($(el).text()).toLowerCase())
     .get()

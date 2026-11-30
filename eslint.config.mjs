@@ -21,6 +21,9 @@ const eslintConfig = defineConfig([
           paths: [
             ...NETWORK_MODULES.flatMap((m) => [m, `node:${m}`]).map((name) => ({ name, message: ROOM_NETWORK_MESSAGE })),
             { name: "@/lib/safeFetch", importNames: ["safeFetch", "createSafeFetch"], message: ROOM_NETWORK_MESSAGE },
+            // A browser opens its own connections; the pipeline renders once and hands rooms ctx.renderedHtml.
+            ...["playwright", "playwright-core"].map((name) => ({ name, message: ROOM_NETWORK_MESSAGE })),
+            { name: "@/lib/collect/render", importNames: ["renderPage", "createRouteHandler"], message: ROOM_NETWORK_MESSAGE },
           ],
         },
       ],

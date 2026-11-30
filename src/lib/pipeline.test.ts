@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Fact, Finding, Room, RoomResult, SiteTypeGuess, StreamEvent } from "./contracts";
+import { FACT_PREFIXES, ROOM_IDS, type AuditRoomId, type Fact, type Finding, type PageContext, type Room, type RoomResult, type SiteTypeGuess, type StreamEvent } from "./contracts";
+import { RENDERER_UNAVAILABLE, type Rendered } from "./collect/render";
 import { createLlmClient } from "./llm";
-import { runAudit, type AuditDeps } from "./pipeline";
+import { RENDERED_ROOMS, runAudit, type AuditDeps } from "./pipeline";
 import { critic, chair } from "./rooms/registry";
 import { fakePageContext, samplePsi } from "./testing";
 
@@ -37,6 +38,7 @@ function deps(rooms: Room[], over: Partial<AuditDeps> = {}): Partial<AuditDeps> 
     chair,
     buildPage: async (url, extras) => ({ ok: true, ctx: { ...fakePageContext({ url }), psi: extras.psi, siteType: extras.siteType, signal: extras.signal } }),
     runPsi: async () => samplePsi(),
+    render: async () => ({ outcome: { status: "not-needed" } }),
     roomPhaseMs: 500,
     runDeadlineMs: 5_000,
     heartbeatMs: 100,
@@ -163,5 +165,72 @@ describe("runAudit", () => {
     setTimeout(() => ac.abort(), 50);
     const events = await pending;
     expect(events.some((e) => e.type === "plan")).toBe(false);
+  });
+
+  describe("JavaScript rendering", () => {
+    const AUDIT_IDS = ROOM_IDS.filter((id): id is AuditRoomId => id !== "critic" && id !== "chair");
+    const RENDERED_HTML = '<html><body><div id="root"><h1>Rendered</h1></div></body></html>';
+
+    // One fake room per id: it records the context it was given and reports one html fact and one note.
+    function recordingRooms(seen: Map<AuditRoomId, PageContext>): Room[] {
+      return AUDIT_IDS.map((id) => ({
+        id,
+        collect: async (ctx) => {
+          seen.set(id, ctx);
+          return [{ id: `${FACT_PREFIXES[id][0]}.words`, value: 3, source: "html", label: "Words of text in the server HTML" }];
+        },
+        interpret: async () => ({ ...result(id), notes: ["Not enough text to judge: the server HTML shows 3 words before JavaScript runs."] }),
+      }));
+    }
+
+    async function run(rendered: Rendered) {
+      const seen = new Map<AuditRoomId, PageContext>();
+      const render = vi.fn(async () => rendered);
+      const events = await collect(recordingRooms(seen), { render, roomPhaseMs: 2_000 });
+      const facts = Object.fromEntries(events.flatMap((e) => (e.type === "facts" ? [[e.room, e.facts[0]]] : [])));
+      const results = Object.fromEntries(events.flatMap((e) => (e.type === "room_finished" ? [[e.room, e.result]] : [])));
+      return { seen, render, facts, results };
+    }
+
+    it("gives the rendered page only to the rooms that judge what a visitor sees, and says so", async () => {
+      const { seen, render, facts, results } = await run({ outcome: { status: "rendered", ms: 1234 }, html: RENDERED_HTML });
+      expect(render).toHaveBeenCalledTimes(1);
+      expect([...RENDERED_ROOMS].sort()).toEqual(["access", "coach", "content", "design-slop", "relevance", "scout", "text-slop"]);
+      for (const id of AUDIT_IDS) {
+        const visitor = RENDERED_ROOMS.has(id);
+        expect(seen.get(id)?.renderedHtml, id).toBe(visitor ? RENDERED_HTML : undefined);
+        expect(facts[id], id).toMatchObject(
+          visitor ? { source: "rendered", label: "Words of text in the rendered page" } : { source: "html", label: "Words of text in the server HTML" },
+        );
+        expect(results[id].notes, id).toEqual(
+          visitor
+            ? [
+                "Not enough text to judge: the rendered page shows 3 words after JavaScript ran.",
+                "The server sent an empty app shell, so this room read the page after its JavaScript ran (1.2 s), as a visitor's browser shows it.",
+              ]
+            : ["Not enough text to judge: the server HTML shows 3 words before JavaScript runs."],
+        );
+      }
+      // Crawler-facing rooms never see the render, so it cannot turn their "not measured" into a pass.
+      for (const id of ["searchability", "shield", "speed"] as const) expect(seen.get(id)?.render).toBeUndefined();
+    });
+
+    it("keeps the not-enough-text path and adds the reason when a needed render failed", async () => {
+      const { seen, results } = await run({ outcome: { status: "failed", reason: "the page did not finish within 15 seconds", ms: 15_000 } });
+      expect(seen.get("text-slop")?.renderedHtml).toBeUndefined();
+      expect(results["text-slop"].notes).toEqual([
+        "Not enough text to judge: the server HTML shows 3 words before JavaScript runs.",
+        "The server sent an empty app shell, and running its JavaScript failed (the page did not finish within 15 seconds), so this room read the server HTML only.",
+      ]);
+      expect(results.searchability.notes).toEqual(["Not enough text to judge: the server HTML shows 3 words before JavaScript runs."]);
+    });
+
+    it("runs exactly as before when the renderer is unavailable", async () => {
+      const strip = (r: Awaited<ReturnType<typeof run>>) => ({ facts: r.facts, results: r.results, html: [...r.seen.values()].map((c) => c.renderedHtml) });
+      const before = strip(await run({ outcome: { status: "not-needed" } }));
+      const unavailable = strip(await run({ outcome: { status: "failed", reason: RENDERER_UNAVAILABLE, ms: 0 } }));
+      expect(unavailable).toEqual(before);
+      expect(before.html.every((h) => h === undefined)).toBe(true);
+    });
   });
 });

@@ -79,7 +79,8 @@ export const room: Room = {
   id: "relevance",
 
   async collect(ctx): Promise<Fact[]> {
-    const $ = load(ctx.html);
+    const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
+    const $ = load(html);
     const title = clean($("title").first().text());
     // The first H1 of the page itself with text (not one in a cookie pop-up), read as the coach reads
     // it (a <br> is a space, a repeated copy is dropped).
@@ -95,7 +96,7 @@ export const room: Room = {
       .filter(Boolean)
       .slice(0, 8);
     // Main text (Defuddle, else strip-tags) without the headline, so the H1 cannot vouch for the title.
-    const extracted = await extractMain(ctx.html, ctx.finalUrl);
+    const extracted = await extractMain(html, ctx.finalUrl);
     const main = extracted.text;
     const h1Lines = new Set(h1El ? [h1, clean($(h1El).text()), ...blockText(h1El).split("\n")] : []);
     const body = h1 ? main.split("\n").filter((l) => !h1Lines.has(l)).join("\n") : main;
@@ -117,9 +118,9 @@ export const room: Room = {
     ];
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
-    facts.push(fact("rel.main_image_in_html", mainImageInHtml(ctx.html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : undefined));
+    facts.push(fact("rel.main_image_in_html", mainImageInHtml(html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : undefined));
     // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
-    const empty = emptyStateIn(ctx.html);
+    const empty = emptyStateIn(html);
     facts.push(fact("rel.empty_state", empty, "A line of the server HTML that reads as an empty list (\"0 results\", \"Loading\")", "html", empty ?? undefined));
     // The excerpt drops menus and link lists, so their labels go to the model separately.
     const labels: string[] = [];

@@ -176,7 +176,8 @@ const linkLine = ($: CheerioAPI, el: Element) => {
 };
 
 export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
-  const $ = load(ctx.html);
+  const html = ctx.renderedHtml ?? ctx.html; // the page as a visitor's browser shows it, when a render ran
+  const $ = load(html);
   const fetchedAt = new Date(ctx.fetchedAt);
   const fetchedDay = Number.isNaN(fetchedAt.getTime()) ? new Date().toISOString().slice(0, 10) : fetchedAt.toISOString().slice(0, 10);
   const order = new Map<AnyNode, number>();
@@ -275,7 +276,7 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
     ),
   ].slice(0, 40);
   const hasByline =
-    $('meta[name="author" i], [rel="author"], [class*="byline"], [class*="Byline"], [itemprop="author"]').length > 0 || /"author"\s*:\s*[[{"]/.test(ctx.html);
+    $('meta[name="author" i], [rel="author"], [class*="byline"], [class*="Byline"], [itemprop="author"]').length > 0 || /"author"\s*:\s*[[{"]/.test(html);
   const datetimes = $("time[datetime]").toArray().map((el) => $(el).attr("datetime") ?? "");
 
   const pageTextFull = bodyText($);
@@ -285,8 +286,8 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   const readsEnglish = looksEnglish($("html").attr("lang")?.trim() || null, pageTextFull) || englishShare(pageTextFull) >= 0.15;
   // Scripts fill the page in: the largest image Google's browser showed is missing from the HTML and a line reads as an empty list.
   const psi = await ctx.psi;
-  const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
-  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateIn(ctx.html) !== null;
+  const imageInHtml = mainImageInHtml(html, psi.ok ? lcpSnippet(psi) : null);
+  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateIn(html) !== null;
   const copyright = pageTextFull.match(/(?:©|\(c\)|copyright)\s*(?:(?:19|20)\d\d\s*[-–—]\s*)?((?:19|20)\d\d)/i);
 
   // The first screen: title, description, headline and the next 150 words after it.

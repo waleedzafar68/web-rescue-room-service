@@ -5,11 +5,12 @@
 // Thresholds and traps: claude-seo quality gates and seo-geo crawler rules (MIT), seo-audit
 // on-page list, competitive-website-audit false-positive traps (see PLAN "Step 2 (SEO)").
 
-import { load, type CheerioAPI } from "cheerio";
+import { load } from "cheerio";
 import robotsParser from "robots-parser";
 import { gunzipSync } from "node:zlib";
 import type { Fact, FactSource, FactValue, FetchOutcome, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
 import { blankAlt } from "@/lib/collect/alt";
+import { serverText } from "@/lib/collect/render";
 import { pageH1s } from "@/lib/collect/headline";
 import { sameSite } from "@/lib/guard";
 import { emptyStateIn, mainImageInHtml } from "../content/signals";
@@ -116,12 +117,6 @@ const ANALYTICS: [string, RegExp][] = [
   ["Adobe Analytics", /assets\.adobedtm\.com|AppMeasurement/i],
   ["Vercel Web Analytics", /\/_vercel\/insights\/script\.js/i],
 ];
-
-function visibleText($: CheerioAPI): string {
-  const body = $("body").clone();
-  body.find("script, style, noscript, template, svg, iframe").remove();
-  return clean(body.text());
-}
 
 function jsonLdTypes(node: unknown, out: Set<string>): boolean {
   if (Array.isArray(node)) return node.map((n) => jsonLdTypes(n, out)).some(Boolean);
@@ -439,12 +434,10 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.vague_link_texts", [...new Set(vague)].slice(0, 5), "Examples of vague link text");
 
   // Text a crawler receives without running JavaScript.
-  const text = visibleText($);
-  const words = text ? text.split(" ").length : 0;
+  const { text, words, appShell } = serverText($); // the renderer runs exactly when appShell holds
   add("seo.word_count", words, "Words of text in the server HTML", null, "derived");
   add("seo.text_excerpt", text.slice(0, 1200), "Opening text of the page (server HTML)");
-  const rootEmpty = $("#root, #__next, #app, #__nuxt, [data-reactroot], app-root").toArray().some((el) => !clean($(el).text()));
-  add("seo.app_shell", words < 50 && rootEmpty, "Page is an empty JavaScript app shell before scripts run", null, "derived");
+  add("seo.app_shell", appShell, "Page is an empty JavaScript app shell before scripts run", null, "derived");
 
   // Tap-to-call links, and whether the business's structured-data phone and postcode are on the page (claude-seo seo-local, MIT).
   const tels = $("a[href]").filter((_, el) => /^\s*tel:/i.test($(el).attr("href") ?? ""));
