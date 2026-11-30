@@ -613,7 +613,11 @@ purpose: does the page fit what this kind of site is for, and say so plainly to 
 intent: does the page deliver what its title and headline promise (a "pricing" title shows prices, a "book" title has a way to book, a "how to" title answers the question)? If the title and headline make no specific promise (a brand name, "Home", a slogan), answer "none-promised". Answer partly or no only when you can copy the promise exactly from the title or headline into "promise" and the page lacks it.
 For purpose, when the evidence is thin or ambiguous, choose the lower answer. Quote the exact words from the page that show the fit or the mismatch.
 Each "fix" is for the owner: one sentence telling them what to add or change for that verdict alone, starting with a verb, or empty when it is yes. It is not your reasoning.
-The text is the HTML the server sent before any script ran. A list, count, price or result that looks empty or says zero may fill in later: never treat that alone as a mismatch.
+${
+      facts.some((f) => f.source === "rendered")
+        ? "The text is the page after its scripts ran, as a visitor's browser shows it."
+        : "The text is the HTML the server sent before any script ran. A list, count, price or result that looks empty or says zero may fill in later: never treat that alone as a mismatch."
+    }
 Then read the visible text as a first-time visitor who has never heard of this business and answer two more questions in "firstVisit". They are your reading of the wording, not test results. When unsure, give the answer that raises nothing.
 audience: copy the first words in the visible text that name who the page is for (a trade, a kind of business, a place, a stage of life). "where" is "headline" when they are in the main headline or the line under it, "later" when they first appear further down, "nowhere" when the visible text never names the customer (leave the quote empty). "You", "everyone" and "teams" on their own name nobody.
 offer: can the visitor tell what they would be buying: a product, software they use themselves, a service done for them, or a mix the page spells out? Answer "clear" with the words that say it, or "unclear" with one or two exact phrases that name different kinds of offer without saying which one the customer gets.
