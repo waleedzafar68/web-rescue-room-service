@@ -22,7 +22,7 @@ import type {
 } from "@/lib/contracts";
 import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
-import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, RENDER_BLOCKING_CSS, SPEED_SYSTEM, TBT_MS, savingsSeverity } from "./rules";
+import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, TBT_MS, heroImageAdvice, renderBlockingAdvice, savingsSeverity } from "./rules";
 
 const SCRIPT_SIZE_AUDITS = new Set(["unused-javascript", "legacy-javascript", "legacy-javascript-insight", "duplicated-javascript", "duplicated-javascript-insight", "unminified-javascript"]);
 const SKIP_MODES = new Set(["notApplicable", "manual", "informative", "error", "unknown"]);
@@ -64,6 +64,9 @@ export function lcpSnippet(psi: Extract<Awaited<PageContext["psi"]>, { ok: true 
   const lcpAudit = ["lcp-breakdown-insight", "largest-contentful-paint-element", "lcp-discovery-insight"].map((id) => psi.audits[id]).find((a) => firstSnippet(a));
   return firstSnippet(lcpAudit);
 }
+
+// An address's last path segment, query and fragment removed.
+const fileName = (u: string) => u.split(/[?#]/)[0].split("/").filter(Boolean).pop() ?? u;
 
 function elementType(snippet: string | null): "image" | "video" | "text" | "unknown" {
   if (!snippet) return "unknown";
@@ -119,7 +122,7 @@ export function htmlFacts(ctx: PageContext): Fact[] {
       value: unsized.length,
       source: "html",
       label: "Images without width and height",
-      ...(unsized[0] ? { evidence: clip($(unsized[0]).attr("src") ?? "", 300) } : {}),
+      ...(unsized[0] ? { evidence: clip([...new Set(unsized.map((el) => fileName($(el).attr("src") ?? "")).filter(Boolean))].slice(0, 3).join(", "), 300) } : {}),
     },
     { id: "speed.html_element_count", value: $("*").length, source: "html", label: "Elements in the server HTML (before scripts run)" },
     { id: "speed.inline_css_bytes", value: inlineCss, source: "html", label: "Bytes of CSS inlined in the page" },
@@ -183,8 +186,12 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     const failedParts = parts.filter((r) => !r.passed);
     if (parts.length) value.failedParts = failedParts.map((r) => r.part as string);
     const partLabels = failedParts.map((r) => r.label).filter((l): l is string => typeof l === "string" && !!l).join("; ");
-    const ev =
-      [a.displayValue, partLabels].filter(Boolean).join(". ") || firstSnippet(a) || (parts.length ? "" : String(Object.values(a.items?.[0] ?? {}).find((v) => typeof v === "string") ?? ""));
+    // Last resort: a named field of the first row, never an arbitrary string (a column could hold a type name).
+    const row = a.items?.[0] ?? {};
+    const named = [row.description, row.url, row.label, row.entity, ...Object.entries(row).filter(([k]) => k.endsWith(".nodeLabel")).map(([, v]) => v)].find(
+      (v): v is string => typeof v === "string" && !!v,
+    );
+    const ev = [a.displayValue, partLabels].filter(Boolean).join(". ") || firstSnippet(a) || (parts.length ? "" : (named ?? ""));
     facts.push({ id: `psi.audit_${snake(id)}`, value, source: "psi", label: a.title, ...(ev ? { evidence: clip(ev, 300) } : {}) });
   }
   const doc = psi.audits["document-latency-insight"];
@@ -196,6 +203,21 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     facts.push({ id: "psi.document_protocol", value: page.protocol, source: "psi", label: "HTTP version Google's test browser used for the page", evidence: clip(`${page.protocol} ${page.url ?? ""}`.trim(), 300) });
   if (psi.runWarnings.length) facts.push({ id: "psi.run_warnings", value: psi.runWarnings.map((w) => clip(w, 200)), source: "psi", label: "Warnings from Google's test run" });
   return facts;
+}
+
+// shortcut: only scripts Lighthouse lists as partly unused carry a size here; read the request table in trimPsi if the heaviest file is ever missing.
+function largestScript(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>, scripts: string[]): Fact | null {
+  const rows = (psi.audits["unused-javascript"]?.items ?? []).filter((r): r is typeof r & { url: string; totalBytes: number } => typeof r.url === "string" && typeof r.totalBytes === "number");
+  const top = rows.reduce<(typeof rows)[number] | null>((m, r) => (!m || r.totalBytes > m.totalBytes ? r : m), null);
+  if (!top || top.totalBytes < 200_000) return null;
+  const at = scripts.indexOf(top.url);
+  return {
+    id: "speed.largest_script",
+    value: { bytes: top.totalBytes, unusedBytes: typeof top.wastedBytes === "number" ? top.wastedBytes : null, position: at >= 0 ? at + 1 : null, of: scripts.length },
+    source: "derived",
+    label: "The largest script among those Google's test found partly unused",
+    evidence: `${fileName(top.url)}, ${Math.round(top.totalBytes / 1000)} KB`,
+  };
 }
 
 type Draft = Omit<Finding, "id" | "room">;
@@ -263,6 +285,19 @@ export function parseSavings(text: string | undefined): { savingsMs?: number; sa
   return { savingsBytes: n * (unit === "kib" ? 1024 : unit === "kb" ? 1000 : unit === "mib" ? 1_048_576 : 1_000_000) };
 }
 
+// The failing audit Google's test credits with the largest time saving (500 ms or more), leaving
+// out the document check, whose saving is the server's and not the main content's.
+function topSaving(F: Record<string, Fact>): { target: Target; fact: Fact; ms: number } | null {
+  let best: { target: Target; fact: Fact; ms: number } | null = null;
+  for (const [id, rule] of Object.entries(AUDIT_RULES)) {
+    const fact = F[`psi.audit_${snake(id)}`];
+    if (!fact || id === "document-latency-insight") continue;
+    const ms = num((fact.value as { savingsMs?: FactValue } | null)?.savingsMs) ?? parseSavings(fact.evidence).savingsMs ?? 0;
+    if (ms >= 500 && (!best || ms > best.ms)) best = { target: rule.target, fact, ms };
+  }
+  return best;
+}
+
 // Code-only findings and score working from the facts. Exported for tests.
 export function analyse(facts: Fact[]): { findings: Finding[]; score: number | null; working: RoomResult["working"]; notes: string[]; psiOk: boolean; psiDetail: string } {
   const F = Object.fromEntries(facts.map((f) => [f.id, f]));
@@ -277,18 +312,45 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   };
   const notes: string[] = [];
 
+  const rbFact = F["psi.audit_render_blocking_insight"] ?? F["psi.audit_render_blocking_resources"];
+  const rbUrls = (rbFact?.value as { urls?: string[] } | undefined)?.urls;
+  const head = num(F["speed.blocking_head_scripts"]?.value) ?? 0;
   if (psiOk) {
     const lcp = num(F["psi.lcp_ms"]?.value);
     if (lcp !== null && lcp > LCP_MS.good) {
       const kind = F["psi.lcp_element_type"]?.value;
-      const target: Target = kind === "image" ? "hero_image" : kind === "video" ? "hero_media" : "render_blocking";
-      add(
-        draft(target, lcp > LCP_MS.poor ? "high" : "medium", ["psi.lcp_ms", ...(F["psi.lcp_element"] ? ["psi.lcp_element"] : [])], {
-          title: `The main content takes ${secs(lcp)} to appear on Google's test phone`,
-          impact: "high",
-          evidence: [F["psi.lcp_element"]?.evidence].filter((e): e is string => !!e).map((e) => clip(e, 200)),
-        }),
-      );
+      const base = ["psi.lcp_ms", ...(F["psi.lcp_element"] ? ["psi.lcp_element"] : [])];
+      const evidence = [F["psi.lcp_element"]?.evidence].filter((e): e is string => !!e).map((e) => clip(e, 200));
+      const severity: Severity = lcp > LCP_MS.poor ? "high" : "medium";
+      if (kind === "image" || kind === "video")
+        add(draft(kind === "image" ? "hero_image" : "hero_media", severity, base, { title: `The main content takes ${secs(lcp)} to appear on Google's test phone`, impact: "high", evidence }));
+      else {
+        // A slow text element: name a cause only when a fact supports it.
+        const fcp = num(F["psi.fcp_ms"]?.value);
+        const early = fcp !== null && fcp <= 1800 && lcp - fcp >= 1000;
+        const over = { title: `The main content takes ${secs(lcp)} to appear on Google's test phone${early ? `, though the first content shows at ${secs(fcp)}` : ""}`, impact: "high" as const, evidence };
+        const ids = [...base, ...(early ? ["psi.fcp_ms"] : [])];
+        const top = rbFact || head > 0 ? null : topSaving(F);
+        if (rbFact || head > 0)
+          add(draft("render_blocking", severity, [...ids, ...(head > 0 ? ["speed.blocking_head_scripts"] : [])], { ...over, recommendation: renderBlockingAdvice(rbUrls, head) }));
+        else if (top)
+          add(
+            draft(top.target, severity, [...new Set([...ids, top.fact.id, "psi.fcp_ms", "speed.blocking_head_scripts"])].filter((x) => F[x]), {
+              ...over,
+              confidence: "likely",
+              recommendation: `Nothing in the page head was found holding up the first paint, so changing how head files load is not the fix here. Google's test puts its largest time saving (${Math.round(top.ms).toLocaleString("en-GB")} ms) on this: ${ADVICE[top.target]!.recommendation}`,
+            }),
+          );
+        else
+          // shortcut: filed under render_blocking although nothing blocks; add a target if this residual case shows up in a rerun.
+          add(
+            draft("render_blocking", severity, ids, {
+              ...over,
+              confidence: "likely",
+              recommendation: `Google's test did not point to one cause. Open PageSpeed Insights and read the "Largest Contentful Paint" breakdown: it shows where the time goes.`,
+            }),
+          );
+      }
     }
     const cls = num(F["psi.cls"]?.value);
     if (cls !== null && cls > CLS.good)
@@ -308,6 +370,20 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       const v = raw.savingsMs === undefined && raw.savingsBytes === undefined ? parseSavings(f.evidence) : raw;
       const banded = v.savingsMs !== undefined || v.savingsBytes !== undefined;
       const severity = savingsSeverity(v.savingsMs, v.savingsBytes, rule.severity);
+      // Google measured little or no shift: say images can shift, never that content jumps.
+      if (rule.target === "layout_shift" && cls !== null && cls <= CLS.good) {
+        if (id !== "unsized-images") continue;
+        const n = num(F["speed.images_without_dimensions"]?.value) ?? 0;
+        const measured = `(Google's test measured ${cls === 0 ? "no shift" : "only a small shift"})`;
+        add(
+          draft("layout_shift", "low", [f.id, "psi.cls", "speed.images_without_dimensions"].filter((x) => F[x]), {
+            title: n > 0 ? `${n} image${n === 1 ? " has" : "s have"} no set width and height, so the page can shift as ${n === 1 ? "it loads" : "they load"} ${measured}` : `Some images have no set width and height, so the page can shift as they load ${measured}`,
+            impact: "low",
+            evidence: [clip(`${f.label}${f.evidence ? `: ${f.evidence}` : ""}`, 200)],
+          }),
+        );
+        continue;
+      }
       // Google's document check bundles redirects, first byte and compression: name the part that
       // failed. Lighthouse's own checklist says which; without it, a byte saving means compression,
       // and a time saving is the redirect or the first byte, so with a redirect both stay, as likely.
@@ -339,8 +415,8 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
           evidence: [clip(`${f.label}${f.evidence ? `: ${f.evidence}` : ""}`, 200)],
           // A measured saving sets the impact too, so a small saving never sorts as high impact.
           ...(banded && severity !== "high" ? { impact: severity === "medium" ? "medium" : "low" } : {}),
-          // Every file Lighthouse flagged as blocking is a stylesheet: the stylesheets are the cause.
-          ...(rule.target === "render_blocking" && raw.urls?.length && raw.urls.every((u) => /\.css(?:$|[?#])/i.test(u)) ? { recommendation: RENDER_BLOCKING_CSS } : {}),
+          // The fix names what Google's test flagged: scripts, stylesheets or both.
+          ...(rule.target === "render_blocking" ? { recommendation: renderBlockingAdvice(rbUrls, head) } : {}),
           // Script size audits on a quiet main thread (lab Total Blocking Time at or under 200 ms).
           ...(SCRIPT_SIZE_AUDITS.has(id) && tbt !== null && tbt <= TBT_MS.good ? { title: "Scripts are larger than they need to be (Google's lab test measured little blocking)" } : {}),
           // The page itself came over a newer HTTP version: the audit is about some of its files.
@@ -370,12 +446,12 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       impact: "low",
       recommendation: "Run the audit again later; the checks below come from the page HTML only.",
     });
-    const blocking = num(F["speed.blocking_head_scripts"]?.value) ?? 0;
-    if (blocking > 0)
+    if (head > 0)
       add(
-        draft("render_blocking", blocking >= 3 ? "medium" : "low", ["speed.blocking_head_scripts"], {
-          title: `${blocking} script${blocking > 1 ? "s" : ""} in the page head hold up the first paint`,
+        draft("render_blocking", head >= 3 ? "medium" : "low", ["speed.blocking_head_scripts"], {
+          title: `${head} script${head > 1 ? "s" : ""} in the page head hold up the first paint`,
           confidence: "likely",
+          recommendation: renderBlockingAdvice(undefined, head),
         }),
       );
     const unsized = num(F["speed.images_without_dimensions"]?.value) ?? 0;
@@ -428,10 +504,44 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       }),
     );
   const inline = num(F["speed.inline_css_bytes"]?.value) ?? 0;
-  // Over ~50 KB it is bulk CSS rather than first-screen CSS, so it is not offered as a strength.
-  if (inline >= 1024 && inline <= 50_000)
+  // Over ~50 KB it is bulk CSS rather than first-screen CSS, so it is not offered as a strength;
+  // nor beside a failed render-blocking audit, unless every file it flagged is a script.
+  const cssBlocks = !!rbFact && !(rbUrls?.length && rbUrls.every((u) => /\.m?js(?:$|[?#])/i.test(u)));
+  if (inline >= 1024 && inline <= 50_000 && !cssBlocks)
     add(draft("inline_css", "info", ["speed.inline_css_bytes"], { kind: "strength", action: "keep", confidence: "likely" }));
   notes.push("The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.");
+
+  // Post-pass: each fix and evidence line rests on its own fact.
+  const shift = byTarget.get("layout_shift");
+  const unsized = num(F["speed.images_without_dimensions"]?.value) ?? 0;
+  if (shift && unsized > 0) {
+    shift.factIds = [...new Set([...shift.factIds, "speed.images_without_dimensions"])];
+    const names = F["speed.images_without_dimensions"].evidence ?? "";
+    shift.evidence = [`Images with no width and height in the HTML: ${names}${unsized > 3 ? ` (${unsized} in all)` : ""}`, ...(shift.evidence ?? [])].slice(0, 3);
+  }
+  const hero = byTarget.get("hero_image");
+  if (hero) {
+    const parts = (F["psi.audit_lcp_discovery_insight"]?.value as { failedParts?: string[] } | undefined)?.failedParts;
+    const snippet = F["psi.lcp_element"]?.value;
+    const imageAudit = ["psi.audit_image_delivery_insight", "psi.audit_modern_image_formats", "psi.audit_uses_optimized_images", "psi.audit_uses_responsive_images"].some((x) => F[x]);
+    hero.recommendation = heroImageAdvice(Array.isArray(parts) ? parts : null, typeof snippet === "string" ? snippet : null, imageAudit);
+  }
+  const font = byTarget.get("font_loading");
+  if (font) {
+    const fonts = F["speed.google_fonts_without_swap"]?.value;
+    font.recommendation = `Add font-display: swap to your web fonts${Array.isArray(fonts) && fonts.length ? " (or &display=swap to the Google Fonts link)" : ""} and preload the main face.`;
+  }
+  const js = byTarget.get("javascript_weight");
+  const big = F["speed.largest_script"];
+  if (js && big) {
+    const v = big.value as { unusedBytes: number | null; position: number | null; of: number };
+    js.factIds = [...new Set([...js.factIds, big.id])];
+    js.evidence = [
+      `Largest script Google's test found partly unused: ${big.evidence}${v.unusedBytes ? ` (about ${Math.round(v.unusedBytes / 1000)} KB unused)` : ""}${v.position ? `, script tag ${v.position} of ${v.of} in the HTML` : ""}`,
+      ...(js.evidence ?? []),
+    ].slice(0, 3);
+    js.recommendation += " Start with the largest script (named in the evidence): remove what this page does not use, or split it so the first screen loads only its own part.";
+  }
 
   const findings: Finding[] = [...byTarget.values()]
     .map(({ evidence, ...d }) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `speed.${d.target}`, room: "speed" as const }))
@@ -480,6 +590,19 @@ export function promptFacts(facts: Fact[]): Fact[] {
     .map((f) => ({ id: f.id, value: f.value, source: f.source, ...(f.label ? { label: f.label } : {}) }));
 }
 
+// A "why" sentence that names an effect its own fact rules out: [pattern, fact, at or under].
+const RULED_OUT: [RegExp, string, number][] = [
+  [/\b(blank|white|empty) (screen|page)\b/i, "psi.fcp_ms", 1800],
+  [/\b(jump|shift)/i, "psi.cls", CLS.good],
+  [/\bslow\b[^.]*\btaps?\b|\btaps?\b[^.]*\bslow/i, "psi.tbt_ms", TBT_MS.good],
+];
+function ruledOut(sentence: string, facts: Fact[]): boolean {
+  return RULED_OUT.some(([re, id, max]) => {
+    const v = facts.find((f) => f.id === id)?.value;
+    return typeof v === "number" && v <= max && re.test(sentence);
+  });
+}
+
 const RankSchema = z.object({
   top: z.array(z.object({ findingId: z.string(), why: z.string().min(1).max(400) })).max(3),
 });
@@ -497,7 +620,11 @@ export const room: Room = {
       label: "Google lab test status",
       ...(psi.ok ? {} : { evidence: psi.detail }),
     });
-    if (psi.ok) facts.push(...psiFacts(psi));
+    if (psi.ok) {
+      facts.push(...psiFacts(psi));
+      const big = largestScript(psi, ctx.resources.scripts);
+      if (big) facts.push(big);
+    }
     return facts;
   },
 
@@ -532,7 +659,7 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}]}. Examples s
           const why = new Map(top.map((t) => [t.findingId, t.why.trim()]));
           const order = top.map((t) => t.findingId);
           findings = findings
-            .map((f) => (why.has(f.id) && sentenceFits(why.get(f.id)!, f, facts) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clipSentence(why.get(f.id)!, 240)}` } : f))
+            .map((f) => (why.has(f.id) && sentenceFits(why.get(f.id)!, f, facts) && !ruledOut(why.get(f.id)!, facts) ? { ...f, recommendation: `${f.recommendation} Why it matters: ${clipSentence(why.get(f.id)!, 240)}` } : f))
             .sort(byKindAndSeverity(order));
         }
       } else llmFailure = r.detail;

@@ -500,7 +500,8 @@ export interface PsiAudit {
   savingsMs?: number;
   savingsBytes?: number;
   // First 10 detail rows, flattened to scalars; node columns become "<key>.snippet",
-  // "<key>.selector", "<key>.nodeLabel", url columns stay strings.
+  // "<key>.selector", "<key>.nodeLabel", url columns stay strings. Rows of nested tables,
+  // checklists and list sections are read as rows; no row carries a "type" key.
   items?: Record<string, string | number | boolean | null>[];
 }
 

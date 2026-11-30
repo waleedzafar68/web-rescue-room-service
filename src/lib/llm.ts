@@ -481,11 +481,15 @@ async function callJson<T>(req: LlmJsonRequest<T>, label: string, state: RunStat
     if (state.closed) return { ok: false, reason: "timeout", detail: TEXT.timeout };
     // Never start a call that could take the run past its budget, counting calls in flight.
     const worst = worstCallUsd(spec.id, tokensOf(system + turns.map((t) => t.text).join("")) + (image ? IMAGE_TOKENS : 0), maxTokens, spec.serverFallback);
-    if (state.spentUsd + state.pendingUsd + worst > state.budgetUsd) return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
+    // A refused call leaves a zero-cost record, so the run shows that it asked.
+    const refuse = (): LlmResult<T> => {
+      state.records.push({ label, role, model: spec.id, servedBy: spec.apiModel, outcome: "budget_exceeded", at: state.now().toISOString(), latencyMs: 0, usage: ZERO, costUsd: 0 });
+      return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
+    };
+    if (state.spentUsd + state.pendingUsd + worst > state.budgetUsd) return refuse();
     const share = state.budgetByModel?.[spec.id];
     const spentOnModel = state.records.reduce((n, r) => (r.model === spec.id ? n + r.costUsd : n), 0);
-    if (share !== undefined && spentOnModel + (state.pendingByModel.get(spec.id) ?? 0) + worst > share)
-      return { ok: false, reason: "budget_exceeded", detail: TEXT.runBudget };
+    if (share !== undefined && spentOnModel + (state.pendingByModel.get(spec.id) ?? 0) + worst > share) return refuse();
     state.pendingUsd += worst;
     state.pendingByModel.set(spec.id, (state.pendingByModel.get(spec.id) ?? 0) + worst);
     state.calls++;

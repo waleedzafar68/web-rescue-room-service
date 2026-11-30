@@ -190,6 +190,13 @@ describe("recommend", () => {
     // A config whose chair fell back to code (its judge never ran) is not eligible either.
     expect(recommend([row("all-opus", 82, 0.4), row("competition", 81, 0.2, 1, 0)], 5).entry).toBe("all-opus");
   });
+
+  it("names the failed condition of each rejected config", () => {
+    const rows = [{ ...row("all-opus", 82, 0.4), askedRoomUseRate: 1 }, { ...row("deepseek", 80, 0.01), askedRoomUseRate: 0.5 }] as EntryRow[];
+    const r = recommend(rows, 5, true);
+    expect(r.entry).toBe("all-opus");
+    expect(r.reason).toMatch(/Not eligible: deepseek, its answer was used in 50% of the rooms that asked the model \(needs 90%\)\./);
+  });
 });
 
 describe("round 1 benchmark additions", () => {

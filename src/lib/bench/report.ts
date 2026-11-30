@@ -38,16 +38,24 @@ export interface Recommendation {
 export function recommend(rows: readonly EntryRow[], withinPoints: number, asked = false): Recommendation {
   const rate = (r: EntryRow) => (asked ? r.askedRoomUseRate : r.aiRoomRate);
   const rule = `the cheapest configuration per audit whose quality is within ${withinPoints} points of the best, among those whose answer was used in at least ${MIN_AI_ROOM_RATE * 100}% of ${asked ? "the rooms that asked the model" : "rooms"} and whose chair wrote at least ${MIN_CHAIR_PLAN_RATE * 100}% of plans`;
-  const eligible = rows.filter(
-    (r) => r.quality !== null && r.costPerAudit !== null && (rate(r) ?? 0) >= MIN_AI_ROOM_RATE && (r.chairPlanRate ?? 0) >= MIN_CHAIR_PLAN_RATE,
-  );
-  if (!eligible.length) return { entry: null, rule, reason: "No configuration has a quality score, enough rooms answered by AI and enough plans written by its chair." };
+  // Each rejected configuration, with the condition it failed.
+  const failed = (r: EntryRow) =>
+    [
+      r.quality === null ? "no quality score" : "",
+      r.costPerAudit === null ? "no cost per audit" : "",
+      (rate(r) ?? 0) < MIN_AI_ROOM_RATE ? `its answer was used in ${pct(rate(r) ?? null)} of ${asked ? "the rooms that asked the model" : "rooms"} (needs ${MIN_AI_ROOM_RATE * 100}%)` : "",
+      (r.chairPlanRate ?? 0) < MIN_CHAIR_PLAN_RATE ? `its chair wrote ${pct(r.chairPlanRate ?? null)} of plans (needs ${MIN_CHAIR_PLAN_RATE * 100}%)` : "",
+    ].filter(Boolean);
+  const eligible = rows.filter((r) => !failed(r).length);
+  const rejected = rows.filter((r) => failed(r).length);
+  const why = rejected.length ? ` Not eligible: ${rejected.map((r) => `${r.label}, ${failed(r).join(" and ")}`).join("; ")}.` : "";
+  if (!eligible.length) return { entry: null, rule, reason: `No configuration has a quality score, enough rooms answered by AI and enough plans written by its chair.${why}` };
   const best = Math.max(...eligible.map((r) => r.quality!));
   const pick = eligible.filter((r) => r.quality! >= best - withinPoints).sort((a, b) => a.costPerAudit! - b.costPerAudit! || b.quality! - a.quality!)[0];
   return {
     entry: pick.entry,
     rule,
-    reason: `${pick.label} scored ${pick.quality!.toFixed(1)} against a best of ${best.toFixed(1)}, at $${pick.costPerAudit!.toFixed(4)} per audit.`,
+    reason: `${pick.label} scored ${pick.quality!.toFixed(1)} against a best of ${best.toFixed(1)}, at $${pick.costPerAudit!.toFixed(4)} per audit.${why}`,
   };
 }
 
@@ -156,7 +164,7 @@ export function summariseBenchmark(r: BenchResult, extras: SummaryExtras = {}): 
         nowIds: x.nowIds,
         quality: q[x.entry] ?? null,
         problems,
-        defects: [...x.scoreContradictions.map((d) => `score beside a severe issue (${d})`), ...x.duplicatePlanTargets.map((d) => `two plan rows for one target (${d})`), ...x.internalIdsInPlanText.map((d) => `id in plan text (${d})`)],
+        defects: [...x.scoreContradictions.map((d) => `score beside a severe issue (${d})`), ...(x.factContradictions ?? []).map((d) => `contradicts its own facts (${d})`), ...x.duplicatePlanTargets.map((d) => `two plan rows for one target (${d})`), ...x.internalIdsInPlanText.map((d) => `id in plan text (${d})`)],
       };
     }
     const nowJaccard: Record<string, number | null> = {};
@@ -280,14 +288,20 @@ export function markdownReport(s: BenchSummary): string {
     "",
     `Latency p50: ${s.entries.map((m) => `${m.entry} rooms ${sec(m.latency.rooms.p50)}, judge ${sec(m.latency.judge.p50)}`).join("; ")}. Tokens per audit (in / out): ${s.entries.map((m) => `${m.entry} ${num(m.inputTokensPerAudit, 0)} / ${num(m.outputTokensPerAudit, 0)}`).join("; ")}.`,
     "",
-    "## Round metrics (added in round 1; the table above is computed as before)",
+    "## Round metrics (added in rounds 1 and 2; the table above is computed as before)",
     "",
-    "| Configuration | Quality ± SE | Quality v2 | AI used, rooms that asked | Degraded rooms that asked | Model-only unverbatim quotes | Score beside severe issue | Duplicate plan targets | Ids in plan text |",
-    "|---|---|---|---|---|---|---|---|---|",
+    "| Configuration | Quality ± SE | Quality v2 | AI used, rooms that asked | Degraded rooms that asked | Model-only unverbatim quotes | Score beside severe issue | Facts contradicted | Process words | Cut text | Duplicate plan targets | Ids in plan text |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ...s.entries.map(
       (m) =>
-        `| ${m.entry} | ${num(m.quality)}${m.qualitySe === null ? "" : ` ± ${num(m.qualitySe)}`} | ${num(m.qualityV2)} | ${pct(m.askedRoomUseRate)} | ${m.degradedAskedRooms} | ${m.unverbatimQuotesModel ?? "-"} | ${m.scoreContradictions} | ${m.duplicatePlanTargets} | ${m.internalIdsInPlanText} |`,
+        `| ${m.entry} | ${num(m.quality)}${m.qualitySe === null ? "" : ` ± ${num(m.qualitySe)}`} | ${num(m.qualityV2)} | ${pct(m.askedRoomUseRate)} | ${m.degradedAskedRooms} | ${m.unverbatimQuotesModel ?? "-"} | ${m.scoreContradictions} | ${m.factContradictions} | ${m.processWords} | ${m.cutText} | ${m.duplicatePlanTargets} | ${m.internalIdsInPlanText} |`,
     ),
+    "",
+    "## Cost and time per configuration",
+    "",
+    "| Configuration | Cost / audit | Time / audit | Critic share of cost | Chair share of cost | Chair output tokens / audit |",
+    "|---|---|---|---|---|---|",
+    ...s.entries.map((m) => `| ${m.entry} | ${usd(m.costPerAudit)} | ${sec(m.durationMsPerAudit)} | ${pct(m.criticCostShare)} | ${pct(m.chairCostShare)} | ${num(m.chairOutputTokensPerAudit, 0)} |`),
     "",
     ...breakdownTable("Quality by judged item (rubric 1, mean and number of scores)", s.entries, (m) => m.qualityByItem),
     ...breakdownTable("Quality by criterion (rubric 1, 0-100)", s.entries, (m) => m.qualityByCriterion, [...CRITERIA_V2]),
@@ -327,11 +341,11 @@ export function markdownReport(s: BenchSummary): string {
     "",
     "## Recommendation",
     "",
-    s.recommendation.entry ? `**${s.recommendation.entry}**. ${s.recommendation.reason}` : s.recommendation.reason,
+    s.recommendationV2.entry ? `**${s.recommendationV2.entry}**. ${s.recommendationV2.reason}` : s.recommendationV2.reason,
     "",
-    `Rule: ${s.recommendation.rule}.`,
+    `Rule: ${s.recommendationV2.rule}.`,
     "",
-    `On the rooms that asked the model (new): ${s.recommendationV2.entry ? `**${s.recommendationV2.entry}**. ${s.recommendationV2.reason}` : s.recommendationV2.reason}`,
+    `On every room (the round-1 gate): ${s.recommendation.entry ? `**${s.recommendation.entry}**. ${s.recommendation.reason}` : s.recommendation.reason}`,
     "",
     "## Agreement between configurations",
     "",

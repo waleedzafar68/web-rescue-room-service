@@ -36,6 +36,7 @@ export interface JudgeItem {
   candidates: Candidate[]; // in label order
   rubric?: Rubric; // absent: 1
   evidence?: string; // rubric 2: long fact values in full
+  image?: string; // rubric 2, design-slop item: the first-screen screenshot the room was sent
 }
 
 export interface CandidateScore {
@@ -123,14 +124,15 @@ function renderFindings(findings: readonly Finding[]): string {
     .join("\n");
 }
 
-function renderRulings(events: readonly CompareStreamEvent[]): string {
+function renderRulings(events: readonly CompareStreamEvent[], v2 = false): string {
   const conflicts = new Map(of(events, "conflict").map((e) => [e.conflict.id, e.conflict]));
   return of(events, "ruling")
     .map(({ ruling: r }) => {
       const c = conflicts.get(r.conflictId);
       const sides = c ? `"${c.a.title}" (${c.a.action} ${c.a.target}) against "${c.b.title}" (${c.b.action} ${c.b.target})` : r.conflictId;
       const positions = r.positions.map((p) => `${p.findingId} ${p.verdict}: ${p.evidence} [${p.factIds.join(", ")}]`).join("\n  ");
-      return `- Conflict: ${sides}\n  Ruling: ${r.ruling}\n  Reason: ${r.reason}\n  Trade-off: ${r.tradeoff}\n  Severity: ${r.severity}\n  ${positions}`;
+      const recs = v2 && c ? `\n  First side recommends: ${c.a.recommendation}\n  Second side recommends: ${c.b.recommendation}` : "";
+      return `- Conflict: ${sides}${recs}\n  Ruling: ${r.ruling}\n  Reason: ${r.reason}\n  Trade-off: ${r.tradeoff}\n  Severity: ${r.severity}\n  ${positions}`;
     })
     .join("\n");
 }
@@ -171,7 +173,7 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
   const ev = (m: string) => byEntry[m]!;
   const allFacts = of(ev(entries[0]), "facts").flatMap((e) => e.facts);
   const results = (m: string) => of(ev(m), "room_finished").map((e) => e.result);
-  const items: { key: string; facts: Fact[]; texts: { entry: string; text: string }[] }[] = [];
+  const items: { key: string; facts: Fact[]; texts: { entry: string; text: string }[]; image?: string }[] = [];
 
   // Rooms: only where some model's answer was used (otherwise every candidate is the same code output).
   const roomIds = [...new Set(entries.flatMap((m) => results(m).map((r) => r.room)))] as AuditRoomId[];
@@ -179,11 +181,18 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
     const per = entries.flatMap((m) => results(m).filter((r) => r.room === room).map((r) => ({ entry: m, r })));
     if (!per.some((p) => p.r.usedLlm)) continue;
     const roomFacts = of(ev(entries[0]), "facts").find((e) => e.room === room)?.facts ?? [];
-    items.push({ key: `room:${room}`, facts: roomFacts, texts: per.map((p) => ({ entry: p.entry, text: `${v2 ? roomHeader(p.r) : ""}${renderFindings(p.r.findings)}` })) });
+    // Taken from the unblinded facts: blinding a data address could break the image.
+    const shot = v2 && room === "design-slop" ? roomFacts.find((f) => f.id === "dslop.screenshot")?.value : undefined;
+    items.push({
+      key: `room:${room}`,
+      facts: roomFacts,
+      texts: per.map((p) => ({ entry: p.entry, text: `${v2 ? roomHeader(p.r) : ""}${renderFindings(p.r.findings)}` })),
+      ...(typeof shot === "string" && shot.startsWith("data:image/") ? { image: shot } : {}),
+    });
   }
 
-  // Critic: entries whose critic wrote at least one ruling.
-  const critics = entries.filter((m) => of(ev(m), "ruling").some((e) => e.ruling.by === "critic"));
+  // Critic: entries whose critic wrote at least one ruling; under rubric 2, code rulings are scored too.
+  const critics = entries.filter((m) => of(ev(m), "ruling").some((e) => v2 || e.ruling.by === "critic"));
   if (critics.length) {
     const ids = critics.flatMap((m) => [
       ...of(ev(m), "conflict").flatMap((e) => [...e.conflict.a.factIds, ...e.conflict.b.factIds]),
@@ -197,7 +206,7 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
       texts: critics.map((m) => {
         const st = siteTypeOf(m);
         const head = v2 ? `Site type the critic was given (the classifier's guess): ${st ? `${st.type}, ${st.confidence} confidence` : "unknown"}.\n` : "";
-        return { entry: m, text: `${head}${renderRulings(ev(m))}${v2 ? rebuttalLines(ev(m)) : ""}` };
+        return { entry: m, text: `${head}${renderRulings(ev(m), v2)}${v2 ? rebuttalLines(ev(m)) : ""}` };
       }),
     });
   }
@@ -211,7 +220,13 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
     const ids = plans.flatMap(({ entry, plan }) => {
       const findings = new Map(results(entry).flatMap((r) => r.findings.map((f) => [f.id, f] as const)));
       const strengths = v2 ? results(entry).flatMap((r) => r.findings.filter((f) => f.kind === "strength" && plan.working.includes(f.title))) : [];
-      return [...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => findings.get(i.findingId)?.factIds ?? []), ...strengths.flatMap((f) => f.factIds)];
+      if (!v2) return [...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => findings.get(i.findingId)?.factIds ?? []), ...strengths.flatMap((f) => f.factIds)];
+      // A "scored N of M" working line rests on that room's score lines.
+      const scored = results(entry).filter((r) => r.working && plan.working.some((w) => w.endsWith(`scored ${r.score} of ${r.outOf} on the checks that ran.`)));
+      // shortcut: a row's folded findings are taken as every finding on its target (the pre-pass merges only within a target); read a merge record if the stream ever carries one.
+      const rows = [...plan.now, ...plan.next, ...plan.later];
+      const folded = results(entry).flatMap((r) => r.findings.filter((f) => rows.some((i) => i.findingId === f.id || i.target === f.target)));
+      return [...folded.flatMap((f) => f.factIds), ...strengths.flatMap((f) => f.factIds), ...scored.flatMap((r) => r.working!.lines.flatMap((l) => l.factIds))];
     });
     const working = (plan: Of<"plan">["plan"]) => (v2 ? `\nWhat's working (computed in code and shown to the owner): ${plan.working.join(" / ") || "(none)"}` : "");
     items.push({ key: "plan", facts: uniqueFacts(allFacts, ids), texts: plans.map((p) => ({ entry: p.entry, text: `${renderPlan(p.plan)}${working(p.plan)}` })) });
@@ -228,6 +243,7 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
       candidates: order.map((t, i) => ({ label: String.fromCharCode(65 + i), entry: t.entry, text: blindV2(t.text) })),
       rubric: 2 as const,
       ...(evidence ? { evidence } : {}),
+      ...(it.image ? { image: it.image } : {}),
     };
   });
 }
@@ -274,9 +290,10 @@ export function judgeRequest(item: JudgeItem): LlmJsonRequest<JudgeAnswer> {
   const v2 = item.rubric === 2;
   return {
     system: v2 ? JUDGE_SYSTEM_V2 : JUDGE_SYSTEM,
-    task: `Grade ${what}.\n\n${blocks}\n\nAnswer in JSON with {"scores":[{"label":"A","accuracy":4,"specificity":3,"plainLanguage":5,"prioritisation":4,${v2 ? '"honesty":3,' : ""}"note":"one short reason"}]}, one entry for each of ${labels.join(", ")}.`,
+    task: `Grade ${what}.\n\n${blocks}\n\n${v2 && item.key === "critic" ? "Conflict sets differ between candidates because their rooms differ: grade each ruling on its own conflict. A statement no shown fact covers is unverified, not invented.\n\n" : ""}Answer in JSON with {"scores":[{"label":"A","accuracy":4,"specificity":3,"plainLanguage":5,"prioritisation":4,${v2 ? '"honesty":3,' : ""}"note":"one short reason"}]}, one entry for each of ${labels.join(", ")}.`,
     facts: item.facts,
     ...(v2 && item.evidence ? { evidence: item.evidence } : {}),
+    ...(v2 && item.image ? { image: item.image } : {}),
     schema: judgeSchema(labels, item.rubric) as unknown as z.ZodType<JudgeAnswer>,
     maxTokens: 1_500,
     tier: "main",

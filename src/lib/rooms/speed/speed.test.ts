@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PsiAudit, PsiResult } from "@/lib/contracts";
 import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { room, siteOf } from "./index";
-import { savingsSeverity } from "./rules";
+import { RENDER_BLOCKING_CSS, heroImageAdvice, renderBlockingAdvice, savingsSeverity } from "./rules";
 
 type OkPsi = Extract<PsiResult, { ok: true }>;
 
@@ -350,5 +350,107 @@ describe("speed: the page's own request", () => {
     const mixed = (await run({ psi: h2 })).result.findings.find((x) => x.id === "speed.http_version")!;
     expect(mixed).toMatchObject({ title: "Some of the page's files are still served over HTTP/1.1" });
     expect(mixed.factIds).toEqual(["psi.audit_modern_http_insight", "psi.document_protocol"]);
+  });
+});
+
+describe("speed: a cause or a fix only when its own fact supports it", () => {
+  const BAKERY = '<!doctype html><html lang="en"><head><style>h1{margin:0}</style></head><body><h1>Fresh bread by 7am</h1></body></html>';
+
+  it("does not prescribe head fixes when nothing blocks the first paint", async () => {
+    const psi = psiWith({
+      audits: {
+        "largest-contentful-paint": { numericValue: 9000, displayValue: "9.0 s", score: 0 },
+        "first-contentful-paint": { numericValue: 900, displayValue: "0.9 s", score: 1 },
+        "render-blocking-insight": undefined,
+        "render-blocking-resources": undefined,
+        "unused-javascript": { score: 0, savingsMs: 3000, savingsBytes: 900_000, displayValue: "Est savings of 879 KiB" },
+        "lcp-breakdown-insight": { score: 0, items: [{ snippet: '<h1 class="hero">Fresh bread by 7am</h1>' }] },
+      },
+    });
+    const { result } = await run({ html: BAKERY, psi });
+    expect(result.findings.some((f) => f.id === "speed.render_blocking")).toBe(false);
+    const f = result.findings.find((x) => x.id === "speed.javascript_weight")!;
+    expect(f).toMatchObject({ severity: "high", confidence: "likely" });
+    expect(f.title).toBe("The main content takes 9.0 s to appear on Google's test phone, though the first content shows at 0.9 s");
+    expect(f.recommendation).not.toMatch(/defer|inline only/i);
+  });
+
+  it("says images can shift, not that content jumps, when Google measured no shift", async () => {
+    const html = '<!doctype html><html lang="en"><body><h1>Shop</h1><img src="/a.jpg" alt="A"><img src="/b.jpg" alt="B"></body></html>';
+    const { result } = await run({ html, psi: psiWith({ audits: { "cumulative-layout-shift": { numericValue: 0 }, "unsized-images": { score: 0.5, scoreDisplayMode: "binary" } } }) });
+    expect(result.findings.find((f) => f.id === "speed.layout_shift")).toMatchObject({
+      severity: "low",
+      impact: "low",
+      title: "2 images have no set width and height, so the page can shift as they load (Google's test measured no shift)",
+    });
+  });
+
+  it("names the images without a set size when the layout shifts", async () => {
+    const html = `<!doctype html><html lang="en"><body><header><img src="/brand/logo-white.svg?v=3" alt="Fernhill"></header><h1>Shop</h1><img src="/pay/cards.png" alt="Cards"><img src="/a.jpg" width="10" height="10" alt=""></body></html>`;
+    const psi = psiWith({ audits: { "cumulative-layout-shift": { numericValue: 0.31, score: 0.3 }, "cls-culprits-insight": { score: 0, items: [{ score: 0.2 }] } } });
+    const { facts, result } = await run({ html, psi });
+    expect(factMap(facts)["speed.images_without_dimensions"].evidence).toBe("logo-white.svg, cards.png");
+    const f = result.findings.find((x) => x.id === "speed.layout_shift")!;
+    expect(f.factIds).toContain("speed.images_without_dimensions");
+    expect(f.evidence![0]).toBe("Images with no width and height in the HTML: logo-white.svg, cards.png");
+  });
+
+  it("builds the main-image advice from what Lighthouse found", () => {
+    expect(heroImageAdvice(null, '<img src="/a.webp" fetchpriority="high" loading="eager">', true)).not.toMatch(/Add fetchpriority|lazy|WebP/);
+    expect(heroImageAdvice(["eagerlyLoaded"], '<img src="/a.jpg" loading="lazy">', false)).toMatch(/Remove loading="lazy"/);
+    expect(heroImageAdvice(null, '<img src="/a.jpg" alt="Loaves">', false)).toMatch(/^Add fetchpriority="high"/);
+    expect(heroImageAdvice(null, '<img src="/a.jpg" alt="x" class="c...', false)).toMatch(/^Check that the main image has fetchpriority/);
+  });
+
+  it("names the largest partly unused script and its size", async () => {
+    const tags = Array.from({ length: 9 }, (_, i) => `<script src="/js/part${i}.js"></script>`).join("");
+    const html = `<!doctype html><html lang="en"><head>${tags}<script src="/js/everything.min.js"></script></head><body><h1>Shop</h1></body></html>`;
+    const psi = psiWith({
+      audits: {
+        "unused-javascript": {
+          score: 0,
+          displayValue: "Est savings of 600 KiB",
+          items: [
+            { url: "https://shop.example/js/part1.js", totalBytes: 40_000, wastedBytes: 30_000 },
+            { url: "https://shop.example/js/everything.min.js", totalBytes: 740_000, wastedBytes: 610_000 },
+          ],
+        },
+      },
+    });
+    const { facts, result } = await run({ url: "https://shop.example/", html, psi });
+    expect(factMap(facts)["speed.largest_script"].value).toMatchObject({ bytes: 740_000, position: 10, of: 10 });
+    const f = result.findings.find((x) => x.id === "speed.javascript_weight")!;
+    expect(f.evidence![0]).toBe("Largest script Google's test found partly unused: everything.min.js, 740 KB (about 610 KB unused), script tag 10 of 10 in the HTML");
+    expect(`${f.title} ${f.recommendation}`).not.toMatch(/everything/);
+    expect(factMap((await run({ html, psi: samplePsi() })).facts)["speed.largest_script"]).toBeUndefined();
+  });
+
+  it("words the render-blocking fix by what was flagged", () => {
+    expect(renderBlockingAdvice(["https://x.example/a.css", "https://fonts.googleapis.com/css2?family=Lumen"], 0)).toBe(RENDER_BLOCKING_CSS);
+    expect(renderBlockingAdvice(["https://x.example/a.js", "https://x.example/a.css"], 0)).toMatch(/flagged 1 script file and 1 stylesheet/);
+  });
+
+  it("never uses a type name or a stray column as evidence", async () => {
+    const ev = async (items: Record<string, string>[]) =>
+      factMap((await run({ psi: psiWith({ audits: { "inspector-issues": { score: 0, scoreDisplayMode: "binary", items } } }) })).facts)["psi.audit_inspector_issues"].evidence;
+    expect(await ev([{ issueType: "Cookie" }])).toBeUndefined();
+    expect(await ev([{ source: "console.error", description: "Failed to load" }])).toBe("Failed to load");
+    expect(await ev([{ type: "table" }])).toBeUndefined();
+  });
+
+  it("drops a model sentence that names an effect its fact rules out", async () => {
+    const psi = psiWith({ audits: { "first-contentful-paint": { numericValue: 900, score: 1 } } });
+    const llm = fakeLlm(() => ({ top: [{ findingId: "speed.javascript_weight", why: "Visitors stare at a blank screen while the page loads." }] }));
+    const { result } = await run({ psi }, llm);
+    expect(result.findings.find((f) => f.id === "speed.javascript_weight")!.recommendation).not.toMatch(/Why it matters/);
+    const slowPaint = await run({ psi: samplePsi() }, llm);
+    expect(slowPaint.result.findings.find((f) => f.id === "speed.javascript_weight")!.recommendation).toMatch(/Why it matters: Visitors stare/);
+  });
+
+  it("offers no inlined-CSS strength beside a failed render-blocking audit that lists a stylesheet", async () => {
+    const html = `<!doctype html><html lang="en"><head><style>${"body{margin:0}".repeat(100)}</style></head><body><h1>Shop</h1></body></html>`;
+    const psi = psiWith({ audits: { "render-blocking-insight": { score: 0, displayValue: "Est savings of 600 ms", items: [{ url: "https://shop.example/a.css" }] } } });
+    expect((await run({ html, psi })).result.findings.find((f) => f.id === "speed.inline_css")).toBeUndefined();
+    expect((await run({ html, psi: samplePsi() })).result.findings.find((f) => f.id === "speed.inline_css")).toBeDefined();
   });
 });

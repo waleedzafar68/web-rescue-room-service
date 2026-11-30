@@ -67,6 +67,8 @@ const LlmAnswer = z.object({
 });
 type LlmAnswer = z.infer<typeof LlmAnswer>;
 
+// Public bodies, charities and schools do not compete for customers, so the strength says less.
+const PUBLIC_TYPES = new Set(["government-public-sector", "nonprofit-charity", "education-edtech"]);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmClient): Promise<RoomResult> {
@@ -315,13 +317,20 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
 
   // D: swap test. Medium, weight 3. LLM verdicts when valid, else the code proxy.
   const verdicts = new Map<number, { fitsAny: boolean; quote: string; missing?: string; specifics: string[] }>();
+  let overruled = 0;
   for (const p of answer?.paragraphs ?? []) {
     const i = Number(p.id.replace(/^p/i, "")) - 1;
     if (!Number.isInteger(i) || !sample[i] || verdicts.has(i) || !isVerbatim(p.quote, sample[i])) continue;
     // "Specific" must be shown: a "no" with no specific copied from that paragraph is set aside, so
-    // the code proxy (or the under-three fallback) decides rather than a flipped verdict.
-    const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i])).slice(0, 3);
-    if (p.fitsAny === "no" && !specifics.length) continue;
+    // the code proxy (or the under-three fallback) decides rather than a flipped verdict. On a
+    // paragraph code found generic, only a word code's test cannot read counts: an acronym, a
+    // mixed-case name or a digit.
+    const flagged = codeGeneric.includes(i);
+    const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]) && (!flagged || /.\p{Lu}|\d/u.test(x.trim()))).slice(0, 3);
+    if (p.fitsAny === "no" && !specifics.length) {
+      if (flagged && p.specifics.some((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]))) overruled += 1;
+      continue;
+    }
     verdicts.set(i, { fitsAny: p.fitsAny === "yes", quote: p.quote, missing: p.missing, specifics });
   }
   // Three verdicts are the minimum D needs; fewer falls back to the code proxy instead of "not measured".
@@ -349,7 +358,8 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
           ? `${generic.length} of ${judged} sampled paragraphs would fit any ${noun}`
           : `${generic.length} of ${judged} sampled paragraphs name no number, place or name`,
         severity: "medium",
-        confidence: useLlmD ? "likely" : "hypothesis",
+        // The model's reading is likely only when code's own check backs at least half of it.
+        confidence: useLlmD && generic.filter((i) => codeGeneric.includes(i)).length * 2 >= generic.length ? "likely" : "hypothesis",
         factIds: ids("sample_paragraphs", "paragraphs_without_specifics"),
         target: "body_copy",
         action: "change",
@@ -360,19 +370,21 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
         evidence: example ? [example.slice(0, 200)] : undefined,
         learnMoreUrl: HELPFUL,
       });
-    } else if (useLlmD && genericShare <= 1 / 3) {
+    } else if (useLlmD && genericShare <= 1 / 3 && !overruled) {
       findings.push({
         ...base,
         id: "text-slop.specific_copy",
         kind: "strength",
-        title: `${judged - generic.length} of ${judged} sampled paragraphs name something specific`,
+        title: `${judged - generic.length} of ${judged} sampled paragraphs name a person, place, number or product`,
         severity: "info",
         confidence: "likely",
         factIds: ids("sample_paragraphs", "paragraphs_without_specifics"),
         target: "body_copy",
         action: "keep",
         impact: "medium",
-        recommendation: "Keep writing with names, places and numbers; it is what sets the copy apart from competitors.",
+        recommendation: PUBLIC_TYPES.has(siteType?.type ?? "")
+          ? "Keep writing with names, places and numbers."
+          : "Keep writing with names, places and numbers; it is what sets the copy apart from competitors.",
         evidence: [...new Set([...verdicts.values()].flatMap((v) => (v.fitsAny ? [] : v.specifics)))].slice(0, 3).map((q) => q.slice(0, 200)),
       });
     }
@@ -413,7 +425,8 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
     const i = Number(c.id.replace(/^c/i, "")) - 1;
     if (Number.isInteger(i) && claims[i] && !claimVerdicts.has(i) && isVerbatim(c.quote, claims[i].quote)) claimVerdicts.set(i, c.supported);
   }
-  const judgedUnsupported = [...claimVerdicts.entries()].filter(([, v]) => v === "no").map(([i]) => claims[i]);
+  // The model can reject a claim only when code found no source beside it.
+  const judgedUnsupported = [...claimVerdicts.entries()].filter(([i, v]) => v === "no" && !claims[i].sourced).map(([i]) => claims[i]);
   const unsourced = claimVerdicts.size ? judgedUnsupported : claims.filter((c) => !c.sourced);
   if (unsourced.length) {
     eProblems += 1;

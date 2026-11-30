@@ -254,4 +254,12 @@ describe("shield room", () => {
     expect(down.usedLlm).toBe(false);
     expect(down.findings.map((x) => x.id)).toEqual(base.ids);
   });
+
+  it("gives the site type as a guess and keeps login talk off a finding that never mentions it", async () => {
+    const base = await run({ headers: { "content-type": "text/html" } });
+    const llm = fakeLlm(() => ({ top: [{ findingId: "shield.nosniff_missing", plain: "", why: "Customers who log in could be tracked." }] }));
+    const ranked = await room.interpret({ facts: base.facts, siteType: OTHER_SITE }, llm);
+    expect(llm.calls[0].task).toMatch(/a guess; do not state it as fact/);
+    expect(ranked.findings.find((f) => f.id === "shield.nosniff_missing")!.recommendation).not.toMatch(/log in/);
+  });
 });

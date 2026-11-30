@@ -3,7 +3,7 @@
 // only what the models change: whether their answers were usable, what they cited, what they cost
 // and how long they took. Pure: no network.
 
-import type { CompareStreamEvent, LlmCallOutcome, StreamEvent } from "../contracts";
+import type { ActionPlan, CompareStreamEvent, Fact, LlmCallOutcome, RoomResult, StreamEvent } from "../contracts";
 import { isVerbatim } from "../llm";
 import { ROLES, type ModelProfile, type Role } from "../models";
 
@@ -47,6 +47,13 @@ export interface RunMetrics {
   scoreContradictions: string[]; // "<room>: <score>/<outOf> with <finding id> <severity>"
   duplicatePlanTargets: string[]; // "<target>: <finding id>, <finding id>"
   internalIdsInPlanText: string[]; // "<where>: <id>"
+  // Added in round 2: statements the run's own facts rule out, computed with no model.
+  factContradictions?: string[]; // "<finding id, room or plan>: <rule>"
+  processWords?: number; // plan rows and the summary that name the audit's own process
+  cutText?: number; // owner sentences (recommendations, plan summary, why, checkIt) that end mid-sentence
+  criticUsd?: number; // cost of the calls labelled critic
+  chairUsd?: number; // cost of the calls labelled chair
+  chairOutputTokens?: number;
 }
 
 // Outcomes after which callJson sends another attempt of the same call.
@@ -57,6 +64,47 @@ const ANSWERED = new Set<LlmCallOutcome>(["ok", "invalid_output", "truncated"]);
 // Degradations the models cause. psi_unavailable, low_coverage and not_built come from the site or
 // the code and are the same for every entry, so they are not counted against one.
 const MODEL_DEGRADED = new Set(["llm_unavailable", "error"]);
+
+// The chair's all-clear wording, and words for the audit's own process an owner has never met.
+const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
+const PROCESS = /\b(the critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
+const TYPE_NAMES = new Set(["table", "Cookie", "console.error"]);
+const MEASURED = new Set(["pass", "partial", "fail"]);
+
+// A sentence ends with sentence punctuation, or with "..." after a whole word.
+const endsWhole = (s: string) => {
+  const t = s.trim();
+  return !t || (t.endsWith("...") ? /\w\.\.\.$/.test(t) : /[.!?]["'\u2019\u201d)\]]*$/.test(t));
+};
+
+function factContradictions(facts: Fact[], results: RoomResult[], plan: ActionPlan | undefined): string[] {
+  const F = new Map(facts.map((f) => [f.id, f.value]));
+  const n = (id: string) => (typeof F.get(id) === "number" ? (F.get(id) as number) : null);
+  const cls = n("psi.cls");
+  const lcpEl = F.get("psi.lcp_element");
+  const claims = Array.isArray(F.get("tslop.trust_claims")) ? (F.get("tslop.trust_claims") as { sourced?: unknown }[]) : [];
+  const out: string[] = [];
+  for (const r of results)
+    for (const f of r.findings) {
+      const at = (rule: string) => out.push(`${f.id}: ${rule}`);
+      if ((f.evidence ?? []).some((e) => TYPE_NAMES.has(e.trim()) || e.trim().endsWith(": table"))) at("a type name as evidence");
+      if (r.room === "speed" && /jump/i.test(f.title) && cls !== null && cls <= 0.1) at("content jumps with no shift measured");
+      if (r.room === "speed" && /defer/i.test(f.recommendation) && n("speed.blocking_head_scripts") === 0 && !F.has("psi.audit_render_blocking_insight") && !F.has("psi.audit_render_blocking_resources"))
+        at("defer advice with nothing blocking");
+      if (f.id === "speed.hero_image" && /lazy/i.test(f.recommendation) && typeof lcpEl === "string" && !/loading\s*=\s*["']?lazy/i.test(lcpEl)) at("lazy advice on an image that is not lazy");
+      if (f.id === "coach.saas_sales_lane" && f.kind === "issue" && /\bdemo\b|book a call/i.test(JSON.stringify(F.get("coach.link_index") ?? ""))) at("sales-lane fail beside a demo or call link");
+      if (f.id === "text-slop.unsupported_claims" && claims.length && claims.every((c) => c.sourced === true)) at("unsourced claims when every claim has a source");
+      if (f.id === "content.no_sources" && (n("content.external_citations") ?? 0) >= 1) at("no sources beside a cited site");
+    }
+  const rel = results.find((r) => r.room === "relevance");
+  if (typeof rel?.score === "number" && (rel.working?.lines ?? []).filter((l) => MEASURED.has(l.result)).length < 2) out.push("relevance: a score from fewer than two measured checks");
+  if (plan) {
+    if (ALL_CLEAR.test(plan.summary)) out.push("plan: an all-clear summary");
+    const conf = new Map(results.flatMap((r) => r.findings.map((f) => [f.id, f.confidence] as const)));
+    for (const i of plan.now) if (conf.get(i.findingId) === "hypothesis") out.push(`plan: a hypothesis in NOW (${i.findingId})`);
+  }
+  return out;
+}
 
 // The events of each entry's run, in stream order. Events without an entry (a refusal before any
 // run started) belong to none.
@@ -165,6 +213,12 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     ),
     duplicatePlanTargets: [...byTarget].filter(([, xs]) => xs.length > 1).map(([t, xs]) => `${t}: ${xs.join(", ")}`),
     internalIdsInPlanText: planTexts.flatMap(([where, text]) => ids.filter((id) => idPattern(id).test(text)).map((id) => `${where}: ${id}`)),
+    factContradictions: factContradictions(facts, results, plan),
+    processWords: plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].map((i) => `${i.title} ${i.why} ${i.checkIt}`)].filter((t) => PROCESS.test(t)).length : 0,
+    criticUsd: records.filter((r) => r.label === "critic").reduce((n, r) => n + r.costUsd, 0),
+    chairUsd: records.filter((r) => r.label === "chair").reduce((n, r) => n + r.costUsd, 0),
+    chairOutputTokens: records.filter((r) => r.label === "chair").reduce((n, r) => n + r.usage.outputTokens, 0),
+    cutText: [...results.flatMap((r) => r.findings.map((f) => f.recommendation)), ...(plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => [i.why, i.checkIt])] : [])].filter((t) => !endsWhole(t)).length,
   };
 }
 
@@ -219,6 +273,13 @@ export interface EntrySummary {
   scoreContradictions: number;
   duplicatePlanTargets: number;
   internalIdsInPlanText: number;
+  // Round 2 additions (see RunMetrics).
+  factContradictions: number;
+  processWords: number;
+  cutText: number;
+  criticCostShare: number | null; // critic calls' cost / all cost
+  chairCostShare: number | null;
+  chairOutputTokensPerAudit: number | null;
 }
 
 export function summarise(entry: string, runs: readonly RunMetrics[]): EntrySummary {
@@ -262,6 +323,12 @@ export function summarise(entry: string, runs: readonly RunMetrics[]): EntrySumm
     scoreContradictions: sum((r) => r.scoreContradictions?.length ?? 0),
     duplicatePlanTargets: sum((r) => r.duplicatePlanTargets?.length ?? 0),
     internalIdsInPlanText: sum((r) => r.internalIdsInPlanText?.length ?? 0),
+    factContradictions: sum((r) => r.factContradictions?.length ?? 0),
+    processWords: sum((r) => r.processWords ?? 0),
+    cutText: sum((r) => r.cutText ?? 0),
+    criticCostShare: ratio(sum((r) => r.criticUsd ?? 0), sum((r) => r.costUsd)),
+    chairCostShare: ratio(sum((r) => r.chairUsd ?? 0), sum((r) => r.costUsd)),
+    chairOutputTokensPerAudit: mean(runs.map((r) => r.chairOutputTokens ?? 0)),
   };
 }
 

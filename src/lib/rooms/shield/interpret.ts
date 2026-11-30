@@ -666,6 +666,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
   return rankWithLlm(result, facts, siteType?.type ?? "other", llm);
 }
 
+const LOGIN = /\b(log(ged)? ?in|login|sign(ed)? ?in)\b/i;
 const KIND_ORDER: Record<Finding["kind"], number> = { issue: 0, "needs-input": 1, advisory: 2, strength: 3 };
 
 // One LLM call ranks the top three issues for this kind of site and says why in plain words. The
@@ -678,7 +679,7 @@ async function rankWithLlm(result: RoomResult, facts: Fact[], siteType: string, 
   const r = await llm.json({
     system:
       "You are the Shield room of a website audit. Rank the security issues by how much they matter to this site's owner and visitors, given the site type. Use only the listed findings. Write each reason in one plain sentence for a non-technical owner, without jargon and without saying the site is vulnerable.",
-    task: `Site type: ${siteType}. Your order is used only between findings of the same severity. Findings (id | severity | title | fix):\n${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n")}
+    task: `Site type (a guess; do not state it as fact): ${siteType}. Your order is used only between findings of the same severity. Findings (id | severity | title | fix):\n${issues.map((f) => `- ${f.id} | ${f.severity} | ${f.title} | fix: ${f.recommendation}`).join("\n")}
 For each pick give "plain": the title said again in everyday words with no abbreviations or header names, and "why": who it affects and what could happen, in one sentence, based only on its row.
 Answer with {"top":[{"findingId":"<id from the list>","plain":"<everyday words>","why":"<one sentence>"}]} with at most 3 items, most important first. Examples show the shape and tone only; take every detail from this site's findings. Example: {"top":[{"findingId":"shield.example_one","plain":"Your contact form can be shown inside other websites","why":"Another site could frame your form and trick visitors into typing into it."}]}`,
     facts: facts.filter((f) => cited.has(f.id)),
@@ -695,9 +696,11 @@ Answer with {"top":[{"findingId":"<id from the list>","plain":"<everyday words>"
     .map((f) => {
       const t = said.get(f.id);
       if (!t) return f;
-      // Each model sentence goes in only when it adds no number, address or agent instruction.
-      const plain = t.plain.trim() && sentenceFits(t.plain, f, facts) ? `In plain words: ${clipSentence(t.plain, 200).replace(/[.!?]?$/, ".")} ` : "";
-      const why = sentenceFits(t.why, f, facts) ? `Why it matters: ${clipSentence(t.why, 240)}` : "";
+      // Each model sentence goes in only when it adds no number, address or agent instruction, and
+      // speaks of logging in only when the finding itself does (the site type is a guess).
+      const fits = (x: string) => sentenceFits(x, f, facts) && (!LOGIN.test(x) || LOGIN.test(`${f.title} ${f.recommendation}`));
+      const plain = t.plain.trim() && fits(t.plain) ? `In plain words: ${clipSentence(t.plain, 200).replace(/[.!?]?$/, ".")} ` : "";
+      const why = fits(t.why) ? `Why it matters: ${clipSentence(t.why, 240)}` : "";
       return plain || why ? { ...f, recommendation: `${f.recommendation} ${plain}${why}`.trim() } : f;
     })
     .sort(byKindAndSeverity(top.map((t) => t.findingId)));

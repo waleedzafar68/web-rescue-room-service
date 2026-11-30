@@ -189,6 +189,13 @@ New facts and findings from the gap round, by room. Each finding is code-determi
 
 Contract change: `TARGETS` in `src/lib/contracts.ts` gained one additive id, `http_version` ("The HTTP version the server speaks"), placed after `compression`. The competition copy needs the same line.
 
+### Ids added after round 2
+
+| Room | New facts | New findings |
+|---|---|---|
+| Speed | `speed.largest_script` (the largest script Google's test found partly unused, 200 KB or more: its size, unused bytes and script-tag position; the file name stays in evidence) | none. A slow text element with nothing blocking the first paint is filed under the target of Google's largest time saving (often `speed.javascript_weight`), not `speed.render_blocking` |
+| Text slop, Design slop, Shield | none | none |
+
 ## Results and scores
 
 ```ts
