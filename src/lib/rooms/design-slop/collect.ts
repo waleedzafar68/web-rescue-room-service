@@ -313,7 +313,8 @@ export function paletteLook(p: { hex: string; share: number; l: number; c: numbe
     if (h >= 20 && h <= 45) return "near-black with one vermilion accent";
   }
   const top = accents[0];
-  if (top && top.h >= 260 && top.h <= 310) return "purple-dominant accent";
+  // From 270: blues such as #4281eb (260) and Tailwind's blue-500 to 700 (260 to 265) are not purple; indigo starts at 277.
+  if (top && top.h >= 270 && top.h <= 310) return "purple-dominant accent";
   return null;
 }
 

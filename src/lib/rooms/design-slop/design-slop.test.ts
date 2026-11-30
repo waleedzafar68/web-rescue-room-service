@@ -1,3 +1,4 @@
+import { oklch } from "culori";
 import jpeg from "jpeg-js";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
@@ -81,6 +82,15 @@ describe("screenshot palette (V17)", () => {
   it("names near-black with one acid-green accent, and nothing on a plain white page", () => {
     expect(paletteLook(screenshotPalette(shot((x) => (x < 8 ? [0xb6, 0xff, 0x3b] : [0x10, 0x10, 0x12])))!)).toBe("near-black with one acid-green accent");
     expect(paletteLook(screenshotPalette(shot(() => [255, 255, 255]))!)).toBeNull();
+  });
+  it("does not call a blue accent such as #4281eb purple, and still names indigo and purple ones", () => {
+    const look = (hex: string) => {
+      const o = oklch(hex)!;
+      return paletteLook([{ hex: "#ffffff", share: 0.9, l: 1, c: 0, h: 0 }, { hex, share: 0.1, l: o.l, c: o.c, h: o.h ?? 0 }]);
+    };
+    expect(look("#4281eb")).toBeNull(); // OKLCH hue 260.2: the live run's blue accent
+    expect(look("#6366f1")).toBe("purple-dominant accent"); // Tailwind indigo-500, hue 277
+    expect(look("#a855f7")).toBe("purple-dominant accent"); // Tailwind purple-500, hue 304
   });
   it("returns null for a non-JPEG data URI", () => {
     expect(screenshotPalette("data:image/webp;base64,AAAA")).toBeNull();
