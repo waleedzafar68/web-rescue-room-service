@@ -6,8 +6,7 @@
 import type { ActionPlan, CompareStreamEvent, Fact, LlmCallOutcome, RoomResult, StreamEvent } from "../contracts";
 import { isVerbatim } from "../llm";
 import { ROLES, type ModelProfile, type Role } from "../models";
-import { ALL_CLEAR } from "../rooms/chair";
-import { PROCESS_WORDS } from "../rooms/chair/plan";
+import { ALL_CLEAR, PROCESS_WORDS } from "../rooms/chair/patterns";
 
 type Ev = CompareStreamEvent;
 type Of<K extends StreamEvent["type"]> = Extract<StreamEvent, { type: K }>;

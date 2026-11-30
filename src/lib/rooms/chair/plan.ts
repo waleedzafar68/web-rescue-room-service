@@ -12,6 +12,9 @@ import { coverageLine, NOW_LIMIT } from "@/lib/deliberation";
 import { clipSentence } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
 import { audienceFor, CHECK_BY_FINDING } from "./audience";
+import { PROCESS_WORDS } from "./patterns";
+
+export { PROCESS_WORDS };
 
 const IMPACT_RANK = { high: 0, medium: 1, low: 2 } as const;
 const EFFORT_RANK = { hours: 0, "half-day": 1, "multi-day": 2 } as const;
@@ -71,8 +74,6 @@ function eligible(f: Finding): boolean {
 }
 
 // Process words the owner has never met (rooms, the critic, rulings): text that uses them falls back to code wording.
-export const PROCESS_WORDS =
-  /\b([Tt]he critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
 const noteOf = (lead: string, text: string) => (PROCESS_WORDS.test(text) ? `${lead}.` : `${lead}: ${text}`);
 const SEEN_BY = ["", "", "Two", "Three", "Four"];
 

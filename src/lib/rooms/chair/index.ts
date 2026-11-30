@@ -10,6 +10,7 @@ import { z } from "zod";
 import { SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib/contracts";
 import { coverageLine, NOW_LIMIT } from "@/lib/deliberation";
 import { clipSentence } from "@/lib/findings";
+import { ALL_CLEAR } from "./patterns";
 import { assemble, blocksListing, codePlanFor, PROCESS_WORDS, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
 
 const OFFERED = 15; // items shown to the model; the rest keep their code bucket and wording
@@ -68,7 +69,7 @@ function evidenceOf(sched: Schedule): string {
 
 const clip = (s: string) => clipSentence(s, MAX_TEXT);
 // A summary sentence claiming nothing was left unchecked: the code line after the summary says what was.
-export const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
+export { ALL_CLEAR };
 
 export const chair: ChairStage = {
   async plan(input, llm) {
