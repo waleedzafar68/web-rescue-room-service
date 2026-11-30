@@ -41,7 +41,7 @@ export type Bucket = 0 | 1 | 2; // now, next, later
 // Keyed on the finding, not its target: only rules on this page that tell search engines to leave it
 // out (noindex, a robots.txt rule that blocks it, a canonical naming another page). canonical_elsewhere
 // is confirmed only when the page is shown to be an inner page pointed at the home page.
-const LISTING_BLOCKERS = new Set(["searchability.noindex", "searchability.robots_blocks_page", "searchability.canonical_elsewhere"]);
+const LISTING_BLOCKERS = new Set(["searchability.noindex", "searchability.robots_blocks_page", "searchability.robots_blocks_page_bing", "searchability.canonical_elsewhere"]);
 export const blocksListing = (s: Scheduled) => s.rank <= 1 && s.f.confidence === "confirmed" && LISTING_BLOCKERS.has(s.f.id);
 
 export interface Scheduled {

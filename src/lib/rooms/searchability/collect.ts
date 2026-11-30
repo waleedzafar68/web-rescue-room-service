@@ -1,13 +1,14 @@
 // Searchability collect step (PLAN step 2): the cheerio checks Lighthouse skips, robots.txt via
-// robots-parser, one capped sitemap read, a bounded HEAD sample of internal links, one child page,
-// the apex/www variant, and the Lighthouse SEO score as one line. Code only, never the LLM.
+// robots-parser, the sitemaps it names (up to the sitemap fetch cap) with a five-page sample, a
+// bounded HEAD sample of internal links, one child page, the apex/www variant, the canonical's
+// target, llms.txt, and the Lighthouse SEO score as one line. Code only, never the LLM.
 // Thresholds and traps: claude-seo quality gates and seo-geo crawler rules (MIT), seo-audit
 // on-page list, competitive-website-audit false-positive traps (see PLAN "Step 2 (SEO)").
 
 import { load, type CheerioAPI } from "cheerio";
 import robotsParser from "robots-parser";
 import { gunzipSync } from "node:zlib";
-import type { Fact, FactSource, FactValue, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
+import type { Fact, FactSource, FactValue, FetchOutcome, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
 import { blankAlt } from "@/lib/collect/alt";
 import { pageH1s } from "@/lib/collect/headline";
 import { sameSite } from "@/lib/guard";
@@ -138,6 +139,91 @@ function jsonLdTypes(node: unknown, out: Set<string>): boolean {
   return typed;
 }
 
+type Node = Record<string, unknown>;
+const isNode = (v: unknown): v is Node => !!v && typeof v === "object" && !Array.isArray(v);
+const one = (v: unknown) => (Array.isArray(v) ? v[0] : v);
+const typesOf = (n: Node) =>
+  (Array.isArray(n["@type"]) ? n["@type"] : [n["@type"]]).filter((t): t is string => typeof t === "string").map((t) => t.replace(/^https?:\/\/schema\.org\//i, "").trim());
+const textOf = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v).trim() : "");
+
+// Top-level JSON-LD entities, as jsonLdTypes walks them: the block, array members and @graph members.
+function jsonLdNodes(node: unknown, out: Node[]): void {
+  if (Array.isArray(node)) return node.forEach((n) => jsonLdNodes(n, out));
+  if (!isNode(node)) return;
+  if (node["@type"]) out.push(node);
+  if (node["@graph"]) jsonLdNodes(node["@graph"], out);
+}
+
+// Every string value in a parsed block, nested ones included.
+function jsonStrings(node: unknown, out: string[], depth = 0): void {
+  if (typeof node === "string") out.push(node);
+  else if (node && typeof node === "object" && depth < 20) for (const v of Object.values(node)) jsonStrings(v, out, depth + 1);
+}
+
+// Template values left in JSON-LD (claude-seo hooks/validate-schema.py placeholder list, MIT). REPLACE_ stays case-sensitive, as there.
+const SCHEMA_PLACEHOLDERS = [/\[(?:business name|city|state|phone|address|url|email)\]|\[(?:your|insert)/i, /\bREPLACE(?:_[A-Z]+)+\b/];
+// Types Google no longer shows a rich result for (claude-seo hooks/validate-schema.py, MIT). FAQPage is left out on purpose.
+const DEPRECATED_SCHEMA = new Set(["HowTo", "SpecialAnnouncement", "CourseInfo", "EstimatedSalary", "LearningVideo", "ClaimReview", "VehicleListing"]);
+// LocalBusiness and the subtypes Google supports (claude-seo skills/seo/references/local-schema-types.md, MIT), lower case.
+// shortcut: a hand list, not the schema.org tree; an unlisted subtype is not judged, which only keeps the checks quiet.
+const LOCAL_TYPES = new Set(
+  ("localbusiness restaurant cafeorcoffeeshop barorpub bakery fastfoodrestaurant icecreamshop foodestablishment medicalclinic hospital dentist " +
+    "physician optician pharmacy medicalbusiness legalservice attorney plumber electrician hvacbusiness roofingcontractor generalcontractor " +
+    "housepainter locksmith movingcompany homeandconstructionbusiness realestateagent autodealer autorepair autopartsstore animalshelter " +
+    "beautysalon hairsalon nailsalon healthandbeautybusiness childcare dayspa drycleaningorlaundry emergencyservice employmentagency " +
+    "entertainmentbusiness financialservice accountingservice professionalservice firestation furniturestore gasstation golfcourse " +
+    "governmentoffice healthclub hotel insuranceagency library lodgingbusiness nightclub petstore policestation postoffice recyclingcenter " +
+    "shoppingcenter skiresort sportsactivitylocation store touristinformationcenter travelagency veterinarycare").split(" "),
+);
+const ORG_TYPES = new Set(["Organization", "Corporation", "NGO", "EducationalOrganization", "GovernmentOrganization", "MedicalOrganization", "NewsMediaOrganization", "OnlineBusiness", "OnlineStore"]);
+const isLocal = (n: Node) => typesOf(n).some((t) => LOCAL_TYPES.has(t.toLowerCase()));
+
+// Properties Google needs for the result of each type checked (claude-seo seo-local and schema_ecommerce_validate.py, MIT).
+// Only Organization, LocalBusiness (and subtypes) and Product nodes are judged.
+function missingProps(n: Node): string[] {
+  const types = typesOf(n);
+  const local = isLocal(n);
+  const org = types.includes("Organization");
+  const product = types.includes("Product");
+  const filled = (k: string) => n[k] != null && n[k] !== "" && !(Array.isArray(n[k]) && !(n[k] as unknown[]).length);
+  const miss: string[] = [];
+  if ((local || org || product) && !filled("name")) miss.push("name");
+  if (org) miss.push(...["url", "logo"].filter((k) => !filled(k)));
+  if (local) {
+    const addr = one(n.address);
+    if (!isNode(addr) || (addr["@type"] && !typesOf(addr).includes("PostalAddress"))) miss.push(addr ? "address as a PostalAddress" : "address");
+    if (!filled("telephone")) miss.push("telephone");
+    const geo = one(n.geo);
+    const places = (v: unknown) => /^\d*/.exec(textOf(v).split(".")[1] ?? "")![0].length;
+    if (isNode(geo) && (places(geo.latitude) < 5 || places(geo.longitude) < 5)) miss.push("geo with 5 decimal places");
+  }
+  if (product) {
+    if (!filled("image")) miss.push("image");
+    if (!filled("offers")) miss.push("offers");
+    // An AggregateOffer (a price range) is left alone: Google's product snippets accept it.
+    const offers = (Array.isArray(n.offers) ? n.offers : [n.offers]).filter((o): o is Node => isNode(o) && !typesOf(o).includes("AggregateOffer"));
+    for (const o of offers) {
+      const spec = one(o.priceSpecification);
+      const price = textOf(o.price ?? (isNode(spec) ? spec.price : undefined));
+      const currency = textOf(o.priceCurrency ?? (isNode(spec) ? spec.priceCurrency : undefined));
+      if (!/^\d+(\.\d+)?$/.test(price) || !(Number(price) > 0)) miss.push("offers price as a number above 0");
+      if (!/^[A-Z]{3}$/.test(currency)) miss.push("offers priceCurrency as a 3-letter code such as GBP");
+      if (!/^https?:\/\/schema\.org\/[A-Za-z]+$/.test(textOf(o.availability))) miss.push("offers availability as a schema.org address");
+    }
+  }
+  return [...new Set(miss)];
+}
+
+// WHATWG encoding labels for one encoding, so "utf8" and "UTF-8" agree.
+const CHARSET_ALIAS: Record<string, string> = { utf8: "utf-8", "unicode-1-1-utf-8": "utf-8", "iso-8859-1": "windows-1252", latin1: "windows-1252", "us-ascii": "windows-1252", ascii: "windows-1252" };
+const charsetIn = (s: string | undefined) => {
+  const v = (s?.match(/charset\s*=\s*['"]?([^;,'"\s]+)/i)?.[1] ?? "").toLowerCase();
+  return v ? CHARSET_ALIAS[v] ?? v : null;
+};
+
+// Google Business Messages chat calls to action (claude-seo scripts/gbp_deprecation_lint.py, MIT).
+const GBP_CHAT = /\bmessage\s+us\s+(?:on|via|through)\s+google\b|\bchat\s+(?:on|via|with)\s+google\s+(?:business|maps)\b|\bgoogle\s+business\s+chat\b|\bgoogle[-\s]?business[-\s]?messages?\b/i;
+
 // Everything readable from the server HTML and the response headers. Pure, so tests feed it HTML.
 export function htmlFacts(html: string, pageUrl: string, headers: Record<string, string>, scripts: string[] = []): Fact[] {
   const $ = load(html);
@@ -182,6 +268,37 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   });
   add("seo.noindex", directiveWords.includes("noindex") || directiveWords.includes("none"), "Page asks search engines not to list it", null, "derived");
   add("seo.nofollow", directiveWords.includes("nofollow") || directiveWords.includes("none"), "Page asks search engines not to follow its links", null, "derived");
+  // Snippet controls: the page stays listed, but no text may be quoted from it.
+  const snippetOff = (s: string) => /(^|[\s,:])nosnippet\b/i.test(s) || /max-snippet\s*:\s*0(?![\d.])/i.test(s);
+  const firstH1 = pageH1s($)[0];
+  const wrapper = [$("main").first(), firstH1 ? $(firstH1).parent() : null].map((x) => x?.closest("[data-nosnippet]").first()).find((x) => x?.length);
+  add(
+    "seo.nosnippet",
+    snippetOff(robotsMeta) || snippetOff(xrtForGoogle) || !!wrapper,
+    "Page forbids search engines to quote its text (nosnippet, max-snippet:0 or data-nosnippet around the main content)",
+    snippetOff(robotsMeta) ? `<meta name="robots" content="${robotsMeta}">` : snippetOff(xrtForGoogle) ? `X-Robots-Tag: ${xrt}` : wrapper ? `<${wrapper.prop("tagName")?.toLowerCase()} data-nosnippet>` : null,
+    "derived",
+  );
+
+  // A meta refresh that forwards to another address.
+  const refresh = $("meta[http-equiv]").filter((_, el) => ($(el).attr("http-equiv") ?? "").trim().toLowerCase() === "refresh").first();
+  const refreshTo = /url\s*=/i.test(refresh.attr("content") ?? "") ? clean(refresh.attr("content")) : null;
+  add("seo.meta_refresh", refreshTo, "Meta refresh that forwards to another address", refreshTo ? $.html(refresh) : null);
+
+  // Character encoding named by the page and by the server.
+  const charsetTag = $("meta[charset]").first();
+  const ctTag = $("meta[http-equiv]").filter((_, el) => ($(el).attr("http-equiv") ?? "").trim().toLowerCase() === "content-type").first();
+  const metaCharset = charsetTag.length ? charsetIn(`charset=${charsetTag.attr("charset")}`) : charsetIn(ctTag.attr("content"));
+  add("seo.charset_meta", metaCharset, "Character encoding named in the page", charsetTag.length ? $.html(charsetTag) : ctTag.length ? $.html(ctTag) : null);
+  add("seo.charset_header", charsetIn(headers["content-type"]), "Character encoding named in the Content-Type header", headers["content-type"] ? `Content-Type: ${headers["content-type"]}` : null, "headers");
+
+  // Head tags that should appear once (claude-seo page_checks.py duplicate-meta-tags, MIT).
+  const ogCount = (k: string) => $("meta[property], meta[name]").filter((_, el) => ($(el).attr("property") ?? $(el).attr("name") ?? "").trim().toLowerCase() === k).length;
+  const dupes = [
+    ...["description", "robots", "viewport"].map((k) => [`meta ${k}`, metaNamed(k).length] as const),
+    ...["og:title", "og:description", "og:url", "og:image"].map((k) => [k, ogCount(k)] as const),
+  ].filter(([, n]) => n > 1).map(([k, n]) => `${k} x${n}`);
+  add("seo.duplicate_head_tags", dupes, "Head tags that appear more than once", dupes.join(", "));
 
   // Canonical, read only from this page's own HTML (competitive-website-audit trap).
   const canonEls = $("link[rel]").filter((_, el) => ($(el).attr("rel") ?? "").toLowerCase().split(/\s+/).includes("canonical"));
@@ -266,12 +383,16 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   let untyped = 0;
   const blocks = $('script[type="application/ld+json"]').toArray();
   let badSample: string | null = null;
+  const nodes: Node[] = [];
+  const strings: string[] = [];
   for (const el of blocks) {
     const raw = $(el).text().replace(/^\s*(<!--|\/\/\s*<!\[CDATA\[)|(-->|\/\/\s*\]\]>)\s*$/g, "").trim();
     try {
       const parsed: unknown = JSON.parse(raw || "{}");
       if (parsed && typeof parsed === "object" && !Object.keys(parsed).length) continue; // empty {} or [] says nothing and harms nothing
       if (!jsonLdTypes(parsed, types)) untyped++;
+      jsonLdNodes(parsed, nodes);
+      jsonStrings(parsed, strings);
     } catch {
       invalid++;
       badSample ??= raw.slice(0, 200);
@@ -285,6 +406,17 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.jsonld_untyped", untyped, "JSON-LD blocks without a schema.org @type");
   add("seo.jsonld_types", [...types].slice(0, 15), "Structured data types (JSON-LD)");
   add("seo.microdata_types", [...micro].slice(0, 10), "Structured data types (microdata)");
+  const placeholders = [...new Set(strings.filter((s) => SCHEMA_PLACEHOLDERS.some((re) => re.test(s))))].map((s) => s.slice(0, 120));
+  add("seo.jsonld_placeholders", placeholders.slice(0, 5), "Template placeholders left in the structured data", placeholders[0]);
+  const incomplete = nodes.flatMap((n) => {
+    const miss = missingProps(n);
+    return miss.length ? [`${typesOf(n)[0]}: ${miss.join(", ")}`] : [];
+  });
+  add("seo.jsonld_incomplete", incomplete.slice(0, 5), "Structured data entities missing properties Google needs", incomplete[0]);
+  add("seo.jsonld_deprecated_types", [...types].filter((t) => DEPRECATED_SCHEMA.has(t)), "Structured data types Google no longer shows a rich result for");
+  const orgs = nodes.filter((n) => isLocal(n) || typesOf(n).some((t) => ORG_TYPES.has(t)));
+  const sameAs = [...new Set(orgs.flatMap((n) => (Array.isArray(n.sameAs) ? n.sameAs : [n.sameAs]).map(textOf).filter(Boolean)))];
+  add("seo.same_as_count", orgs.length ? sameAs.length : null, "Profile links (sameAs) on the business's structured data", sameAs.slice(0, 3).join(" "));
 
   // Links and their text.
   let internal = 0;
@@ -312,6 +444,34 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   const rootEmpty = $("#root, #__next, #app, #__nuxt, [data-reactroot], app-root").toArray().some((el) => !clean($(el).text()));
   add("seo.app_shell", words < 50 && rootEmpty, "Page is an empty JavaScript app shell before scripts run", null, "derived");
 
+  // Tap-to-call links, and whether the business's structured-data phone and postcode are on the page (claude-seo seo-local, MIT).
+  const tels = $("a[href]").filter((_, el) => /^\s*tel:/i.test($(el).attr("href") ?? ""));
+  add("seo.tel_links", tels.length, "Tap-to-call (tel:) links", tels.length ? $.html(tels.first()).slice(0, 300) : null);
+  const local = nodes.filter(isLocal);
+  const phone = local.map((n) => textOf(one(n.telephone))).find(Boolean) ?? "";
+  // Digits only, compared on the last 8 so "+44 20 7946 0958" matches "020 7946 0958"; a run of joined numbers still contains it.
+  const phoneKey = phone.replace(/\D/g, "").slice(-8);
+  const pageNumbers = [...tels.toArray().map((el) => $(el).attr("href") ?? ""), ...(text.match(/\+?\d[\d\s().\/-]{5,}\d/g) ?? [])].map((s) => s.replace(/\D/g, ""));
+  add("seo.schema_phone_on_page", phoneKey.length >= 7 ? pageNumbers.some((d) => d.includes(phoneKey)) : null, "The structured-data phone number appears on the page", phone, "derived");
+  const postcode = local.map((n) => one(n.address)).map((a) => (isNode(a) ? textOf(a.postalCode) : "")).find(Boolean) ?? "";
+  const squash = (s: string) => s.replace(/\s+/g, "").toLowerCase();
+  add("seo.schema_postcode_on_page", postcode ? squash(text).includes(squash(postcode)) : null, "The structured-data postcode appears on the page", postcode, "derived");
+
+  // Google services shut down in 2024: business.site websites and Business Messages chat (claude-seo gbp_deprecation_lint.py, MIT).
+  const hostOf = (h: string) => {
+    try {
+      return new URL(h, base).hostname;
+    } catch {
+      return "";
+    }
+  };
+  const deadGoogle = [
+    ...$("a[href]").toArray().map((el) => $(el).attr("href") ?? "").filter((h) => /\.business\.site$/i.test(hostOf(h))),
+    ...$("[src], [href]").toArray().map((el) => $(el).attr("src") ?? $(el).attr("href") ?? "").filter((u) => /businessmessages\.google\.com/i.test(u)),
+    ...$("a, button").toArray().map((el) => clean($(el).text())).filter((t) => GBP_CHAT.test(t)),
+  ].map((s) => s.slice(0, 120));
+  add("seo.dead_google_links", [...new Set(deadGoogle)].slice(0, 5), "Links to Google services that shut down in 2024 (business.site, Business Messages)", deadGoogle[0]);
+
   // Counters that read 0 until JavaScript animates them (competitive-website-audit trap).
   const zeros = $("[data-count], [data-target], [data-to], [data-countup], [class*='counter'], [class*='count-up']")
     .toArray()
@@ -328,8 +488,10 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
 
 // RFC 9309 group selection (a named group replaces *, nothing inherits) as robots-parser does it.
 // Bot names from claude-seo seo-geo (MIT); the vendors' crawler pages were not re-checked (PLAN).
-export const AI_TRAINING_BOTS = ["GPTBot", "Google-Extended", "ClaudeBot", "CCBot"];
+// The extra training bots are from geo-seo-claude scripts/fetch_page.py (MIT); the user-triggered agents from claude-seo agentic_check.py.
+export const AI_TRAINING_BOTS = ["GPTBot", "Google-Extended", "ClaudeBot", "CCBot", "Applebot-Extended", "Bytespider", "Amazonbot", "Meta-ExternalAgent", "cohere-ai"];
 export const AI_SEARCH_BOTS = ["OAI-SearchBot", "Claude-SearchBot", "PerplexityBot"];
+export const AI_USER_BOTS = ["ChatGPT-User", "Claude-User", "Perplexity-User"];
 
 export function robotsFacts(text: string, robotsUrl: string, pageUrl: string, ogImage: string | null): Fact[] {
   const r = robotsParser(robotsUrl, text);
@@ -339,15 +501,36 @@ export function robotsFacts(text: string, robotsUrl: string, pageUrl: string, og
   const pageOnHost = `${origin}${page.pathname}${page.search}`;
   const blocked = (url: string, ua: string) => r.isDisallowed(url, ua) === true;
   const ogOnHost = ogImage && new URL(ogImage).origin === origin ? ogImage : null;
+  const lines = text.split(/\r\n|\r|\n/);
   const line = (url: string, ua: string) => {
     const n = r.getMatchingLineNumber(url, ua);
-    return n > 0 ? clean(text.split(/\r\n|\r|\n/)[n - 1]) : null;
+    return n > 0 ? clean(lines[n - 1]) : null;
+  };
+  // Apple's Applebot page: with no Applebot group, Applebot follows the Googlebot group.
+  const group = (ua: string) => new RegExp(`^\\s*user-agent\\s*:\\s*${ua}\\s*(#.*)?$`, "im").test(text);
+  const apple = !group("applebot") && group("googlebot") ? "Googlebot" : "Applebot";
+  // Cloudflare's managed robots.txt (a dashboard setting) sits between its BEGIN and END comments (geo-seo-claude fetch_page.py, MIT).
+  const begin = lines.findIndex((l) => /#\s*BEGIN Cloudflare Managed content/i.test(l));
+  const end = begin < 0 ? -1 : lines.findIndex((l, i) => i > begin && /#\s*END Cloudflare Managed content/i.test(l));
+  const managed = (ua: string) => {
+    const n = r.getMatchingLineNumber(root, ua) - 1;
+    return blocked(root, ua) && n > begin && (end < 0 || n < end);
   };
   return [
     fact("robots.page_blocked", blocked(pageOnHost, "Googlebot"), "derived", "robots.txt blocks Google from this page", blocked(pageOnHost, "Googlebot") ? line(pageOnHost, "Googlebot") : null),
+    fact("robots.page_blocked_bing", blocked(pageOnHost, "Bingbot"), "derived", "robots.txt blocks Bing from this page", blocked(pageOnHost, "Bingbot") ? line(pageOnHost, "Bingbot") : null),
+    fact("robots.page_blocked_apple", blocked(pageOnHost, apple), "derived", "robots.txt blocks Applebot (Siri and Spotlight) from this page", blocked(pageOnHost, apple) ? line(pageOnHost, apple) : null),
     fact("robots.blocks_all", blocked(root, "*"), "derived", "robots.txt blocks every crawler from the whole site"),
     fact("robots.ai_training_blocked", AI_TRAINING_BOTS.filter((b) => blocked(root, b)), "derived", "AI training crawlers blocked"),
     fact("robots.ai_search_blocked", AI_SEARCH_BOTS.filter((b) => blocked(root, b)), "derived", "AI search crawlers blocked", AI_SEARCH_BOTS.map((b) => (blocked(root, b) ? line(root, b) : null)).find(Boolean)),
+    fact("robots.ai_user_blocked", AI_USER_BOTS.filter((b) => blocked(root, b)), "derived", "AI assistants that fetch pages for a person, blocked", AI_USER_BOTS.map((b) => (blocked(root, b) ? line(root, b) : null)).find(Boolean)),
+    fact(
+      "robots.cloudflare_managed",
+      begin < 0 ? null : [...AI_TRAINING_BOTS, ...AI_SEARCH_BOTS].filter(managed),
+      "robots",
+      "AI crawlers blocked by Cloudflare's managed robots.txt section",
+      begin < 0 ? null : clean(lines[begin]),
+    ),
     fact("robots.sitemaps", r.getSitemaps().slice(0, 10), "robots", "Sitemaps listed in robots.txt"),
     fact(
       "robots.og_image_blocked",
@@ -421,7 +604,90 @@ function otherHostVariant(pageUrl: string): string {
   return `${u.protocol}//${host}/`;
 }
 
-async function robotsAndSitemap(ctx: PageContext, ogImage: string | null): Promise<Fact[]> {
+// 401, 403 and 429 say "not for you" (often a bot wall), not "gone": such an address stays unverified.
+const ACCESS_REFUSED = new Set([401, 403, 429]);
+const SITEMAP_SAMPLE = 5;
+
+// HEAD first, like the link sample; an error other than 404 or 410 is asked again with GET, as many servers answer HEAD differently.
+async function probe(ctx: PageContext, url: string): Promise<FetchOutcome> {
+  const head = await ctx.fetcher.get(url, { kind: "page", method: "HEAD" });
+  if (!head.ok || head.res.status < 400 || head.res.status === 404 || head.res.status === 410) return head;
+  return ctx.fetcher.get(url, { kind: "page" });
+}
+
+// Up to five listed pages on this site, checked like the link sample, and listed addresses on another
+// host or on http on an https site (claude-seo seo-sitemap and sitemap_discovery.py, MIT).
+async function sitemapSample(ctx: PageContext, locs: string[], alsoThisPage: string[]): Promise<Fact[]> {
+  const page = new URL(ctx.finalUrl);
+  const mismatched: string[] = [];
+  const own: string[] = [];
+  for (const l of locs) {
+    try {
+      const u = new URL(l);
+      (u.hostname.toLowerCase() !== page.hostname.toLowerCase() || (page.protocol === "https:" && u.protocol === "http:") ? mismatched : own).push(l);
+    } catch {
+      /* not an address: parseSitemap keeps whatever <loc> held */
+    }
+  }
+  const sample = sampleLinks(own, ctx.finalUrl, alsoThisPage).slice(0, SITEMAP_SAMPLE);
+  const results = await Promise.all(sample.map(async (l) => [l, await probe(ctx, l)] as const));
+  const dead: string[] = [];
+  const moved: string[] = [];
+  let unverified = 0;
+  for (const [l, r] of results) {
+    if (!r.ok || ACCESS_REFUSED.has(r.res.status)) unverified++;
+    else if (r.res.status >= 400) dead.push(`${r.res.status} ${l}`);
+    else if (r.res.redirects.length || r.res.status >= 300) moved.push(`${l} redirects to ${r.res.url}`);
+  }
+  return [
+    fact("sitemap.mismatched_locs", mismatched.length, "sitemap", "Sitemap addresses on another host, or on http on an https site", mismatched[0]),
+    fact("sitemap.sampled", sample.length, "linked-page", "Sitemap pages checked (sample)"),
+    fact("sitemap.dead_urls", dead, "linked-page", "Sampled sitemap pages that answer with an error", dead[0]),
+    fact("sitemap.redirected_urls", moved, "linked-page", "Sampled sitemap pages that redirect", moved[0]),
+    fact("sitemap.sample_unverified", unverified, "linked-page", "Sampled sitemap pages that could not be verified"),
+  ];
+}
+
+// The canonical names another address: where it leads (claude-seo page_checks.py canonical probe, MIT).
+async function canonicalTarget(ctx: PageContext, canonical: FactValue | undefined, status: FactValue | undefined): Promise<Fact[]> {
+  if (typeof canonical !== "string" || (status !== "other_page" && status !== "variant")) return [];
+  const r = await probe(ctx, canonical);
+  if (!r.ok || ACCESS_REFUSED.has(r.res.status)) return [];
+  const redirected = r.res.redirects.length > 0 || (r.res.status >= 300 && r.res.status < 400);
+  const backHere = redirected && [ctx.finalUrl, ctx.url].some((u) => selfKey(u) === selfKey(r.res.url));
+  return [
+    fact(
+      "seo.canonical_target",
+      { status: r.res.status, final_url: r.res.url, redirected, back_to_page: backHere },
+      "linked-page",
+      "Where the canonical address leads",
+      `${canonical} answered ${r.res.status}${r.res.url !== canonical ? `, ended at ${r.res.url}` : ""}`,
+    ),
+  ];
+}
+
+// llms.txt, reported only: no search engine is shown to rely on it. Format rules: geo-seo-claude llmstxt_generator.py (MIT).
+async function llmsTxt(ctx: PageContext): Promise<Fact[]> {
+  const r = await ctx.fetcher.get(`${new URL(ctx.finalUrl).origin}/llms.txt`, { kind: "llms_txt" });
+  if (!r.ok) return [fact("seo.llms_txt_status", null, "linked-page", "llms.txt response (HTTP status)", r.detail)];
+  const facts = [fact("seo.llms_txt_status", r.res.status, "linked-page", "llms.txt response (HTTP status)")];
+  if (r.res.status !== 200) return facts;
+  const text = r.res.text();
+  const html = /html/i.test(r.res.headers["content-type"] ?? "") || /<html/i.test(text);
+  facts.push(fact("seo.llms_txt_html", html, "linked-page", "llms.txt answers with a web page"));
+  if (html) return facts;
+  const lines = text.split(/\r\n|\r|\n/);
+  const missing = [
+    !lines.find((l) => l.trim())?.trimStart().startsWith("# ") && "a '# ' title on the first line",
+    !lines.some((l) => l.startsWith("> ")) && "a '> ' summary line",
+    !lines.some((l) => l.startsWith("## ")) && "a '## ' section",
+    !/- \[.+\]\(.+\)/.test(text) && "a '- [name](address)' link",
+  ].filter((x): x is string => !!x);
+  facts.push(fact("seo.llms_txt_missing", missing, "linked-page", "Parts of the llms.txt format that are missing", lines.find((l) => l.trim())));
+  return facts;
+}
+
+async function robotsAndSitemap(ctx: PageContext, ogImage: string | null, alsoThisPage: string[]): Promise<Fact[]> {
   const facts: Fact[] = [];
   const origin = new URL(ctx.finalUrl).origin;
   const robotsUrl = `${origin}/robots.txt`;
@@ -440,54 +706,90 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null): Promi
     }
   }
 
-  const sitemapUrl = listed[0] ?? `${origin}/sitemap.xml`;
-  facts.push(fact("sitemap.url", sitemapUrl, "sitemap", "Sitemap address"), fact("sitemap.source", listed[0] ? "robots.txt" : "default location", "sitemap", "How the sitemap was found"));
-  const sm = await ctx.fetcher.get(sitemapUrl, { kind: "sitemap" });
-  if (!sm.ok) {
-    facts.push(fact("sitemap.fetch_error", sm.error, "sitemap", "Why the sitemap could not be read", sm.detail));
-    return facts;
-  }
-  facts.push(fact("sitemap.status", sm.res.status, "sitemap", "Sitemap response (HTTP status)"));
-  if (sm.res.status !== 200) {
-    facts.push(fact("sitemap.format", "not_found", "sitemap", "Sitemap format"));
-    return facts;
-  }
-  const smText = bodyText(sm.res.body, sm.res.text);
-  // A catch-all route that serves the home page at the default /sitemap.xml means there is no sitemap.
-  if (!listed[0] && looksHtml(smText)) {
-    facts.push(fact("sitemap.format", "not_found", "sitemap", "Sitemap format"));
-    return facts;
-  }
-  let parsed = parseSitemap(smText);
-  let truncated = sm.res.truncated;
-  facts.push(fact("sitemap.format", parsed.format, "sitemap", "Sitemap format"));
-  if (parsed.format === "index") {
-    facts.push(fact("sitemap.child_count", parsed.locs.length, "sitemap", "Sitemaps listed in the sitemap index"));
-    // One child sitemap only, so the per-run cap stays for other rooms.
-    const child = parsed.locs[0] ? await ctx.fetcher.get(parsed.locs[0], { kind: "sitemap" }) : null;
-    if (child?.ok && child.res.status === 200) {
-      parsed = { ...parseSitemap(bodyText(child.res.body, child.res.text)), format: "index" };
-      truncated ||= child.res.truncated;
-      facts.push(fact("sitemap.child_url", child.res.url, "sitemap", "Child sitemap read"));
-    } else {
-      facts.push(fact("sitemap.child_error", child ? (child.ok ? `HTTP ${child.res.status}` : child.error) : "none listed", "sitemap", "Why the child sitemap could not be read"));
-      return facts;
-    }
-  }
-  if (parsed.format === "invalid") return facts;
+  // Every sitemap robots.txt names (else the default address), and the sitemaps an index lists, read in
+  // order until the page is found or the sitemap fetch limit stops it; what was not read leaves absence unknown.
+  let queue = listed.length ? [...listed] : [`${origin}/sitemap.xml`];
+  const queued = new Set(queue);
+  const children = new Set<string>();
+  facts.push(fact("sitemap.url", queue[0], "sitemap", "Sitemap address"), fact("sitemap.source", listed[0] ? "robots.txt" : "default location", "sitemap", "How the sitemap was found"));
+  const locs: string[] = [];
+  const lastmods: string[] = [];
+  let failure: Extract<FetchOutcome, { ok: false }> | null = null;
+  let status: number | null = null;
+  let format: string | null = null;
+  let childCount: number | null = null;
+  let childUrl: string | null = null;
+  let childError: string | null = null;
+  let read = 0;
+  let unread = 0;
+  let truncated = false;
+  let found = false;
   // Host without www, path without trailing slashes, and query; a tracking query on a listed page still counts.
-  const keys = new Set(parsed.locs.map((l) => { try { return selfKey(l); } catch { return l; } }));
   const noQuery = (u: string) => selfKey(u.replace(/[?#].*$/, ""));
-  const inSitemap = [ctx.finalUrl, ctx.url].some((u) => keys.has(selfKey(u)) || keys.has(noQuery(u)));
-  const locations = parsed.locs.filter((l) => LOCATION_PATH.test(l));
-  const latest = parsed.lastmods.filter((d) => !Number.isNaN(Date.parse(d))).sort().at(-1) ?? null;
+  for (let i = 0; i < queue.length && !found; i++) {
+    const isChild = children.has(queue[i]);
+    const sm = await ctx.fetcher.get(queue[i], { kind: "sitemap" });
+    if (!sm.ok) {
+      failure ??= sm;
+      if (isChild) childError ??= sm.error;
+      if (sm.error === "cap_reached") {
+        unread += queue.length - i;
+        break;
+      }
+      unread++;
+      continue;
+    }
+    status ??= sm.res.status;
+    if (sm.res.status !== 200) {
+      if (isChild) childError ??= `HTTP ${sm.res.status}`;
+      continue;
+    }
+    const smText = bodyText(sm.res.body, sm.res.text);
+    // A catch-all route that serves the home page at the default /sitemap.xml means there is no sitemap.
+    if (!listed[0] && looksHtml(smText)) continue;
+    const parsed = parseSitemap(smText);
+    format ??= parsed.format;
+    truncated ||= sm.res.truncated;
+    if (parsed.format === "index") {
+      childCount ??= parsed.locs.length;
+      const next = parsed.locs.filter((u) => !queued.has(u));
+      for (const u of next) {
+        queued.add(u);
+        children.add(u);
+      }
+      queue = [...queue.slice(0, i + 1), ...next, ...queue.slice(i + 1)];
+      continue;
+    }
+    if (parsed.format !== "urlset") continue;
+    read++;
+    if (isChild) childUrl ??= sm.res.url;
+    for (const l of parsed.locs) if (locs.length < MAX_LOCS) locs.push(l);
+    for (const d of parsed.lastmods) if (lastmods.length < MAX_LOCS) lastmods.push(d);
+    truncated ||= parsed.locs.length >= MAX_LOCS;
+    const keys = new Set(parsed.locs.map((l) => { try { return selfKey(l); } catch { return l; } }));
+    found = [ctx.finalUrl, ctx.url].some((u) => keys.has(selfKey(u)) || keys.has(noQuery(u)));
+  }
+  if (status === null) {
+    facts.push(fact("sitemap.fetch_error", failure?.error ?? null, "sitemap", "Why the sitemap could not be read", failure?.detail));
+    return facts;
+  }
+  facts.push(fact("sitemap.status", status, "sitemap", "Sitemap response (HTTP status)"), fact("sitemap.format", format ?? "not_found", "sitemap", "Sitemap format"));
+  if (childCount !== null) facts.push(fact("sitemap.child_count", childCount, "sitemap", "Sitemaps listed in the sitemap index"));
+  if (childUrl) facts.push(fact("sitemap.child_url", childUrl, "sitemap", "Child sitemap read"));
+  if (childError) facts.push(fact("sitemap.child_error", childError, "sitemap", "Why a child sitemap could not be read"));
+  if (unread) facts.push(fact("sitemap.unread", unread, "sitemap", "Sitemaps named that could not be read (fetch limit or error)"));
+  if (!read) return facts;
+  const locations = locs.filter((l) => LOCATION_PATH.test(l));
+  const latest = lastmods.filter((d) => !Number.isNaN(Date.parse(d))).sort().at(-1) ?? null;
   facts.push(
-    fact("sitemap.url_count", parsed.locs.length, "sitemap", "Pages listed in the sitemap read"),
-    fact("sitemap.truncated", truncated || parsed.locs.length >= MAX_LOCS, "sitemap", "Sitemap was cut at the size cap"),
-    // An index child may hold only posts, so absence there is unknown, not false.
-    fact("sitemap.includes_page", inSitemap ? true : parsed.format === "urlset" ? false : null, "derived", "Audited page is listed in the sitemap"),
+    fact("sitemap.url_count", locs.length, "sitemap", "Pages listed in the sitemaps read"),
+    fact("sitemap.sitemaps_read", read, "sitemap", "Sitemaps read"),
+    fact("sitemap.truncated", truncated, "sitemap", "Sitemap was cut at the size cap"),
+    // A sitemap the limit or an error kept from being read, or one cut at the size cap, may list the page.
+    fact("sitemap.includes_page", found ? true : unread || truncated ? null : false, "derived", "Audited page is listed in the sitemap"),
     fact("sitemap.latest_lastmod", latest, "sitemap", "Most recent lastmod date in the sitemap"),
     fact("sitemap.location_urls", locations.length, "sitemap", "Location or service-area pages in the sitemap", locations.slice(0, 3).join(" ")),
+    ...(await sitemapSample(ctx, locs, alsoThisPage)),
   );
   return facts;
 }
@@ -598,11 +900,20 @@ export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   const canonical = val("seo.canonical");
   const ogUrl = abs((val("seo.open_graph") as { url?: string | null } | undefined)?.url ?? undefined, ctx.finalUrl);
   const alsoThisPage = [ctx.url, ...(typeof canonical === "string" && canonical !== "invalid" ? [canonical] : []), ...(ogUrl ? [ogUrl] : [])];
-  const [site, links, variant, psi] = await Promise.all([robotsAndSitemap(ctx, ogImage), linkSample(ctx, alsoThisPage), hostVariant(ctx), ctx.psi]);
+  const [site, links, variant, canon, llms, psi] = await Promise.all([
+    robotsAndSitemap(ctx, ogImage, alsoThisPage),
+    linkSample(ctx, alsoThisPage),
+    hostVariant(ctx),
+    canonicalTarget(ctx, canonical, val("seo.canonical_status")),
+    llmsTxt(ctx),
+    ctx.psi,
+  ]);
   if (ctx.htmlTruncated) html.push(fact("seo.html_truncated", true, "html", "The page HTML was cut at 3 MB before parsing"));
+  // Googlebot reads the first 2 MB of an HTML file, measured before compression (claude-seo page_checks.py, MIT); measured as Speed does.
+  html.push(fact("seo.html_bytes", Buffer.byteLength(ctx.html), "html", "Size of the page HTML before compression (bytes)"));
   // The largest image Google's browser showed is missing from the HTML, and a line reads as an empty list.
   const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
   const emptyLine = imageInHtml === false ? emptyStateIn(ctx.html) : null;
   html.push(fact("seo.partial_html", imageInHtml === null ? null : !imageInHtml && emptyLine !== null, "derived", "The server HTML is filled in by scripts after it loads", emptyLine));
-  return [...html, ...site, ...links, ...variant, ...psiFacts(psi, html)];
+  return [...html, ...site, ...links, ...variant, ...canon, ...llms, ...psiFacts(psi, html)];
 }

@@ -33,6 +33,9 @@ const LEARN = {
   js: `${GOOGLE}/crawling-indexing/javascript/javascript-seo-basics`,
   images: `${GOOGLE}/appearance/google-images`,
   links: `${GOOGLE}/crawling-indexing/links-crawlable`,
+  robotsMeta: `${GOOGLE}/crawling-indexing/robots-meta-tag`,
+  redirects: `${GOOGLE}/crawling-indexing/301-redirects`,
+  googlebot: `${GOOGLE}/crawling-indexing/googlebot`,
   og: "https://ogp.me/",
 };
 
@@ -48,6 +51,14 @@ const SUGGESTED_SCHEMA: Partial<Record<SiteTypeGuess["type"], string>> = {
 };
 
 const THIN_WORDS = 200; // app's own floor for server-rendered text on a page
+
+// Names in a title, cut to fit its length: "GPTBot, CCBot and 4 more".
+function fitNames(xs: string[], room = 45): string {
+  let out = xs[0] ?? "";
+  let i = 1;
+  for (; i < xs.length && out.length + xs[i].length + 2 <= room; i++) out += `, ${xs[i]}`;
+  return i < xs.length ? `${out} and ${xs.length - i} more` : out;
+}
 
 type Draft = Omit<Finding, "id" | "room" | "kind" | "status" | "confidence" | "effort" | "impact" | "action"> &
   Partial<Pick<Finding, "kind" | "status" | "confidence" | "effort" | "impact" | "action">> & { slug: string };
@@ -128,9 +139,48 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         factIds: ids("robots.status"), learnMoreUrl: LEARN.robots,
       }));
     }
+    const bing = v("robots.page_blocked_bing") === true;
+    const apple = v("robots.page_blocked_apple") === true;
+    if (bing) {
+      findings.push(finding({
+        slug: "robots_blocks_page_bing", severity: "high", target: "robots_txt", impact: "high",
+        title: "robots.txt stops Bing from reading this page",
+        recommendation: "Change the Disallow rule in robots.txt that matches this page so Bingbot may crawl it; until then the page cannot appear in Bing.",
+        factIds: ids("robots.page_blocked_bing", "robots.status"), evidence: [ev("robots.page_blocked_bing") ?? ""], learnMoreUrl: LEARN.robots,
+      }));
+    }
+    if (apple) {
+      findings.push(finding({
+        slug: "robots_blocks_page_apple", severity: "medium", target: "robots_txt", impact: "medium",
+        title: "robots.txt stops Applebot, which feeds Siri and Spotlight, from reading this page",
+        recommendation: "Change the Disallow rule in robots.txt that matches this page so Applebot may crawl it. To keep Apple from training AI on your pages, block Applebot-Extended instead.",
+        factIds: ids("robots.page_blocked_apple", "robots.status"), evidence: [ev("robots.page_blocked_apple") ?? ""], learnMoreUrl: LEARN.robots,
+      }));
+    }
     const blocked = v("seo.noindex") === true || v("robots.page_blocked") === true || robots5xx;
-    line("Search engines may list this page (no noindex, not blocked by robots.txt)", 20, blocked ? 0 : 1, ids("seo.noindex", "robots.page_blocked", "robots.status"));
-    if (!blocked) {
+    line(
+      "Search engines may list this page (no noindex, not blocked by robots.txt)",
+      20,
+      blocked ? 0 : bing || apple ? 0.5 : 1,
+      ids("seo.noindex", "robots.page_blocked", "robots.status", ...(bing || apple ? ["robots.page_blocked_bing", "robots.page_blocked_apple"] : [])),
+    );
+    if (v("seo.nofollow") === true) {
+      findings.push(finding({
+        slug: "nofollow", severity: "medium", target: "robots_meta", action: "remove", impact: "medium",
+        title: "The page tells search engines not to follow its links",
+        recommendation: "Remove 'nofollow' (or 'none') from the robots meta tag or X-Robots-Tag header, so search engines follow this page's links to your other pages.",
+        factIds: ids("seo.nofollow", "seo.robots_meta", "seo.x_robots_tag"), evidence: [ev("seo.robots_meta") ?? "", ev("seo.x_robots_tag") ?? ""], learnMoreUrl: LEARN.robotsMeta,
+      }));
+    }
+    if (v("seo.nosnippet") === true) {
+      findings.push(finding({
+        slug: "nosnippet", severity: "medium", target: "robots_meta", action: "remove", impact: "medium",
+        title: "Search results and AI answers are not allowed to quote this page",
+        recommendation: "Remove nosnippet or max-snippet:0 (or the data-nosnippet around the main content) unless you want no text shown: the page stays listed, but search results and AI answers cannot quote it.",
+        factIds: ids("seo.nosnippet"), evidence: [ev("seo.nosnippet") ?? ""], learnMoreUrl: LEARN.robotsMeta,
+      }));
+    }
+    if (!blocked && !bing && !apple) {
       findings.push(finding({
         slug: "indexable", kind: "strength", severity: "info", target: "robots_meta", action: "keep", impact: "high",
         title: "Search engines are allowed to list this page",
@@ -173,7 +223,16 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const title = str("seo.title");
     const len = num("seo.title_length");
     const clientTitle = list("seo.client_rendered_tags").includes("title");
-    if (!title && !clientTitle) {
+    // A builder's default title is as good as none (geo-seo-claude agents/geo-technical.md, MIT).
+    const generic = /^(home|untitled)$/i.test(title);
+    if (generic) {
+      findings.push(finding({
+        slug: "title_generic", severity: "high", target: "title_tag", impact: "high",
+        title: `The page title is just "${title}", so search results show that instead of your name`,
+        recommendation: "Replace it with a title of 30 to 60 characters that names what the page offers and the business.",
+        factIds: ids("seo.title"), evidence: [title], learnMoreUrl: LEARN.title,
+      }));
+    } else if (!title && !clientTitle) {
       findings.push(finding({
         slug: "title_missing", severity: "high", target: "title_tag", action: "add", impact: "high",
         title: "The page has no title for search results",
@@ -197,7 +256,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       }));
     }
     const ok = title && len >= 30 && len <= 60;
-    line("Title present, 30 to 60 characters", 10, clientTitle ? null : !title ? 0 : ok && num("seo.title_count") <= 1 ? 1 : 0.5, ids("seo.title", "seo.title_length", "seo.title_count"));
+    line("Title present, 30 to 60 characters", 10, clientTitle ? null : !title || generic ? 0 : ok && num("seo.title_count") <= 1 ? 1 : 0.5, ids("seo.title", "seo.title_length", "seo.title_count"));
   }
 
   // 4. Meta description: present, 120-160 characters, not opening with the title.
@@ -258,6 +317,20 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       findings.push(finding({ slug: "canonical_variant", severity: "low", target: "canonical", impact: "low",
         title: "The canonical points to another form of this address (www, http or a slash)",
         recommendation: `Make the canonical match the address visitors land on, or redirect that address to ${canon}.`, factIds: fIds, evidence: evid, learnMoreUrl: LEARN.canonical }));
+    }
+    // Where the canonical address leads, fetched once when it names another address.
+    const target = (v("seo.canonical_target") ?? null) as { status: number; final_url: string; redirected: boolean; back_to_page: boolean } | null;
+    if (target && (target.status >= 400 || target.redirected)) {
+      const dead = target.status >= 400;
+      const loop = !dead && target.back_to_page;
+      findings.push(finding({ slug: "canonical_target", severity: dead || loop ? "high" : "medium", target: "canonical", impact: "high",
+        title: dead ? `The address in the canonical tag answers with an error (HTTP ${target.status})`
+          : loop ? "The address in the canonical tag redirects back to this page"
+          : "The address in the canonical tag redirects to another address",
+        recommendation: dead ? "Point the canonical tag at a page that works, normally this page's own address; as it stands search engines are sent to a page that fails."
+          : loop ? "The page names that address as the main one, and that address sends visitors back here, so search engines get two opposite signals. Make the canonical tag name this page's own address."
+          : `Point the canonical tag straight at the final address (${target.final_url}), not at one that redirects.`,
+        factIds: ids("seo.canonical_target", "seo.canonical"), evidence: [ev("seo.canonical_target") ?? ""], learnMoreUrl: LEARN.canonical }));
     }
     line("Canonical tag points to this page", 8, !status ? null : status === "self" ? 1 : status === "missing" || status === "variant" ? 0.5 : 0, fIds);
   }
@@ -375,12 +448,47 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       findings.push(finding({ slug: "structured_data_invalid", severity: invalid ? "medium" : "low", target: "structured_data",
         title: invalid ? `${invalid} structured data block${invalid > 1 ? "s do" : " does"} not parse, so search engines ignore it` : `${untyped} structured data block${untyped > 1 ? "s have" : " has"} no @type`,
         recommendation: "Fix the JSON-LD so it parses and names a schema.org @type; test it with Google's Rich Results Test.", factIds: fIds, evidence: [ev("seo.jsonld_invalid") ?? ""], learnMoreUrl: LEARN.structured }));
-    } else {
+    }
+    const placeholders = list("seo.jsonld_placeholders");
+    const incomplete = list("seo.jsonld_incomplete");
+    if (placeholders.length) {
+      findings.push(finding({ slug: "schema_placeholders", severity: "high", target: "structured_data", impact: "high",
+        title: `The structured data still holds template text such as "${placeholders[0].slice(0, 30)}"`,
+        recommendation: "Replace the template values with your real business name, address, phone and web address; search engines can show these values exactly as written.",
+        factIds: ids("seo.jsonld_placeholders"), evidence: placeholders.slice(0, 3), learnMoreUrl: LEARN.structured }));
+    }
+    if (incomplete.length) {
+      findings.push(finding({ slug: "structured_data_incomplete", severity: "low", target: "structured_data", action: "add",
+        title: "The structured data is missing details Google needs to show it",
+        recommendation: `Add the missing properties: ${incomplete.slice(0, 3).join("; ")}. Then test the page with Google's Rich Results Test.`,
+        factIds: ids("seo.jsonld_incomplete"), evidence: incomplete.slice(0, 3), learnMoreUrl: LEARN.structured }));
+    }
+    if (!none && !invalid && !untyped && !placeholders.length && !incomplete.length) {
       findings.push(finding({ slug: "structured_data_present", kind: "strength", severity: "info", target: "structured_data", action: "keep", impact: "medium",
         title: `Structured data found: ${types.slice(0, 4).join(", ")}`,
         recommendation: "Keep the structured data and update it when the business details change.", factIds: fIds }));
     }
-    line("Structured data parses and names a type", 8, none ? 0 : invalid || untyped ? 0.5 : 1, fIds);
+    const short = placeholders.length > 0 || incomplete.length > 0;
+    line("Structured data parses, names a type and has the details Google needs", 8, none ? 0 : invalid || untyped || short ? 0.5 : 1, [...fIds, ...(short ? ids("seo.jsonld_placeholders", "seo.jsonld_incomplete") : [])]);
+    const retired = list("seo.jsonld_deprecated_types");
+    if (retired.length) {
+      findings.push(finding({ slug: "deprecated_schema", kind: "advisory", severity: "info", target: "structured_data", action: "keep", impact: "low",
+        title: `Google no longer shows a special result for ${retired.join(", ")}`,
+        recommendation: "This structured data does no harm, but it will not earn a rich result in Google any more, so there is no need to pay for more of it.",
+        factIds: ids("seo.jsonld_deprecated_types") }));
+    }
+    // Profile links on the business's own entity (geo-seo-claude geo-schema, MIT): counted, never fetched.
+    const sameAs = v("seo.same_as_count");
+    if (sameAs === 0) {
+      findings.push(finding({ slug: "same_as_missing", severity: "low", target: "structured_data", action: "add", impact: "medium",
+        title: "The business's structured data links to none of its profiles elsewhere (sameAs)",
+        recommendation: "Add sameAs links to the business's Google Business Profile, Facebook, LinkedIn and Yelp pages, so search engines and AI assistants tie this site to the profiles they already know.",
+        factIds: ids("seo.same_as_count"), learnMoreUrl: LEARN.structured }));
+    } else if (typeof sameAs === "number" && sameAs >= 3) {
+      findings.push(finding({ slug: "same_as_present", kind: "strength", severity: "info", target: "structured_data", action: "keep", impact: "medium",
+        title: `The business's structured data links to ${sameAs} of its profiles elsewhere`,
+        recommendation: "Keep the sameAs links current when a profile address changes.", factIds: ids("seo.same_as_count"), evidence: [ev("seo.same_as_count") ?? ""] }));
+    }
   }
 
   // 10. Social preview: og:title, og:description, og:image, twitter:card; share image not blocked.
@@ -440,20 +548,63 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         recommendation: "Add /robots.txt that allows crawling and lists your sitemap with a Sitemap: line.", factIds: ids("robots.status", "robots.found"), learnMoreUrl: LEARN.robots }));
     }
     line("robots.txt present", 5, measured ? (found ? 1 : 0.5) : null, ids("robots.status", "robots.found", "robots.fetch_error"));
+    if (found && has("robots.sitemaps") && !list("robots.sitemaps").length) {
+      findings.push(finding({ slug: "robots_no_sitemap_line", kind: "advisory", severity: "low", target: "robots_txt", action: "add", impact: "low",
+        title: "robots.txt does not say where the sitemap is",
+        recommendation: `Add a line such as "Sitemap: ${str("sitemap.url") || "https://your-site/sitemap.xml"}" to robots.txt, so Bing and AI crawlers find the sitemap too.`,
+        factIds: ids("robots.sitemaps", "robots.found"), learnMoreUrl: LEARN.sitemap }));
+    }
+    // Rules inside Cloudflare's managed robots.txt section come from a dashboard setting the owner may never have seen.
+    const cf = list("robots.cloudflare_managed");
+    const fromCloudflare = (bots: string[]) => {
+      const mine = bots.filter((b) => cf.includes(b));
+      return mine.length ? ` The block on ${mine.join(", ")} comes from Cloudflare's managed robots.txt, a Cloudflare dashboard setting, not a file you wrote: change it in your Cloudflare dashboard.` : "";
+    };
     const search = list("robots.ai_search_blocked");
     if (search.length) {
       findings.push(finding({ slug: "ai_search_blocked", severity: "medium", target: "robots_txt", impact: "medium",
         title: `robots.txt blocks AI search assistants (${search.join(", ")})`,
-        recommendation: "Allow AI search crawlers such as OAI-SearchBot and Claude-SearchBot so assistants can cite the site; training crawlers can stay blocked separately.",
-        factIds: ids("robots.ai_search_blocked"), evidence: [ev("robots.ai_search_blocked") ?? ""] }));
+        recommendation: `Allow AI search crawlers such as OAI-SearchBot and Claude-SearchBot so assistants can cite the site; training crawlers can stay blocked separately.${fromCloudflare(search)}`,
+        factIds: ids("robots.ai_search_blocked", ...(fromCloudflare(search) ? ["robots.cloudflare_managed"] : [])),
+        evidence: [ev("robots.ai_search_blocked") ?? "", fromCloudflare(search) ? ev("robots.cloudflare_managed") ?? "" : ""] }));
     }
     line("AI search assistants may read the site", 4, measured ? (search.length ? 0 : 1) : null, ids("robots.ai_search_blocked", "robots.status"));
     if (found) {
       const training = list("robots.ai_training_blocked");
       findings.push(finding({ slug: "ai_training", kind: "advisory", severity: "info", target: "robots_txt", action: "keep", impact: "low",
-        title: training.length ? `AI training crawlers are blocked (${training.join(", ")})` : "AI training crawlers may read the site",
-        recommendation: "Whether AI companies may train on your pages is a business choice; it does not affect search.",
-        factIds: ids("robots.ai_training_blocked") }));
+        title: training.length ? `AI training crawlers are blocked (${fitNames(training)})` : "AI training crawlers may read the site",
+        recommendation: `Whether AI companies may train on your pages is a business choice; it does not affect search.${fromCloudflare(training)}`,
+        factIds: ids("robots.ai_training_blocked", ...(fromCloudflare(training) ? ["robots.cloudflare_managed"] : [])),
+        evidence: fromCloudflare(training) ? [ev("robots.cloudflare_managed") ?? ""] : undefined }));
+      const users = list("robots.ai_user_blocked");
+      if (users.length) {
+        findings.push(finding({ slug: "ai_user_agents", kind: "advisory", severity: "info", target: "robots_txt", action: "keep", impact: "low",
+          title: `AI assistants cannot open pages for a user (${users.join(", ")})`,
+          recommendation: "When a customer asks ChatGPT, Claude or Perplexity to look at your site, these agents fetch the page for them; blocking them is a business choice. Some of them do not follow robots.txt, so keep private pages behind a login.",
+          factIds: ids("robots.ai_user_blocked"), evidence: [ev("robots.ai_user_blocked") ?? ""] }));
+      }
+    }
+  }
+
+  // Unscored: llms.txt, reported only (claude-seo: no engine is shown to rely on it).
+  {
+    const status = v("seo.llms_txt_status");
+    const missing = list("seo.llms_txt_missing");
+    if (status === 404 || status === 410) {
+      findings.push(finding({ slug: "llms_txt", kind: "advisory", severity: "info", target: "llms_txt", action: "keep", impact: "low",
+        title: "No llms.txt file (optional: no search engine is shown to rely on it)",
+        recommendation: "Nothing to fix. Some AI tools read /llms.txt as a short guide to a site; add one only if you want to, with a # title, a > summary and ## sections of - [name](address) links.",
+        factIds: ids("seo.llms_txt_status") }));
+    } else if (v("seo.llms_txt_html") === true) {
+      findings.push(finding({ slug: "llms_txt", kind: "advisory", severity: "info", target: "llms_txt", action: "change", impact: "low",
+        title: "/llms.txt returns a web page, not a text file",
+        recommendation: "If you meant to publish llms.txt, serve it as plain text; if not, make /llms.txt answer 404 so tools do not read a web page as your guide.",
+        factIds: ids("seo.llms_txt_status", "seo.llms_txt_html") }));
+    } else if (missing.length) {
+      findings.push(finding({ slug: "llms_txt", kind: "advisory", severity: "low", target: "llms_txt", action: "change", impact: "low",
+        title: `llms.txt is missing ${missing.length} part${missing.length > 1 ? "s" : ""} of the usual format`,
+        recommendation: `Add ${missing.join(", ")}.`,
+        factIds: ids("seo.llms_txt_status", "seo.llms_txt_missing"), evidence: [ev("seo.llms_txt_missing") ?? ""] }));
     }
   }
 
@@ -462,17 +613,17 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const format = str("sitemap.format");
     const count = num("sitemap.url_count");
     const fIds = ids("sitemap.format", "sitemap.status", "sitemap.url_count", "sitemap.url", "sitemap.includes_page", "sitemap.child_error");
-    // robots.txt names several sitemaps and the one read is empty: the others may hold the pages.
-    const named = list("robots.sitemaps");
-    const firstOfMany = named.length > 1 && has("sitemap.url_count") && count === 0;
+    // The sitemaps read are empty, but the fetch limit or an error kept others from being read: those may hold the pages.
+    const unread = num("sitemap.unread");
+    const emptySoFar = unread > 0 && has("sitemap.url_count") && count === 0;
     if (format === "not_found") {
       findings.push(finding({ slug: "sitemap_missing", severity: "low", target: "sitemap", action: "add",
         title: "No XML sitemap found",
         recommendation: "Publish /sitemap.xml listing every page you want found, and name it in robots.txt.", factIds: fIds, learnMoreUrl: LEARN.sitemap }));
-    } else if (firstOfMany) {
+    } else if (emptySoFar) {
       findings.push(finding({ slug: "sitemap_invalid", severity: "low", target: "sitemap", confidence: "likely",
-        title: `The first of ${named.length} sitemaps named in robots.txt lists no pages; the others were not read`,
-        recommendation: "Open the other sitemaps named in robots.txt: if they list your pages, take the empty one out of robots.txt; if none does, regenerate the sitemap.", factIds: [...fIds, ...ids("robots.sitemaps")], evidence: [str("sitemap.url")], learnMoreUrl: LEARN.sitemap }));
+        title: `The sitemaps read list no pages; ${unread} more could not be read`,
+        recommendation: "Open the sitemaps named in robots.txt: if one lists your pages, take the empty ones out of robots.txt; if none does, regenerate the sitemap.", factIds: [...fIds, ...ids("robots.sitemaps", "sitemap.unread")], evidence: [str("sitemap.url")], learnMoreUrl: LEARN.sitemap }));
     } else if (format === "invalid" || (has("sitemap.url_count") && count === 0)) {
       findings.push(finding({ slug: "sitemap_invalid", severity: "medium", target: "sitemap",
         title: format === "invalid" ? "The sitemap is not a valid XML sitemap" : "The sitemap lists no pages",
@@ -482,16 +633,40 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: "The sitemap does not list this page",
         recommendation: "Add this page's address to the sitemap.", factIds: fIds, learnMoreUrl: LEARN.sitemap }));
     }
-    const fraction = !format || (format === "index" && !has("sitemap.url_count")) || firstOfMany ? null
+    const fraction = !format || (format === "index" && !has("sitemap.url_count")) || emptySoFar ? null
       : format === "not_found" || format === "invalid" || count === 0 ? 0
       : v("sitemap.includes_page") === false ? 0.6 : 1;
     line("XML sitemap found and lists pages", 6, fraction, fIds);
+    const read = num("sitemap.sitemaps_read");
     if (fraction === 1) {
       findings.push(finding({ slug: "sitemap_present", kind: "strength", severity: "info", target: "sitemap", action: "keep", impact: "medium",
         title: format === "index"
-          ? `The sitemap index lists ${num("sitemap.child_count")} sitemaps (${count}${v("sitemap.truncated") ? "+" : ""} pages in the first one read)`
-          : `XML sitemap lists ${count}${v("sitemap.truncated") ? "+" : ""} page${count === 1 ? "" : "s"}`,
+          ? `The sitemap index lists ${num("sitemap.child_count")} sitemaps (${count}${v("sitemap.truncated") ? "+" : ""} pages in the ${read > 1 ? `${read} read` : "first one read"})`
+          : `XML sitemap${read > 1 ? "s list" : " lists"} ${count}${v("sitemap.truncated") ? "+" : ""} page${count === 1 ? "" : "s"}`,
         recommendation: "Keep the sitemap updated automatically when pages change.", factIds: [...fIds, ...ids("sitemap.child_count")] }));
+    }
+    // A sample of the listed pages (claude-seo seo-sitemap, MIT): unscored, each a fault in the sitemap itself.
+    const checked = num("sitemap.sampled") - num("sitemap.sample_unverified");
+    const dead = list("sitemap.dead_urls");
+    const moved = list("sitemap.redirected_urls");
+    const mismatched = num("sitemap.mismatched_locs");
+    if (dead.length) {
+      findings.push(finding({ slug: "sitemap_dead_urls", severity: "high", target: "sitemap", impact: "high",
+        title: `${dead.length} of ${checked} sampled sitemap pages answer with an error`,
+        recommendation: "Take pages that no longer exist out of the sitemap, or bring them back; a sitemap full of dead addresses makes search engines trust it less.",
+        factIds: ids("sitemap.dead_urls", "sitemap.sampled"), evidence: dead.slice(0, 3), learnMoreUrl: LEARN.sitemap }));
+    }
+    if (moved.length) {
+      findings.push(finding({ slug: "sitemap_redirects", severity: "medium", target: "sitemap", impact: "medium",
+        title: `${moved.length} of ${checked} sampled sitemap pages redirect to another address`,
+        recommendation: "List each page's final address in the sitemap, not one that redirects.",
+        factIds: ids("sitemap.redirected_urls", "sitemap.sampled"), evidence: moved.slice(0, 3), learnMoreUrl: LEARN.sitemap }));
+    }
+    if (mismatched) {
+      findings.push(finding({ slug: "sitemap_mismatched_urls", severity: "low", target: "sitemap", impact: "low",
+        title: `${mismatched} sitemap address${mismatched > 1 ? "es are" : " is"} on another host or on http://`,
+        recommendation: "List only this site's own addresses, on https:// and on the same host the site uses (with or without www).",
+        factIds: ids("sitemap.mismatched_locs"), evidence: [ev("sitemap.mismatched_locs") ?? ""], learnMoreUrl: LEARN.sitemap }));
     }
   }
 
@@ -534,6 +709,14 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     }
     const fraction = hv?.outcome === "duplicate" ? 0 : hv?.outcome === "redirects" || hv?.outcome === "no_answer" ? (chain.length > 2 ? 0.5 : 1) : chain.length > 2 ? 0.5 : null;
     line("One main address (www or not) and a short redirect chain", 4, fraction, ids("seo.host_variant", "seo.redirect_chain"));
+    const refresh = str("seo.meta_refresh");
+    if (refresh) {
+      const to = refresh.match(/url\s*=\s*['"]?([^'";]+)/i)?.[1]?.trim() || "the new address";
+      findings.push(finding({ slug: "meta_refresh", severity: "medium", target: "meta_refresh", impact: "medium",
+        title: "The page forwards visitors with a meta refresh, not a real redirect",
+        recommendation: `Replace the meta refresh to ${to} with a permanent (301) redirect on the server, so search engines move the listing to the new address.`,
+        factIds: ids("seo.meta_refresh"), evidence: [ev("seo.meta_refresh") ?? refresh], learnMoreUrl: LEARN.redirects }));
+    }
   }
 
   // 17. One inner page: its own title and canonical (competitive-website-audit).
@@ -581,6 +764,67 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     }
   }
 
+  // Unscored: the HTML file itself and dead Google links (claude-seo page_checks.py and gbp_deprecation_lint.py, MIT).
+  {
+    const meta = str("seo.charset_meta");
+    const header = str("seo.charset_header");
+    if (has("seo.charset_meta") && !meta && !header) {
+      findings.push(finding({ slug: "charset", severity: "medium", target: "html_document", action: "add", impact: "medium",
+        title: "The page does not say which character encoding it uses",
+        recommendation: "Add <meta charset=\"utf-8\"> as the first tag in the head and send charset=utf-8 in the Content-Type header, so accented letters and quote marks do not turn into garbled symbols in search results.",
+        factIds: ids("seo.charset_meta", "seo.charset_header") }));
+    } else if (meta && header && meta !== header) {
+      findings.push(finding({ slug: "charset", severity: "medium", target: "html_document", impact: "medium",
+        title: "The page and the server name different character encodings",
+        recommendation: "Make the page's meta charset and the server's Content-Type charset name the same encoding, normally utf-8.",
+        factIds: ids("seo.charset_meta", "seo.charset_header"), evidence: [ev("seo.charset_meta") ?? "", ev("seo.charset_header") ?? ""] }));
+    }
+    const dupes = list("seo.duplicate_head_tags");
+    if (dupes.length) {
+      findings.push(finding({ slug: "duplicate_head_tags", severity: "low", target: "html_document", action: "remove", impact: "low",
+        title: `The page repeats head tags (${fitNames(dupes)})`,
+        recommendation: "Keep one of each and remove the copies. Two plugins writing the same tags (a theme and an SEO plugin) is the usual cause, and search engines and social apps pick one unpredictably.",
+        factIds: ids("seo.duplicate_head_tags"), evidence: [ev("seo.duplicate_head_tags") ?? ""] }));
+    }
+    const bytes = num("seo.html_bytes");
+    if (bytes > 2_000_000 || v("seo.html_truncated") === true) {
+      findings.push(finding({ slug: "html_over_2mb", severity: "high", target: "html_document", impact: "high", effort: "half-day",
+        title: v("seo.html_truncated") === true ? "The page's HTML is over 3 MB; Google reads only the first 2 MB" : `The page's HTML is ${(bytes / 1_000_000).toFixed(1)} MB; Google reads only the first 2 MB`,
+        recommendation: "Bring the HTML under 2 MB: move images embedded as text (base64) and large inline scripts or data into separate files, so Google reads the whole page.",
+        factIds: ids("seo.html_bytes", "seo.html_truncated"), learnMoreUrl: LEARN.googlebot }));
+    }
+    const deadGoogle = list("seo.dead_google_links");
+    if (deadGoogle.length) {
+      findings.push(finding({ slug: "dead_google_links", severity: "medium", target: "contact_details", impact: "medium",
+        title: "The page links to Google services that shut down in 2024",
+        recommendation: "Google closed business.site websites (they redirected only until June 2024) and Business Messages chat (July 2024). Point those links at this site, and offer a phone number or contact form in place of the chat.",
+        factIds: ids("seo.dead_google_links"), evidence: deadGoogle.slice(0, 3) }));
+    }
+  }
+
+  // Unscored: tap-to-call and the business's phone and postcode on the page, for local services only (claude-seo seo-local, MIT).
+  if (input.siteType?.type === "local-services") {
+    if (has("seo.tel_links") && num("seo.tel_links") === 0) {
+      findings.push(finding({ slug: "tel_link_missing", severity: "low", target: "contact_details", action: "add", impact: "medium",
+        title: "No tap-to-call link, so phone visitors cannot call with one tap",
+        recommendation: "Make the phone number a link that starts with tel: followed by the number in international form, so a tap on a phone starts the call.",
+        factIds: ids("seo.tel_links") }));
+    }
+    // No LocalBusiness structured data: these facts are null and nothing is raised.
+    if (v("seo.schema_phone_on_page") === false) {
+      findings.push(finding({ slug: "schema_phone_not_on_page", severity: "medium", target: "contact_details", impact: "medium",
+        title: "The phone number in the structured data does not appear on the page",
+        recommendation: `Show the same number as the structured data (${ev("seo.schema_phone_on_page")}) on the page and in its tap-to-call link, or correct the structured data; when they differ, search engines trust neither.`,
+        factIds: ids("seo.schema_phone_on_page", "seo.tel_links"), evidence: [ev("seo.schema_phone_on_page") ?? ""] }));
+    }
+    if (v("seo.schema_postcode_on_page") === false) {
+      findings.push(finding({ slug: "schema_postcode_not_on_page", severity: "low", target: "contact_details", action: "add", impact: "low",
+        title: "The postcode in the structured data does not appear on the page",
+        recommendation: `Show the business address with the same postcode as the structured data (${ev("seo.schema_postcode_on_page")}) on the page, for example in the footer.`,
+        factIds: ids("seo.schema_postcode_on_page"), evidence: [ev("seo.schema_postcode_on_page") ?? ""] }));
+    }
+  }
+
   // Unscored: location pages (Searchability's side of the text-slop location_pages conflict).
   {
     // Only for local services: on other sites "/location" paths are usually docs or store pages (MDN's Window/location).
@@ -602,6 +846,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const gaps = [
       has("robots.fetch_error") && `robots.txt (${str("robots.fetch_error")})`,
       has("sitemap.fetch_error") && `the sitemap (${str("sitemap.fetch_error")})`,
+      !has("sitemap.fetch_error") && num("sitemap.unread") > 0 && `${num("sitemap.unread")} of the sitemaps named (fetch limit or error)`,
       v("seo.links_cap_reached") === true && "part of the link sample (fetch limit reached)",
       v("seo.html_truncated") === true && "the end of the page (cut at 3 MB)",
     ].filter((x): x is string => !!x);
@@ -609,7 +854,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       findings.push(finding({ slug: "coverage", kind: "advisory", severity: "info", status: "not-measured", target: "audit_coverage", action: "keep", impact: "low",
         title: `Could not check ${gaps.join(", ")}`,
         recommendation: "Re-run the audit later; these checks were left out of the score rather than counted as passes.",
-        factIds: ids("robots.fetch_error", "sitemap.fetch_error", "seo.links_cap_reached", "seo.html_truncated") }));
+        factIds: ids("robots.fetch_error", "sitemap.fetch_error", "sitemap.unread", "seo.links_cap_reached", "seo.html_truncated") }));
     }
   }
 

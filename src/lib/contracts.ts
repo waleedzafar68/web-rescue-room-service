@@ -130,6 +130,7 @@ export const TARGETS = {
   llms_txt: "The llms.txt file",
   analytics_tag: "Analytics and measurement tags",
   location_pages: "Location or service landing pages, including near-duplicate ones",
+  html_document: "The HTML file itself: its size, declared character encoding and repeated head tags",
   // Speed
   third_party_scripts: "Third-party scripts: ads, widgets, chat, trackers",
   render_blocking: "Scripts and stylesheets that block the first paint",

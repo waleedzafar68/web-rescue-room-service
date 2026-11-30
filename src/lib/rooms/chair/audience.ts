@@ -55,6 +55,7 @@ const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
     check: 'Right-click a picture, choose "Inspect" and look for alt=: if it is missing, or empty on a picture that shows something, the fix failed.',
   },
   robots_meta: { what: "the page appearing in search at all" },
+  html_document: { who: "search engines", what: "reading the whole page as written" },
   structured_data: { check: "Paste the page address into Google's Rich Results Test: if it reports errors or no items, the fix failed." },
   social_preview: { who: "people who share or see your link in chats and social apps", what: "a clear preview card", check: "Paste the link into a chat app or a social post draft: if no image and title appear, the fix failed." },
   internal_links: { who: "visitors and search engines", what: "reaching the pages you link to" },

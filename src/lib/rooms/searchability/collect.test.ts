@@ -163,6 +163,23 @@ Sitemap: https://dental.example/sitemap_index.xml`;
     expect(f["robots.og_image_blocked"].value).toBe(true);
   });
 
+  it("tests Bingbot and Applebot on the page, and lets Applebot follow the Googlebot group when it has none", () => {
+    const at = (text: string) => factMap(robotsFacts(text, "https://dental.example/robots.txt", URL_, null));
+    const own = at("User-agent: Bingbot\nDisallow: /\n\nUser-agent: Applebot\nDisallow: /\n\nUser-agent: *\nAllow: /");
+    expect([own["robots.page_blocked"].value, own["robots.page_blocked_bing"].value, own["robots.page_blocked_apple"].value]).toEqual([false, true, true]);
+    expect(own["robots.page_blocked_bing"].evidence).toBe("Disallow: /");
+    const viaGoogle = at("User-agent: Googlebot\nAllow: /\n\nUser-agent: *\nDisallow: /");
+    expect([viaGoogle["robots.page_blocked_bing"].value, viaGoogle["robots.page_blocked_apple"].value]).toEqual([true, false]);
+  });
+
+  it("lists the wider AI training set, the user-triggered agents, and the Cloudflare-managed blocks", () => {
+    const f = factMap(robotsFacts("# BEGIN Cloudflare Managed content\nUser-agent: Amazonbot\nDisallow: /\n# END Cloudflare Managed Content\nUser-agent: Claude-User\nDisallow: /\nUser-agent: Meta-ExternalAgent\nDisallow: /", "https://dental.example/robots.txt", URL_, null));
+    expect(f["robots.ai_training_blocked"].value).toEqual(["Amazonbot", "Meta-ExternalAgent"]);
+    expect(f["robots.ai_user_blocked"].value).toEqual(["Claude-User"]);
+    expect(f["robots.cloudflare_managed"]).toMatchObject({ value: ["Amazonbot"], evidence: "# BEGIN Cloudflare Managed content" });
+    expect(factMap(robotsFacts("User-agent: *\nAllow: /", "https://dental.example/robots.txt", URL_, null))["robots.cloudflare_managed"].value).toBeNull();
+  });
+
   it("reports a page blocked for Google and ignores off-host share images", () => {
     const f = factMap(robotsFacts("User-agent: *\nDisallow: /", "https://dental.example/robots.txt", URL_, "https://cdn.example/card.jpg"));
     expect(f["robots.page_blocked"].value).toBe(true);
@@ -273,6 +290,27 @@ describe("collectSearchability", () => {
       ).then((f) => factMap(f)["sitemap.includes_page"].value);
     expect(await listed("https://www.dental.example/prices?from=ad", "https://dental.example/prices")).toBe(true);
     expect(await listed("https://dental.example/prices?id=5", "https://dental.example/prices?id=2")).toBe(false);
+  });
+
+  it("reads an index's sitemaps until the page is found, and calls it unlisted only when every one was read", async () => {
+    const index = "<sitemapindex><sitemap><loc>https://dental.example/posts.xml</loc></sitemap><sitemap><loc>https://dental.example/pages.xml</loc></sitemap></sitemapindex>";
+    const at = async (loc: string) =>
+      factMap(
+        await collectSearchability(
+          fakePageContext({
+            url: URL_,
+            html,
+            files: {
+              "https://dental.example/sitemap.xml": { body: index },
+              "https://dental.example/posts.xml": { body: "<urlset><url><loc>https://dental.example/blog/1</loc></url></urlset>" },
+              "https://dental.example/pages.xml": { body: `<urlset><url><loc>${loc}</loc></url></urlset>` },
+            },
+          }),
+        ),
+      );
+    const found = await at("https://dental.example/");
+    expect([found["sitemap.includes_page"].value, found["sitemap.sitemaps_read"].value, found["sitemap.url_count"].value]).toEqual([true, 2, 2]);
+    expect((await at("https://dental.example/about"))["sitemap.includes_page"].value).toBe(false);
   });
 
   it("treats a home page served at the default /sitemap.xml as no sitemap", async () => {
