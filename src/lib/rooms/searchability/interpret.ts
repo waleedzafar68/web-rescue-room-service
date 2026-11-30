@@ -139,8 +139,10 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         factIds: ids("robots.status"), learnMoreUrl: LEARN.robots,
       }));
     }
-    const bing = v("robots.page_blocked_bing") === true;
-    const apple = v("robots.page_blocked_apple") === true;
+    // A rule that already blocks Google is one fix: Bing and Apple are raised only when Google may crawl.
+    const googleOk = v("robots.page_blocked") !== true;
+    const bing = googleOk && v("robots.page_blocked_bing") === true;
+    const apple = googleOk && v("robots.page_blocked_apple") === true;
     if (bing) {
       findings.push(finding({
         slug: "robots_blocks_page_bing", severity: "high", target: "robots_txt", impact: "high",
@@ -164,7 +166,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       blocked ? 0 : bing || apple ? 0.5 : 1,
       ids("seo.noindex", "robots.page_blocked", "robots.status", ...(bing || apple ? ["robots.page_blocked_bing", "robots.page_blocked_apple"] : [])),
     );
-    if (v("seo.nofollow") === true) {
+    // "noindex, nofollow" or "none" is one tag: the noindex finding covers it.
+    if (v("seo.nofollow") === true && v("seo.noindex") !== true) {
       findings.push(finding({
         slug: "nofollow", severity: "medium", target: "robots_meta", action: "remove", impact: "medium",
         title: "The page tells search engines not to follow its links",
@@ -320,7 +323,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     }
     // Where the canonical address leads, fetched once when it names another address.
     const target = (v("seo.canonical_target") ?? null) as { status: number; final_url: string; redirected: boolean; back_to_page: boolean } | null;
-    if (target && (target.status >= 400 || target.redirected)) {
+    // A variant (http, www, a slash) that redirects back here is the usual case, and canonical_variant already says it.
+    if (target && (target.status >= 400 || target.redirected) && !(status === "variant" && target.status < 400 && target.back_to_page)) {
       const dead = target.status >= 400;
       const loop = !dead && target.back_to_page;
       findings.push(finding({ slug: "canonical_target", severity: dead || loop ? "high" : "medium", target: "canonical", impact: "high",
@@ -459,7 +463,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     }
     if (incomplete.length) {
       findings.push(finding({ slug: "structured_data_incomplete", severity: "low", target: "structured_data", action: "add",
-        title: "The structured data is missing details Google needs to show it",
+        title: "The structured data is missing details Google recommends",
         recommendation: `Add the missing properties: ${incomplete.slice(0, 3).join("; ")}. Then test the page with Google's Rich Results Test.`,
         factIds: ids("seo.jsonld_incomplete"), evidence: incomplete.slice(0, 3), learnMoreUrl: LEARN.structured }));
     }
@@ -469,7 +473,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         recommendation: "Keep the structured data and update it when the business details change.", factIds: fIds }));
     }
     const short = placeholders.length > 0 || incomplete.length > 0;
-    line("Structured data parses, names a type and has the details Google needs", 8, none ? 0 : invalid || untyped || short ? 0.5 : 1, [...fIds, ...(short ? ids("seo.jsonld_placeholders", "seo.jsonld_incomplete") : [])]);
+    line("Structured data parses, names a type and has the details Google recommends", 8, none ? 0 : invalid || untyped || short ? 0.5 : 1, [...fIds, ...(short ? ids("seo.jsonld_placeholders", "seo.jsonld_incomplete") : [])]);
     const retired = list("seo.jsonld_deprecated_types");
     if (retired.length) {
       findings.push(finding({ slug: "deprecated_schema", kind: "advisory", severity: "info", target: "structured_data", action: "keep", impact: "low",
@@ -548,7 +552,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         recommendation: "Add /robots.txt that allows crawling and lists your sitemap with a Sitemap: line.", factIds: ids("robots.status", "robots.found"), learnMoreUrl: LEARN.robots }));
     }
     line("robots.txt present", 5, measured ? (found ? 1 : 0.5) : null, ids("robots.status", "robots.found", "robots.fetch_error"));
-    if (found && has("robots.sitemaps") && !list("robots.sitemaps").length) {
+    // With no sitemap at all, sitemap_missing already says to publish one and name it in robots.txt.
+    if (found && has("robots.sitemaps") && !list("robots.sitemaps").length && str("sitemap.format") !== "not_found") {
       findings.push(finding({ slug: "robots_no_sitemap_line", kind: "advisory", severity: "low", target: "robots_txt", action: "add", impact: "low",
         title: "robots.txt does not say where the sitemap is",
         recommendation: `Add a line such as "Sitemap: ${str("sitemap.url") || "https://your-site/sitemap.xml"}" to robots.txt, so Bing and AI crawlers find the sitemap too.`,
@@ -603,7 +608,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     } else if (missing.length) {
       findings.push(finding({ slug: "llms_txt", kind: "advisory", severity: "low", target: "llms_txt", action: "change", impact: "low",
         title: `llms.txt is missing ${missing.length} part${missing.length > 1 ? "s" : ""} of the usual format`,
-        recommendation: `Add ${missing.join(", ")}.`,
+        recommendation: `Add ${missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${missing.at(-1)}` : missing[0]}.`,
         factIds: ids("seo.llms_txt_status", "seo.llms_txt_missing"), evidence: [ev("seo.llms_txt_missing") ?? ""] }));
     }
   }

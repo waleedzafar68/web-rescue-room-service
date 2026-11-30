@@ -117,4 +117,13 @@ describe("site fetcher passive policy", () => {
     await fetcher.get("/.well-known/security.txt", { kind: "security_txt" });
     expect(await fetcher.get("/llms.txt", { kind: "security_txt" })).toMatchObject({ ok: false, error: "cap_reached" });
   });
+
+  it("gives pages room for every room's samples: 40 per run", async () => {
+    const locs = Array.from({ length: 45 }, (_, i) => `${PAGE}p${i}`);
+    const { fetcher } = setup({ [`${PAGE}sitemap.xml`]: `<urlset>${locs.map((l) => `<url><loc>${l}</loc></url>`).join("")}</urlset>` });
+    await fetcher.get("/sitemap.xml", { kind: "sitemap" });
+    const out = await Promise.all(locs.slice(0, 41).map((l) => fetcher.get(l, { kind: "page", method: "HEAD" })));
+    expect(out.slice(0, 40).every((r) => r.ok)).toBe(true);
+    expect(out[40]).toMatchObject({ ok: false, error: "cap_reached" });
+  });
 });

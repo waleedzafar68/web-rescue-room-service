@@ -161,7 +161,8 @@ function jsonStrings(node: unknown, out: string[], depth = 0): void {
 }
 
 // Template values left in JSON-LD (claude-seo hooks/validate-schema.py placeholder list, MIT). REPLACE_ stays case-sensitive, as there.
-const SCHEMA_PLACEHOLDERS = [/\[(?:business name|city|state|phone|address|url|email)\]|\[(?:your|insert)/i, /\bREPLACE(?:_[A-Z]+)+\b/];
+// A bracketed "[Your ...]" must close and not open a markdown link, so "[Your first visit](/visit)" and "[yourself]" pass.
+const SCHEMA_PLACEHOLDERS = [/\[(?:business name|city|state|phone|address|url|email)\]|\[(?:your|insert)\b[^\]]{0,40}\](?!\()/i, /\bREPLACE(?:_[A-Z]+)+\b/];
 // Types Google no longer shows a rich result for (claude-seo hooks/validate-schema.py, MIT). FAQPage is left out on purpose.
 const DEPRECATED_SCHEMA = new Set(["HowTo", "SpecialAnnouncement", "CourseInfo", "EstimatedSalary", "LearningVideo", "ClaimReview", "VehicleListing"]);
 // LocalBusiness and the subtypes Google supports (claude-seo skills/seo/references/local-schema-types.md, MIT), lower case.
@@ -178,7 +179,7 @@ const LOCAL_TYPES = new Set(
 const ORG_TYPES = new Set(["Organization", "Corporation", "NGO", "EducationalOrganization", "GovernmentOrganization", "MedicalOrganization", "NewsMediaOrganization", "OnlineBusiness", "OnlineStore"]);
 const isLocal = (n: Node) => typesOf(n).some((t) => LOCAL_TYPES.has(t.toLowerCase()));
 
-// Properties Google needs for the result of each type checked (claude-seo seo-local and schema_ecommerce_validate.py, MIT).
+// Properties Google requires or recommends for the result of each type checked (claude-seo seo-local and schema_ecommerce_validate.py, MIT).
 // Only Organization, LocalBusiness (and subtypes) and Product nodes are judged.
 function missingProps(n: Node): string[] {
   const types = typesOf(n);
@@ -296,7 +297,8 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   const ogCount = (k: string) => $("meta[property], meta[name]").filter((_, el) => ($(el).attr("property") ?? $(el).attr("name") ?? "").trim().toLowerCase() === k).length;
   const dupes = [
     ...["description", "robots", "viewport"].map((k) => [`meta ${k}`, metaNamed(k).length] as const),
-    ...["og:title", "og:description", "og:url", "og:image"].map((k) => [k, ogCount(k)] as const),
+    // og:image is left out: Open Graph allows several images.
+    ...["og:title", "og:description", "og:url"].map((k) => [k, ogCount(k)] as const),
   ].filter(([, n]) => n > 1).map(([k, n]) => `${k} x${n}`);
   add("seo.duplicate_head_tags", dupes, "Head tags that appear more than once", dupes.join(", "));
 
@@ -412,7 +414,7 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
     const miss = missingProps(n);
     return miss.length ? [`${typesOf(n)[0]}: ${miss.join(", ")}`] : [];
   });
-  add("seo.jsonld_incomplete", incomplete.slice(0, 5), "Structured data entities missing properties Google needs", incomplete[0]);
+  add("seo.jsonld_incomplete", incomplete.slice(0, 5), "Structured data entities missing properties Google recommends", incomplete[0]);
   add("seo.jsonld_deprecated_types", [...types].filter((t) => DEPRECATED_SCHEMA.has(t)), "Structured data types Google no longer shows a rich result for");
   const orgs = nodes.filter((n) => isLocal(n) || typesOf(n).some((t) => ORG_TYPES.has(t)));
   const sameAs = [...new Set(orgs.flatMap((n) => (Array.isArray(n.sameAs) ? n.sameAs : [n.sameAs]).map(textOf).filter(Boolean)))];
@@ -449,13 +451,14 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   add("seo.tel_links", tels.length, "Tap-to-call (tel:) links", tels.length ? $.html(tels.first()).slice(0, 300) : null);
   const local = nodes.filter(isLocal);
   const phone = local.map((n) => textOf(one(n.telephone))).find(Boolean) ?? "";
-  // Digits only, compared on the last 8 so "+44 20 7946 0958" matches "020 7946 0958"; a run of joined numbers still contains it.
+  // Digits only, compared on the last 8 so "+44 20 7946 0958" matches "020 7946 0958" with any separator (an en dash included): all non-digits are dropped from the page text too.
   const phoneKey = phone.replace(/\D/g, "").slice(-8);
-  const pageNumbers = [...tels.toArray().map((el) => $(el).attr("href") ?? ""), ...(text.match(/\+?\d[\d\s().\/-]{5,}\d/g) ?? [])].map((s) => s.replace(/\D/g, ""));
-  add("seo.schema_phone_on_page", phoneKey.length >= 7 ? pageNumbers.some((d) => d.includes(phoneKey)) : null, "The structured-data phone number appears on the page", phone, "derived");
+  const pageDigits = [...tels.toArray().map((el) => $(el).attr("href") ?? ""), text].map((s) => s.replace(/\D/g, ""));
+  add("seo.schema_phone_on_page", phoneKey.length >= 7 ? pageDigits.some((d) => d.includes(phoneKey)) : null, "The structured-data phone number appears on the page", phone, "derived");
   const postcode = local.map((n) => one(n.address)).map((a) => (isNode(a) ? textOf(a.postalCode) : "")).find(Boolean) ?? "";
   const squash = (s: string) => s.replace(/\s+/g, "").toLowerCase();
-  add("seo.schema_postcode_on_page", postcode ? squash(text).includes(squash(postcode)) : null, "The structured-data postcode appears on the page", postcode, "derived");
+  // A US ZIP+4 (90210-1234) also counts as shown by its five-digit ZIP.
+  add("seo.schema_postcode_on_page", postcode ? [postcode, postcode.replace(/^(\d{5})-\d{4}$/, "$1")].some((p) => squash(text).includes(squash(p))) : null, "The structured-data postcode appears on the page", postcode, "derived");
 
   // Google services shut down in 2024: business.site websites and Business Messages chat (claude-seo gbp_deprecation_lint.py, MIT).
   const hostOf = (h: string) => {
@@ -604,8 +607,10 @@ function otherHostVariant(pageUrl: string): string {
   return `${u.protocol}//${host}/`;
 }
 
-// 401, 403 and 429 say "not for you" (often a bot wall), not "gone": such an address stays unverified.
+// 401, 403 and 429 say "not for you" (often a bot wall), and a 5xx is often passing (rate limits after the
+// audit's burst, maintenance): not "gone", so such an address stays unverified, as in the link sample.
 const ACCESS_REFUSED = new Set([401, 403, 429]);
+const notAnAnswer = (status: number) => ACCESS_REFUSED.has(status) || status >= 500;
 const SITEMAP_SAMPLE = 5;
 
 // HEAD first, like the link sample; an error other than 404 or 410 is asked again with GET, as many servers answer HEAD differently.
@@ -635,7 +640,7 @@ async function sitemapSample(ctx: PageContext, locs: string[], alsoThisPage: str
   const moved: string[] = [];
   let unverified = 0;
   for (const [l, r] of results) {
-    if (!r.ok || ACCESS_REFUSED.has(r.res.status)) unverified++;
+    if (!r.ok || notAnAnswer(r.res.status)) unverified++;
     else if (r.res.status >= 400) dead.push(`${r.res.status} ${l}`);
     else if (r.res.redirects.length || r.res.status >= 300) moved.push(`${l} redirects to ${r.res.url}`);
   }
@@ -652,7 +657,7 @@ async function sitemapSample(ctx: PageContext, locs: string[], alsoThisPage: str
 async function canonicalTarget(ctx: PageContext, canonical: FactValue | undefined, status: FactValue | undefined): Promise<Fact[]> {
   if (typeof canonical !== "string" || (status !== "other_page" && status !== "variant")) return [];
   const r = await probe(ctx, canonical);
-  if (!r.ok || ACCESS_REFUSED.has(r.res.status)) return [];
+  if (!r.ok || notAnAnswer(r.res.status)) return [];
   const redirected = r.res.redirects.length > 0 || (r.res.status >= 300 && r.res.status < 400);
   const backHere = redirected && [ctx.finalUrl, ctx.url].some((u) => selfKey(u) === selfKey(r.res.url));
   return [
@@ -678,10 +683,10 @@ async function llmsTxt(ctx: PageContext): Promise<Fact[]> {
   if (html) return facts;
   const lines = text.split(/\r\n|\r|\n/);
   const missing = [
-    !lines.find((l) => l.trim())?.trimStart().startsWith("# ") && "a '# ' title on the first line",
-    !lines.some((l) => l.startsWith("> ")) && "a '> ' summary line",
-    !lines.some((l) => l.startsWith("## ")) && "a '## ' section",
-    !/- \[.+\]\(.+\)/.test(text) && "a '- [name](address)' link",
+    !lines.find((l) => l.trim())?.trimStart().startsWith("# ") && "a title on the first line starting with #",
+    !lines.some((l) => l.startsWith("> ")) && "a one-line summary starting with >",
+    !lines.some((l) => l.startsWith("## ")) && "at least one section heading starting with ##",
+    !/- \[.+\]\(.+\)/.test(text) && "a list of links to your main pages, each written as - [name](address)",
   ].filter((x): x is string => !!x);
   facts.push(fact("seo.llms_txt_missing", missing, "linked-page", "Parts of the llms.txt format that are missing", lines.find((l) => l.trim())));
   return facts;
@@ -748,7 +753,8 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null, alsoTh
     // A catch-all route that serves the home page at the default /sitemap.xml means there is no sitemap.
     if (!listed[0] && looksHtml(smText)) continue;
     const parsed = parseSitemap(smText);
-    format ??= parsed.format;
+    // The first sitemap that parses sets the format: an RSS feed named first does not hide a valid sitemap after it.
+    if (!format || format === "invalid") format = parsed.format;
     truncated ||= sm.res.truncated;
     if (parsed.format === "index") {
       childCount ??= parsed.locs.length;
@@ -760,7 +766,10 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null, alsoTh
       queue = [...queue.slice(0, i + 1), ...next, ...queue.slice(i + 1)];
       continue;
     }
-    if (parsed.format !== "urlset") continue;
+    if (parsed.format !== "urlset") {
+      unread++; // not parsed (RSS, text or a broken file), so it may still list the page
+      continue;
+    }
     read++;
     if (isChild) childUrl ??= sm.res.url;
     for (const l of parsed.locs) if (locs.length < MAX_LOCS) locs.push(l);

@@ -342,6 +342,17 @@ describe("chair: plan rows an owner can act on", () => {
     expect((await chair.plan(input([keep, fix]))).working).not.toContain(keep.title);
   });
 
+  it("gives searchability rows whose target wording does not fit them their own check and lead", async () => {
+    const at = async (slug: string, target: Finding["target"]) =>
+      (await chair.plan(input([finding({ id: `searchability.${slug}`, room: "searchability", target, severity: "medium" })]))).now[0];
+    expect((await at("nosnippet", "robots_meta")).why).not.toMatch(/in search at all/);
+    expect((await at("nosnippet", "robots_meta")).checkIt).toMatch(/nosnippet/);
+    expect((await at("nofollow", "robots_meta")).checkIt).toMatch(/nofollow/);
+    expect((await at("dead_google_links", "contact_details")).checkIt).toMatch(/business\.site/);
+    expect((await at("schema_placeholders", "structured_data")).checkIt).not.toMatch(/Rich Results Test/);
+    expect((await at("same_as_missing", "structured_data")).checkIt).toMatch(/sameAs/);
+  });
+
   it("gives the app's own checks an owner check, shows a minor row's impact as medium at most, and drops process words", async () => {
     const wordy = finding({ id: "access.wordy_button_names", room: "access", target: "button_names" });
     expect((await chair.plan(input([wordy]))).now[0].checkIt).not.toMatch(/PageSpeed/);

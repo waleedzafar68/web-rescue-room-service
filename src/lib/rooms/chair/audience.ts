@@ -54,7 +54,6 @@ const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
     what: "understanding what the images show",
     check: 'Right-click a picture, choose "Inspect" and look for alt=: if it is missing, or empty on a picture that shows something, the fix failed.',
   },
-  robots_meta: { what: "the page appearing in search at all" },
   html_document: { who: "search engines", what: "reading the whole page as written" },
   structured_data: { check: "Paste the page address into Google's Rich Results Test: if it reports errors or no items, the fix failed." },
   social_preview: { who: "people who share or see your link in chats and social apps", what: "a clear preview card", check: "Paste the link into a chat app or a social post draft: if no image and title appear, the fix failed." },
@@ -103,6 +102,12 @@ export const CHECK_BY_FINDING: Record<string, string> = {
   "access.tabs_as_links": 'Turn on your phone\'s screen reader and move to the tabs: if it says "link" and not "tab", the fix failed.',
   "access.image_link_names": "Read the description of each picture that is a link in your site editor: if it is still a sentence and does not name the page it opens, the fix failed.",
   "coach.gov_feedback": "Scroll to the bottom of the page: if no 'Was this page useful?' question is there, the fix failed.",
+  // Searchability findings whose target's wording does not fit them.
+  "searchability.nosnippet": 'Right-click the page, choose "View page source" and search for "nosnippet" and "max-snippet:0": if either is still there, the fix failed.',
+  "searchability.nofollow": SOURCE("nofollow", "it is still in the robots meta tag"),
+  "searchability.dead_google_links": 'Right-click the page, choose "View page source" and search for "business.site" and "Message us on Google": if either is still there, the fix failed.',
+  "searchability.schema_placeholders": SOURCE("ld+json", "the structured data still holds a template value such as [Business Name] or REPLACE_"),
+  "searchability.same_as_missing": SOURCE("sameAs", "it is not there with the addresses of your profiles"),
 };
 
 const TABLE: Record<Target, Audience> = (() => {

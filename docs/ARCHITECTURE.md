@@ -95,13 +95,13 @@ It fetches only what a browser or crawler visit would: `/robots.txt`, `/sitemap.
 | `kind` | Per run | Body cap | Notes |
 |---|---|---|---|
 | `robots` | 2 | 512 KB | |
-| `sitemap` | 4 | 5 MB | `<loc>` URLs become fetchable |
+| `sitemap` | 6 | 5 MB | `<loc>` URLs become fetchable. Searchability reads up to all of them; Text slop up to two and a child, mostly the same files |
 | `security_txt`, `llms_txt` | 1 each | 32 KB, 256 KB | |
 | `favicon` | 2 | 128 KB | |
 | `stylesheet` | 20 | 1 MB | `url()` and `@import` targets become fetchable |
 | `script` | 20 | 2 MB | |
 | `image` | 10 | 64 KB | Ranged read of the first 64 KB |
-| `page` | 30 | 2 MB | Link sample (use `method: "HEAD"`), sitemap pages, one child page, the canonical's target |
+| `page` | 40 | 2 MB | Searchability: link sample (20, `method: "HEAD"`), one child page, the apex/www variant, five sitemap pages (HEAD, GET again on an error) and the canonical's target; Shield: one page; Text slop: five sitemap pages |
 | `other` | 5 | 1 MB | |
 
 Results are memoised: two rooms asking for the same URL and method cause one request. The run also has a 30 MB total and 4 concurrent requests. Plan for `cap_reached` and report low coverage rather than a clean result (V20).
@@ -208,13 +208,13 @@ Rules and lists ported from claude-seo and geo-seo-claude (both MIT); code only,
 
 | New facts | New findings |
 |---|---|
-| `robots.page_blocked_bing`, `robots.page_blocked_apple` (Applebot follows the Googlebot group when it has none), `robots.ai_user_blocked`, `robots.cloudflare_managed` (AI bots whose blocking rule sits inside Cloudflare's managed section; null without one) | `searchability.robots_blocks_page_bing` (high), `searchability.robots_blocks_page_apple` (medium); either one makes the indexing line 0.5. `searchability.ai_user_agents` (advisory). `ai_search_blocked` and `ai_training` say when the block comes from Cloudflare's dashboard setting. `AI_TRAINING_BOTS` gains Applebot-Extended, Bytespider, Amazonbot, Meta-ExternalAgent and cohere-ai |
-| `seo.nosnippet`, `seo.meta_refresh`, `seo.charset_meta`, `seo.charset_header`, `seo.duplicate_head_tags`, `seo.html_bytes`, `seo.dead_google_links` | `searchability.nofollow`, `searchability.nosnippet`, `searchability.meta_refresh`, `searchability.charset` (medium each), `searchability.duplicate_head_tags` (low), `searchability.html_over_2mb` (high), `searchability.dead_google_links` (medium); all unscored |
+| `robots.page_blocked_bing`, `robots.page_blocked_apple` (Applebot follows the Googlebot group when it has none), `robots.ai_user_blocked`, `robots.cloudflare_managed` (AI bots whose blocking rule sits inside Cloudflare's managed section; null without one) | `searchability.robots_blocks_page_bing` (high), `searchability.robots_blocks_page_apple` (medium), raised only when Googlebot may crawl the page (a Google block is one fix and already critical); either one makes the indexing line 0.5. `searchability.ai_user_agents` (advisory). `ai_search_blocked` and `ai_training` say when the block comes from Cloudflare's dashboard setting. `AI_TRAINING_BOTS` gains Applebot-Extended, Bytespider, Amazonbot, Meta-ExternalAgent and cohere-ai |
+| `seo.nosnippet`, `seo.meta_refresh`, `seo.charset_meta`, `seo.charset_header`, `seo.duplicate_head_tags`, `seo.html_bytes`, `seo.dead_google_links` | `searchability.nofollow` (not with noindex: one tag), `searchability.nosnippet`, `searchability.meta_refresh`, `searchability.charset` (medium each), `searchability.duplicate_head_tags` (low), `searchability.html_over_2mb` (high), `searchability.dead_google_links` (medium); all unscored |
 | (from `seo.title`) | `searchability.title_generic` (high; a title of just "Home" or "Untitled" scores 0 on the title line) |
 | `seo.jsonld_placeholders`, `seo.jsonld_incomplete`, `seo.jsonld_deprecated_types`, `seo.same_as_count` | `searchability.schema_placeholders` (high), `searchability.structured_data_incomplete` (low; LocalBusiness and subtypes, Organization and Product only); either one makes the structured-data line 0.5. `searchability.deprecated_schema` (advisory), `searchability.same_as_missing` (low), `searchability.same_as_present` (strength, 3 or more) |
 | `seo.tel_links`, `seo.schema_phone_on_page`, `seo.schema_postcode_on_page` (null without LocalBusiness structured data) | local services only: `searchability.tel_link_missing` (low), `searchability.schema_phone_not_on_page` (medium), `searchability.schema_postcode_not_on_page` (low) |
-| `sitemap.sitemaps_read`, `sitemap.unread`, `sitemap.mismatched_locs`, `sitemap.sampled`, `sitemap.dead_urls`, `sitemap.redirected_urls`, `sitemap.sample_unverified` | Every `Sitemap:` line and an index's sitemaps are read in order, up to the sitemap fetch cap, until the page is found; `sitemap.includes_page` is false only when all were read whole. Five listed pages are probed like the link sample (401, 403 and 429 stay unverified): `searchability.sitemap_dead_urls` (high), `searchability.sitemap_redirects` (medium), `searchability.sitemap_mismatched_urls` (low). `searchability.robots_no_sitemap_line` (advisory) |
-| `seo.canonical_target` (fetched once when the canonical is `other_page` or `variant`) | `searchability.canonical_target`: an error or a redirect back to this page is high, another redirect medium |
+| `sitemap.sitemaps_read`, `sitemap.unread`, `sitemap.mismatched_locs`, `sitemap.sampled`, `sitemap.dead_urls`, `sitemap.redirected_urls`, `sitemap.sample_unverified` | Every `Sitemap:` line and an index's sitemaps are read in order, up to the sitemap fetch cap, until the page is found; `sitemap.includes_page` is false only when all were read whole. Five listed pages are probed like the link sample (401, 403, 429 and 5xx stay unverified): `searchability.sitemap_dead_urls` (high), `searchability.sitemap_redirects` (medium), `searchability.sitemap_mismatched_urls` (low). `searchability.robots_no_sitemap_line` (advisory) |
+| `seo.canonical_target` (fetched once when the canonical is `other_page` or `variant`) | `searchability.canonical_target`: an error (4xx) or a redirect back to this page is high, another redirect medium. A 5xx, 401, 403 or 429 is not measured; a `variant` canonical that redirects back here is left to `canonical_variant` |
 | `seo.llms_txt_status`, `seo.llms_txt_html`, `seo.llms_txt_missing` | `searchability.llms_txt` (advisory, never scored): not present, a web page, or the format parts it lacks |
 
 Contract change: `TARGETS` in `src/lib/contracts.ts` gained one additive id, `html_document` ("The HTML file itself: its size, declared character encoding and repeated head tags"), placed after `location_pages`. The competition copy needs the same line.

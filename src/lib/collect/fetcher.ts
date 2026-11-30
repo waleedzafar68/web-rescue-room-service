@@ -15,7 +15,7 @@ type FetchImpl = (url: string, opts: SafeFetchOptions) => Promise<SafeResponse>;
 // The caps are the app's own (KAYAK alone links 51 stylesheets).
 const KIND: Record<ResourceKind, { count: number; maxBytes: number; timeoutMs: number; accept: string; rangeRead?: boolean }> = {
   robots: { count: 2, maxBytes: 512_000, timeoutMs: 8_000, accept: "text/plain,*/*;q=0.8" },
-  sitemap: { count: 4, maxBytes: 5_000_000, timeoutMs: 15_000, accept: "application/xml,text/xml,*/*;q=0.8" },
+  sitemap: { count: 6, maxBytes: 5_000_000, timeoutMs: 15_000, accept: "application/xml,text/xml,*/*;q=0.8" },
   security_txt: { count: 1, maxBytes: 32_000, timeoutMs: 8_000, accept: "text/plain,*/*;q=0.8" },
   llms_txt: { count: 1, maxBytes: 256_000, timeoutMs: 8_000, accept: "text/plain,text/markdown,*/*;q=0.8" },
   favicon: { count: 2, maxBytes: 128_000, timeoutMs: 8_000, accept: "image/*,*/*;q=0.8" },
@@ -23,7 +23,9 @@ const KIND: Record<ResourceKind, { count: number; maxBytes: number; timeoutMs: n
   script: { count: 20, maxBytes: 2_000_000, timeoutMs: 10_000, accept: "*/*" },
   image: { count: 10, maxBytes: 65_536, timeoutMs: 8_000, accept: "image/avif,image/webp,image/*,*/*;q=0.8", rangeRead: true },
   page: {
-    count: 30,
+    // Searchability's link sample (20 HEAD), child page, host variant, sitemap sample (5, plus GET retries) and canonical
+    // target, Shield's one page and Text slop's five-page sample run at once; 30 starved whichever room asked last.
+    count: 40,
     maxBytes: 2_000_000,
     timeoutMs: 12_000,
     accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",

@@ -456,6 +456,9 @@ describe("searchability SEO and AI-search additions", () => {
     expect(find(result, "robots_blocks_page_apple")).toMatchObject({ severity: "medium", target: "robots_txt" });
     expect(result.working!.lines.find((l) => l.check.startsWith("Search engines may list"))).toMatchObject({ result: "partial", points: 10 });
     expect(find(result, "indexable")).toBeUndefined();
+    // A rule that blocks every crawler is one fix: only the Google finding.
+    const all = await run(GOOD_HTML, robots("User-agent: *\nDisallow: /"));
+    expect(all.result.findings.filter((f) => f.id.startsWith("searchability.robots_blocks_page")).map((f) => f.id)).toEqual(["searchability.robots_blocks_page"]);
     // With no group of its own, Applebot follows the Googlebot group (Apple's rule).
     const quiet = await run(GOOD_HTML, robots("User-agent: Googlebot\nAllow: /\n\nUser-agent: Bingbot\nAllow: /\n\nUser-agent: *\nDisallow: /"));
     expect(quiet.result.findings.filter((f) => f.id.startsWith("searchability.robots_blocks_page"))).toEqual([]);
@@ -469,6 +472,10 @@ describe("searchability SEO and AI-search additions", () => {
     const ok = judge(doc(ld({ "@type": "Organization", name: "Smile Studio", url: "https://dental.example/", logo: "https://dental.example/logo.png", description: "We replace_filter parts and REPLACE worn crowns" })));
     expect(find(ok, "schema_placeholders")).toBeUndefined();
     expect(find(ok, "structured_data_present")).toBeDefined();
+    // Markdown link text and words that start with "your" are not template slots; "[Your Name]" and "[insert phone]" are.
+    const faq = (text: string) => judge(doc(ld({ "@type": "FAQPage", mainEntity: [{ "@type": "Question", name: "First visit?", acceptedAnswer: { "@type": "Answer", text } }] })));
+    expect(find(faq("See [Your first visit](/first-visit) and treat [yourself]."), "schema_placeholders")).toBeUndefined();
+    expect(find(faq("Ask [Your Name] or [insert phone]."), "schema_placeholders")).toMatchObject({ evidence: ["Ask [Your Name] or [insert phone]."] });
   });
 
   it("names the properties a LocalBusiness, Organization or Product lacks, and judges only those types", () => {
@@ -478,7 +485,7 @@ describe("searchability SEO and AI-search additions", () => {
       { "@type": "Product", name: "Boiler service", image: "https://pipes.example/b.jpg", offers: { "@type": "Offer", price: "£89", priceCurrency: "gbp", availability: "InStock" } },
       { "@type": "WebSite", name: "Pipe Pros" },
     ] })));
-    expect(find(r, "structured_data_incomplete")).toMatchObject({ severity: "low", target: "structured_data", evidence: [
+    expect(find(r, "structured_data_incomplete")).toMatchObject({ severity: "low", target: "structured_data", title: "The structured data is missing details Google recommends", evidence: [
       "Plumber: address as a PostalAddress, telephone, geo with 5 decimal places",
       "Organization: logo",
       "Product: offers price as a number above 0, offers priceCurrency as a 3-letter code such as GBP, offers availability as a schema.org address",
@@ -499,6 +506,10 @@ describe("searchability SEO and AI-search additions", () => {
     // The same number in national form, and the postcode without its space, count as shown.
     const shown = judge(doc(biz, '<h1>Smile Studio</h1><a href="tel:01134960000">0113 496 0000</a><p>1 Park Row, Leeds LS15AB</p>'), UTF8, LOCAL);
     expect(shown.findings.filter((f) => f.target === "contact_details")).toEqual([]);
+    // An en dash inside the number, and a US ZIP+4 in the schema with the five-digit ZIP on the page, count as shown.
+    const us = ld({ "@type": "Dentist", name: "Smile Studio", telephone: "+44 20 7946 0958", address: { "@type": "PostalAddress", postalCode: "90210-1234" } });
+    const dashed = judge(doc(us, '<h1>Smile Studio</h1><a href="tel:+442079460958">Call</a><p>020 7946\u20130958, Beverly Hills CA 90210</p>'), UTF8, LOCAL);
+    expect(dashed.findings.filter((f) => /schema_(phone|postcode)/.test(f.id))).toEqual([]);
     // Other site types, and local pages with no LocalBusiness structured data, raise none of the structured-data checks.
     expect(judge(doc(biz)).findings.filter((f) => f.target === "contact_details")).toEqual([]);
     expect(judge(doc(""), UTF8, LOCAL).findings.filter((f) => /schema_(phone|postcode)/.test(f.id))).toEqual([]);
@@ -537,13 +548,64 @@ describe("searchability SEO and AI-search additions", () => {
     expect(await at(answer(old, 200, "https://dental.example/new-prices", true))).toMatchObject({ severity: "medium", title: "The address in the canonical tag redirects to another address" });
     expect(await at(answer(old, 200, pageUrl, true))).toMatchObject({ severity: "high", title: "The address in the canonical tag redirects back to this page" });
     expect(await at(answer(old, 200))).toBeUndefined();
-    // A bot wall is not an answer: not measured.
+    // A bot wall or a server error is not an answer: not measured.
     expect(await at(answer(old, 403))).toBeUndefined();
+    expect(await at(answer(old, 503))).toBeUndefined();
+  });
+
+  it("leaves an http or www canonical that redirects back here to canonical_variant", async () => {
+    const pageUrl = "https://dental.example/prices/";
+    const canon = "http://dental.example/prices/";
+    const html = GOOD_HTML.replace('<link rel="canonical" href="https://dental.example/">', `<link rel="canonical" href="${canon}">`);
+    const at = async (out: FetchOutcome) => {
+      const ctx = fakePageContext({ url: pageUrl, html, files: GOOD_FILES, psi: samplePsi() });
+      const real = ctx.fetcher.get;
+      ctx.fetcher = { get: (u, o) => (u === canon ? Promise.resolve(out) : real(u, o)) };
+      const r = interpretSearchability({ facts: await collectSearchability(ctx), siteType: OTHER_SITE });
+      return r.findings.filter((f) => f.target === "canonical").map((f) => `${f.id}:${f.severity}`);
+    };
+    expect(await at(answer(canon, 200, pageUrl, true))).toEqual(["searchability.canonical_variant:low"]);
+    // A variant that is dead is still raised.
+    expect(await at(answer(canon, 404))).toEqual(["searchability.canonical_target:high", "searchability.canonical_variant:low"]);
+  });
+
+  it("leaves sampled sitemap pages unverified on a server error, the fetch limit or an undiscovered address", async () => {
+    const files = { ...GOOD_FILES, "https://dental.example/sitemap.xml": { body: `<urlset>${["/", "/a", "/b", "/c"].map((p) => `<url><loc>https://dental.example${p}</loc></url>`).join("")}</urlset>` }, "https://dental.example/a": { status: 503 }, "https://dental.example/b": { status: 500 } };
+    const ctx = fakePageContext({ url: URL_, html: GOOD_HTML, files, psi: samplePsi() });
+    const real = ctx.fetcher.get;
+    const refused: FetchOutcome = { ok: false, error: "cap_reached", detail: "The per-run limit for page requests was reached." };
+    ctx.fetcher = { get: (u, o) => (u === "https://dental.example/c" ? Promise.resolve(refused) : real(u, o)) };
+    const facts = await collectSearchability(ctx);
+    expect(factMap(facts)["sitemap.sample_unverified"].value).toBe(3);
+    const r = interpretSearchability({ facts, siteType: OTHER_SITE });
+    expect(r.findings.filter((f) => /sitemap_(dead|redirects)/.test(f.id))).toEqual([]);
+  });
+
+  it("takes the sitemap format from the first one that parses, and an unparsed one leaves the page unknown", async () => {
+    const at = async (first: string, second: string) => {
+      const files = { ...GOOD_FILES, "https://dental.example/robots.txt": { body: "User-agent: *\nAllow: /\nSitemap: https://dental.example/one.xml\nSitemap: https://dental.example/two.xml" }, "https://dental.example/one.xml": { body: first }, "https://dental.example/two.xml": { body: second } };
+      const { facts, result } = await run(GOOD_HTML, files);
+      return { f: factMap(facts), result };
+    };
+    const rss = '<rss version="2.0"><channel><item><link>https://dental.example/</link></item></channel></rss>';
+    const rssFirst = await at(rss, "<urlset><url><loc>https://dental.example/</loc></url></urlset>");
+    expect(rssFirst.f["sitemap.format"].value).toBe("urlset");
+    expect(rssFirst.f["sitemap.includes_page"].value).toBe(true);
+    expect(find(rssFirst.result, "sitemap_invalid")).toBeUndefined();
+    const rssSecond = await at("<urlset><url><loc>https://dental.example/about</loc></url></urlset>", rss);
+    expect(rssSecond.f["sitemap.includes_page"].value).toBeNull();
+    expect(find(rssSecond.result, "sitemap_omits_page")).toBeUndefined();
   });
 
   it("raises nofollow and snippet controls from the robots meta tag, the header or data-nosnippet", () => {
     expect(find(judge(doc('<meta name="robots" content="index, nofollow">')), "nofollow")).toMatchObject({ severity: "medium", target: "robots_meta", action: "remove" });
     expect(find(judge(doc('<meta name="robots" content="index, follow">')), "nofollow")).toBeUndefined();
+    // One tag that also says noindex is one finding: the noindex one.
+    for (const content of ["noindex, nofollow", "none"]) {
+      const r = judge(doc(`<meta name="robots" content="${content}">`));
+      expect(find(r, "noindex"), content).toBeDefined();
+      expect(find(r, "nofollow"), content).toBeUndefined();
+    }
     expect(find(judge(doc('<meta name="robots" content="nosnippet">')), "nosnippet")).toMatchObject({ severity: "medium", evidence: ['<meta name="robots" content="nosnippet">'] });
     expect(find(judge(doc(""), { ...UTF8, "x-robots-tag": "max-snippet:0" }), "nosnippet")).toBeDefined();
     expect(find(judge(doc("", "<main data-nosnippet><h1>Smile Studio</h1></main>")), "nosnippet")).toMatchObject({ evidence: ["<main data-nosnippet>"] });
@@ -569,10 +631,10 @@ describe("searchability SEO and AI-search additions", () => {
     expect(find(judge(doc('<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'), {}), "charset")).toBeUndefined();
   });
 
-  it("counts repeated head tags", () => {
+  it("counts repeated head tags, but not several og:image tags, which Open Graph allows", () => {
     const r = judge(doc('<meta name="description" content="A"><meta name="Description" content="B"><meta property="og:image" content="/a.jpg"><meta property="og:image" content="/b.jpg">'));
-    expect(find(r, "duplicate_head_tags")).toMatchObject({ severity: "low", target: "html_document", title: "The page repeats head tags (meta description x2, og:image x2)" });
-    expect(find(judge(doc('<meta name="description" content="A"><meta property="og:image" content="/a.jpg">')), "duplicate_head_tags")).toBeUndefined();
+    expect(find(r, "duplicate_head_tags")).toMatchObject({ severity: "low", target: "html_document", title: "The page repeats head tags (meta description x2)" });
+    expect(find(judge(doc('<meta name="description" content="A"><meta property="og:image" content="/a.jpg"><meta property="og:image" content="/b.jpg">')), "duplicate_head_tags")).toBeUndefined();
   });
 
   it("flags links to business.site and Google Business Messages chat", () => {
@@ -591,6 +653,12 @@ describe("searchability SEO and AI-search additions", () => {
     expect(find(result, "ai_training")!.title).toBe("AI training crawlers are blocked (Bytespider)");
     const good = await run(GOOD_HTML);
     expect(good.result.findings.some((f) => /robots_no_sitemap_line|ai_user_agents/.test(f.id))).toBe(false);
+    // With no sitemap at all, sitemap_missing alone says to publish one and name it.
+    const { "https://dental.example/sitemap.xml": _gone, ...noSitemap } = files;
+    void _gone;
+    const none = await run(GOOD_HTML, noSitemap);
+    expect(find(none.result, "sitemap_missing")).toBeDefined();
+    expect(find(none.result, "robots_no_sitemap_line")).toBeUndefined();
   });
 
   it("says when an AI block comes from Cloudflare's managed robots.txt", async () => {
@@ -641,7 +709,7 @@ describe("searchability SEO and AI-search additions", () => {
     expect(await at({ headers: { "content-type": "text/html" }, body: "<!doctype html><html><body>Home</body></html>" })).toMatchObject({ title: "/llms.txt returns a web page, not a text file" });
     expect(await at({ body: "# Smile Studio\nFamily dentistry in Leeds." })).toMatchObject({
       kind: "advisory", severity: "low", title: "llms.txt is missing 3 parts of the usual format",
-      recommendation: "Add a '> ' summary line, a '## ' section, a '- [name](address)' link.",
+      recommendation: "Add a one-line summary starting with >, at least one section heading starting with ## and a list of links to your main pages, each written as - [name](address).",
     });
     expect(await at({ body: "# Smile Studio\n> Family dentistry in Leeds.\n\n## Pages\n- [Prices](https://dental.example/prices): what each visit costs" })).toBeUndefined();
     expect(await at({ status: 503 })).toBeUndefined();
