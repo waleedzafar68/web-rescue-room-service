@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Fact, Finding, Rebuttal } from "@/lib/contracts";
+import { ROOM_TITLES, type Fact, type Finding, type Rebuttal } from "@/lib/contracts";
 import { detectConflicts } from "@/lib/conflicts";
 import { fakeLlm, OTHER_SITE } from "@/lib/testing";
 import { critic } from "./index";
@@ -48,7 +48,7 @@ describe("critic, code-only", () => {
     expect(r.outcome).toBe("b");
     expect(r.positions.find((p) => p.side === "a")!.verdict).toBe("partial");
     expect(r.positions.find((p) => p.side === "b")!.verdict).toBe("confirmed");
-    expect(r.reason).toMatch(/favours Text slop detector/);
+    expect(r.reason).toBe("Decided by the standing rule for this pair.");
   });
 
   it("rules opposing actions by severity, and a tie as a compromise", async () => {
@@ -67,7 +67,7 @@ describe("critic, code-only", () => {
     const rebuttal: Rebuttal = { conflictId: conflicts[0].id, room: "speed", findingId: "speed.inline_css", text: "Fair: hashes work.", concedes: true };
     const [r] = await critic.rule(input([csp, inline], [rebuttal]));
     expect(r.outcome).toBe("a");
-    expect(r.ruling).toMatch(/^Speed accepted Shield's point/);
+    expect(r.ruling).toMatch(/^The other side accepted this point/);
   });
 
   it("never confirms a position whose facts it cannot read", async () => {
@@ -159,5 +159,35 @@ describe("critic, with the LLM", () => {
     expect(llm.calls[0].evidence).toContain(`tslop.stock_phrase_count (full value): ${long}`);
     expect(r.reason.length).toBeLessThanOrEqual(400);
     expect(r.reason.endsWith("price.")).toBe(true);
+  });
+});
+
+describe("critic: one ruling per conflict", () => {
+  it("asks for one ruling per conflict, and a skipped conflict gets an owner-worded fallback", async () => {
+    const i = input([csp, inline, words, slop]);
+    const llm = fakeLlm(() => ({
+      rulings: [
+        {
+          conflictId: "conflict.1",
+          positions: [
+            { side: "a", verdict: "confirmed", evidence: "hdr.csp_present is false", factIds: ["hdr.csp_present"] },
+            { side: "b", verdict: "partial", evidence: "speed.inline_css_bytes is 14000", factIds: ["speed.inline_css_bytes"] },
+          ],
+          outcome: "compromise",
+          ruling: "Add the policy and allow the inline styles by hash.",
+          reason: "Both facts hold.",
+          severity: "medium",
+        },
+      ],
+    }));
+    const rulings = await critic.rule(i, llm);
+    expect(llm.calls[0].task).toMatch(/2 conflicts: answer with 2 rulings, one for each of conflict\.1, conflict\.2/);
+    expect(llm.calls[0].task).toContain('"conflictId":"conflict.2"');
+    const fallback = rulings.filter((r) => r.by === "code");
+    expect(fallback).toHaveLength(1);
+    for (const text of [fallback[0].ruling, fallback[0].reason]) {
+      expect(text).not.toMatch(/\b(AI|code)\b/);
+      for (const title of Object.values(ROOM_TITLES)) expect(text).not.toContain(title);
+    }
   });
 });

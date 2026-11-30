@@ -125,6 +125,22 @@ describe("prepass", () => {
   });
 });
 
+describe("prepass: merge base and figures", () => {
+  it("keeps a measured figure when two rooms' findings merge, whichever room finished first", () => {
+    const len = finding({ id: "searchability.description_quality", room: "searchability", target: "meta_description", action: "change", severity: "low", confidence: "confirmed", title: "The meta description is 203 characters; 120 to 160 fits search results", recommendation: "Trim the description to 160 characters or fewer." });
+    const fit = finding({ id: "relevance.description_mismatch", room: "relevance", target: "meta_description", action: "change", severity: "low", confidence: "likely", title: "The meta description talks about things the page text does not cover", recommendation: "Rewrite the description as a one-sentence summary." });
+    for (const order of [[len, fit], [fit, len]]) expect(prepass(order, facts).findings[0].id).toBe("searchability.description_quality");
+    const stronger = prepass([{ ...fit, severity: "medium" }, len], facts).findings[0];
+    expect(stronger.recommendation).toBe("Rewrite the description as a one-sentence summary. Also: The meta description is 203 characters; 120 to 160 fits search results.");
+  });
+
+  it("adds nothing when the folded title has no number", () => {
+    const a = finding({ id: "access.headings", room: "access", target: "headings", action: "change", title: "The page has no main heading", recommendation: "Add one main heading." });
+    const b = finding({ id: "searchability.h1_missing", room: "searchability", target: "headings", action: "add", title: "The page has no top-level heading", factIds: ["f.2"] });
+    expect(prepass([b, a], facts).findings[0].recommendation).toBe("Add one main heading.");
+  });
+});
+
 describe("detectConflicts", () => {
   it("finds cross-target table pairs and same-target opposite actions, ignoring advisory items", () => {
     const list = [

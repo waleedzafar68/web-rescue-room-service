@@ -67,20 +67,19 @@ export function codeRuling(c: Conflict, facts: Fact[], rebuttals: Rebuttal[]): R
 
   let ruling: string;
   let reason: string;
+  // Owner wording: by "code" marks these rulings, so the text names no room, no code and no AI.
   if (why === "concession") {
-    ruling = `${ROOM_TITLES[loser!.room]} accepted ${ROOM_TITLES[winner!.room]}'s point, so this goes ahead: ${winner!.recommendation}`;
-    reason = `Ruled by code because no AI ruling was available: ${ROOM_TITLES[loser!.room]} conceded in its reply.`;
+    ruling = `The other side accepted this point, so it goes ahead: ${winner!.recommendation}`;
+    reason = "One side withdrew its point.";
   } else if (why === "rule") {
-    ruling = c.rule ?? "Do both rooms' changes in a way that keeps both goals.";
-    reason = winner
-      ? `Ruled by code because no AI ruling was available: the standing rule for this pair favours ${ROOM_TITLES[winner.room]}.`
-      : "Ruled by code because no AI ruling was available: the standing rule for this pair keeps both goals.";
+    ruling = c.rule ?? "Make both changes in a way that keeps both goals.";
+    reason = "Decided by the standing rule for this pair.";
   } else if (winner) {
-    ruling = `${ROOM_TITLES[winner.room]}'s point is more serious (${winner.severity} against ${loser!.severity}), so it goes first: ${winner.recommendation}`;
-    reason = "Ruled by code because no AI ruling was available: the more severe finding wins.";
+    ruling = `The more serious finding (${winner.severity} against ${loser!.severity}) goes first: ${winner.recommendation}`;
+    reason = "Decided by a fixed rule: the more serious finding goes first.";
   } else {
-    ruling = `Both rooms rate this ${c.a.severity}, so neither change goes ahead alone: make one change to ${c.a.target.replace(/_/g, " ")} that meets both points.`;
-    reason = "Ruled by code because no AI ruling was available: equal severity becomes a compromise.";
+    ruling = `Both findings are rated ${c.a.severity}, so neither change goes ahead alone: make one change to ${c.a.target.replace(/_/g, " ")} that meets both points.`;
+    reason = "Decided by a fixed rule: equal findings are both kept.";
   }
 
   return {

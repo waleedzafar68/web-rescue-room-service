@@ -28,14 +28,32 @@ const GROUPS: [Target, Audience][] = [
   ["site_type", { who: "visitors", what: "an accurate audit", check: RERUN }],
 ];
 
+const PSI_LIST = "Run PageSpeed Insights on the mobile page and find this item in its list: if it is still there with about the same saving, the fix failed.";
+const SOURCE = (word: string, fails: string) => `Right-click the page, choose "View page source" and search for "${word}": if ${fails}, the fix failed.`;
+
 // Targets where the group wording is too vague.
 const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
+  title_tag: { check: "Open the page and read the browser tab: if it still shows the old title, the fix failed." },
+  meta_description: { check: SOURCE("description", "the old text is still there") },
+  canonical: { check: SOURCE("canonical", "the address beside it is not this page's own") },
+  sources: { check: "Read each number or claim on the page: if any still has no link or named source beside it, the fix failed." },
+  freshness: { check: "Look for a date on the page: if the newest one is still more than a year old, the fix failed." },
+  body_copy: { check: "Read the changed text aloud to someone outside the business: if they cannot repeat one specific fact from it, the fix failed." },
+  css_weight: { check: PSI_LIST },
+  javascript_weight: { check: PSI_LIST },
+  image_weight: { check: PSI_LIST },
+  caching: { check: PSI_LIST },
+  font_loading: { check: PSI_LIST },
   robots_txt: { who: "search engines and AI assistants", what: "crawling and citing the site", check: "Open /robots.txt in a browser: if it still blocks the pages or crawlers you want, the fix failed." },
   sitemap: { who: "search engines", what: "finding every page", check: "Open /sitemap.xml in a browser: if it does not load or lists pages that no longer exist, the fix failed." },
   headings: { who: "screen-reader users and search engines", what: "following how the page is organised" },
   html_lang: { who: "screen-reader users and search engines", what: "reading the page in the right language" },
   link_text: { who: "screen-reader users and search engines", what: "knowing where each link goes" },
-  image_alt: { who: "screen-reader users and search engines", what: "understanding what the images show" },
+  image_alt: {
+    who: "screen-reader users and search engines",
+    what: "understanding what the images show",
+    check: 'Right-click a picture, choose "Inspect" and look for alt=: if it is missing, or empty on a picture that shows something, the fix failed.',
+  },
   robots_meta: { what: "the page appearing in search at all" },
   structured_data: { check: "Paste the page address into Google's Rich Results Test: if it reports errors or no items, the fix failed." },
   social_preview: { who: "people who share or see your link in chats and social apps", what: "a clear preview card", check: "Paste the link into a chat app or a social post draft: if no image and title appear, the fix failed." },
@@ -58,14 +76,14 @@ const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
   dns_records: { who: "everyone using your domain", what: "protection against certificates issued by the wrong party", check: RERUN },
   security_txt: { who: "security researchers who find a problem", what: "reporting it to you privately", check: "Open /.well-known/security.txt in a browser: if it does not load with a contact line, the fix failed." },
   server_banner: { check: "Open the page, press F12, reload, and click the page in the Network tab: if the Server or X-Powered-By header still shows a version number, the fix failed." },
-  subresource_integrity: { check: RERUN },
+  subresource_integrity: { check: SOURCE("integrity=", "a script from another company's address has none") },
   exposed_secrets: { who: "your business and its accounts", what: "keeping paid services and data under your control", check: "Revoke the key at the provider, then run this audit again: if the key type is still listed, the fix failed." },
   form_labels: { what: "filling in your forms" },
   button_names: { what: "knowing what each button does" },
   keyboard_access: { who: "visitors who use only a keyboard", check: "Press Tab repeatedly from the top of the page: if you lose sight of where you are or cannot reach a button, the fix failed." },
   media_autoplay: { who: "visitors using screen readers or with motion sensitivity", check: "Open the page with sound on: if anything plays before you press play, the fix failed." },
   viewport: { who: "visitors on phones", what: "zooming and reading on a small screen", check: "Open the page on a phone and pinch to zoom: if it does not zoom or the text is tiny, the fix failed." },
-  call_to_action: { what: "contacting you or buying" },
+  call_to_action: { what: "contacting you or buying", check: "Open the page on a phone: if you cannot see one clear next step without scrolling, the fix failed." },
   contact_details: { what: "calling, visiting or writing to you", check: "Open the page on a phone: if the phone number and address are not visible without searching, the fix failed." },
   pricing_info: { what: "knowing what it costs before they contact you" },
   testimonials: { check: "Check each testimonial on the page: if any still has no name, role or source, the fix failed." },
@@ -73,6 +91,13 @@ const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
   spelling: { check: "Read the changed text aloud or paste it into a spelling checker: if errors remain, the fix failed." },
   placeholder_text: { check: "Search the page for 'lorem', 'Your Company' and square brackets: if any remain, the fix failed." },
   favicon: { check: "Open the site in a new browser tab: if the tab still shows a builder's or blank icon, the fix failed." },
+};
+
+// The app's own checks that share a target with a Lighthouse audit: PageSpeed's list never shows them.
+export const CHECK_BY_FINDING: Record<string, string> = {
+  "access.wordy_button_names": "Read the first words of each show/hide button aloud: if several still open with the same words, the fix failed.",
+  "access.tabs_as_links": 'Turn on your phone\'s screen reader and move to the tabs: if it says "link" and not "tab", the fix failed.',
+  "access.image_link_names": "Read the description of each picture that is a link in your site editor: if it is still a sentence and does not name the page it opens, the fix failed.",
 };
 
 const TABLE: Record<Target, Audience> = (() => {

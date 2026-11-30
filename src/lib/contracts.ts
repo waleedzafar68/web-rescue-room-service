@@ -757,7 +757,7 @@ export interface ActionPlan {
   now: PlanItem[]; // fix this week, at most 3
   next: PlanItem[]; // within a month
   later: PlanItem[]; // backlog
-  // 3 to 5 sentences: biggest strength, top three priorities, verdict.
+  // 3 to 5 sentences, then a code-written line on what was not checked.
   summary: string;
   verdict: "strong-foundation" | "needs-work" | "critical-issues";
   // "What's working" lines.
