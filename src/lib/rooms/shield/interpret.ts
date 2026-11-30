@@ -642,6 +642,9 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
     "Non-intrusive: one page visit, one http:// visit, security.txt, the site's own scripts and public DNS lookups. Nothing was probed or submitted.",
     "What this scan cannot see: server code, admin areas, database rules and anything behind a login.",
     ...(cdn.length ? [`The site is served through ${cdn.join(" and ")}, which handles its TLS connection; TLS settings are changed there.`] : []),
+    ...(byId.get("hdr.scripts")?.source === "rendered"
+      ? ["The server sent an empty app shell, so the script, integrity, mixed-content and exposed-key checks also read the page after its JavaScript ran; headers, cookies, TLS and DNS are what the server sends."]
+      : []),
   ];
   const untested = findings.filter((f) => f.status === "untested");
   const result: RoomResult = {

@@ -192,13 +192,14 @@ describe("runAudit", () => {
       return { seen, render, facts, results };
     }
 
-    it("gives the rendered page only to the rooms that judge what a visitor sees, and says so", async () => {
+    it("gives every room the rendered page, and relabels and notes it only for the rooms that judge what a visitor sees", async () => {
       const { seen, render, facts, results } = await run({ outcome: { status: "rendered", ms: 1234 }, html: RENDERED_HTML });
       expect(render).toHaveBeenCalledTimes(1);
       expect([...RENDERED_ROOMS].sort()).toEqual(["access", "coach", "content", "design-slop", "relevance", "scout", "text-slop"]);
       for (const id of AUDIT_IDS) {
         const visitor = RENDERED_ROOMS.has(id);
-        expect(seen.get(id)?.renderedHtml, id).toBe(visitor ? RENDERED_HTML : undefined);
+        // Searchability, Shield and Speed read it for some checks and label those facts themselves.
+        expect(seen.get(id)?.renderedHtml, id).toBe(RENDERED_HTML);
         expect(facts[id], id).toMatchObject(
           visitor ? { source: "rendered", label: "Words of text in the rendered page" } : { source: "html", label: "Words of text in the server HTML" },
         );
@@ -211,8 +212,6 @@ describe("runAudit", () => {
             : ["Not enough text to judge: the server HTML shows 3 words before JavaScript runs."],
         );
       }
-      // Crawler-facing rooms never see the render, so it cannot turn their "not measured" into a pass.
-      for (const id of ["searchability", "shield", "speed"] as const) expect(seen.get(id)?.render).toBeUndefined();
     });
 
     it("keeps the not-enough-text path and adds the reason when a needed render failed", async () => {

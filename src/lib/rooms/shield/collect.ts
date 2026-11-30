@@ -3,8 +3,9 @@
 // security.txt and the site's own scripts through ctx.fetcher, and asks the fixed public APIs
 // (DNS-over-HTTPS, hstspreload.org) through fetchPublicJson. Secrets are recorded by type only.
 
-import { load } from "cheerio";
+import { load, type CheerioAPI } from "cheerio";
 import type { Fact, FactValue, PageContext } from "@/lib/contracts";
+import { extractResources } from "@/lib/collect/page";
 import { fetchPublicJson } from "@/lib/collect/publicApi";
 import { decodeJwtPayload, findSecretTypes, redactSecrets, SECRET_PATTERNS } from "@/lib/secrets";
 import { parseSetCookie, type RedirectOutcome, type ScriptSummary } from "./observatory";
@@ -231,11 +232,18 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
   facts.push({ id: "hdr.server_banner", value: banners, source: "headers", label: "Server and framework headers", ...(banners.length ? { evidence: cut(banners.join("; ")) } : {}) });
   facts.push({ id: "hdr.cdn", value: detectTerminators(h), source: "headers", label: "Edge network in front of the site (from response headers)" });
 
+  // On an empty app shell the rendered page is read too: scripts injected at runtime are real exposure.
+  const shown = ctx.renderedHtml === undefined ? null : load(ctx.renderedHtml);
+  const tags = (doc: CheerioAPI) => doc("script[src]").toArray().map((el) => ({ raw: (doc(el).attr("src") ?? "").trim(), integrity: doc(el).attr("integrity") }));
+  const serverTags = tags($);
+  const inServer = new Set(serverTags.map((t) => t.raw));
+  // The server's tags stay in the rendered page: only the ones scripts added are counted from it.
+  const scriptTags = [...serverTags, ...(shown ? tags(shown).filter((t) => !inServer.has(t.raw)) : [])];
+
   // Scripts and subresource integrity, from the raw src attributes (protocol-relative matters).
   const scripts: ScriptSummary = { total: 0, external: 0, external_with_sri: 0, insecure: 0, with_sri: 0 };
   let insecureExample: string | null = null;
-  $("script[src]").each((_, el) => {
-    const raw = ($(el).attr("src") ?? "").trim();
+  scriptTags.forEach(({ raw, integrity }) => {
     let u: URL;
     try {
       u = new URL(raw, ctx.finalUrl);
@@ -243,7 +251,7 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
       return;
     }
     if (u.protocol !== "http:" && u.protocol !== "https:") return;
-    const sri = Boolean($(el).attr("integrity")?.trim());
+    const sri = Boolean(integrity?.trim());
     scripts.total++;
     if (sri) scripts.with_sri++;
     if (!firstParty(u.hostname.toLowerCase(), base)) {
@@ -258,20 +266,22 @@ export async function collectShield(ctx: PageContext): Promise<Fact[]> {
   facts.push({
     id: "hdr.scripts",
     value: { ...scripts },
-    source: "html",
-    label: "Script tags, third-party scripts and integrity hashes",
+    source: shown ? "rendered" : "html",
+    label: `Script tags, third-party scripts and integrity hashes${shown ? " (server HTML and rendered page)" : ""}`,
     ...(insecureExample ? { evidence: cut(`<script src="${insecureExample}">`) } : {}),
   });
 
   // Mixed content: http:// resources on an https page.
   if (https) {
-    const active = [...ctx.resources.scripts, ...ctx.resources.stylesheets].filter((u) => u.startsWith("http:"));
-    const passive = [...ctx.resources.images, ...ctx.resources.icons].filter((u) => u.startsWith("http:"));
+    const seen = shown ? extractResources(ctx.renderedHtml!, ctx.finalUrl) : null;
+    const all = (k: "scripts" | "stylesheets" | "images" | "icons") => [...new Set([...ctx.resources[k], ...(seen?.[k] ?? [])])];
+    const active = [...all("scripts"), ...all("stylesheets")].filter((u) => u.startsWith("http:"));
+    const passive = [...all("images"), ...all("icons")].filter((u) => u.startsWith("http:"));
     facts.push({
       id: "hdr.mixed_content",
       value: { active: active.length, passive: passive.length },
-      source: "html",
-      label: "Insecure http:// scripts, styles and images on the HTTPS page",
+      source: shown ? "rendered" : "html",
+      label: `Insecure http:// scripts, styles and images on the HTTPS page${shown ? " (server HTML and rendered page)" : ""}`,
       ...(active[0] || passive[0] ? { evidence: cut(active[0] ?? passive[0]) } : {}),
     });
   }
@@ -342,6 +352,7 @@ async function secretFacts(ctx: PageContext, base: string): Promise<Fact[]> {
     s.publicKeys.forEach((x) => publicKeys.add(x));
   };
   add(ctx.html);
+  if (ctx.renderedHtml !== undefined) add(ctx.renderedHtml); // inline scripts and markup added at runtime; nothing more is fetched
   // The scripts the page itself loads, the site's own first (sites often serve their bundles from a
   // separate asset domain), up to 15 so other rooms keep some of the run's 20 script fetches.
   const isOwn = (u: string) => firstParty(new URL(u).hostname.toLowerCase(), base);

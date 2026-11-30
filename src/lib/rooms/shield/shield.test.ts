@@ -276,3 +276,26 @@ describe("shield room", () => {
     expect(`${ranked.findings.find((f) => f.id === "shield.cookie_flags")!.recommendation} ${ranked.notes.join(" ")}`).not.toMatch(/login cookie/);
   });
 });
+
+describe("shield on an empty app shell that was rendered", () => {
+  const shell = '<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>';
+  const shown = `<html><head><script src="/app.js"></script><script src="http://ads.example.net/a.js"></script></head><body><div id="root"><img src="http://img.example.net/x.png"><script>window.cfg = "${STRIPE}"</script></div></body></html>`;
+
+  it("adds the scripts, insecure images and keys the page's JavaScript put in, and says so", async () => {
+    const ctx = { ...fakePageContext({ html: shell, headers: STRONG_HEADERS }), renderedHtml: shown, render: { status: "rendered" as const, ms: 1000 } };
+    const facts = await room.collect(ctx);
+    const f = factMap(facts);
+    expect(f["hdr.scripts"]).toMatchObject({ source: "rendered", value: { total: 2, external: 1, insecure: 1 } }); // /app.js counted once
+    expect(f["hdr.mixed_content"]).toMatchObject({ source: "rendered", value: { active: 1, passive: 1 } });
+    expect(f["sec.exposed_secret_types"].value).toEqual(["Stripe secret key"]);
+    const result = await room.interpret({ facts, siteType: OTHER_SITE }, undefined);
+    expect(result.findings.map((x) => x.id)).toEqual(expect.arrayContaining(["shield.sri_missing", "shield.mixed_content", "shield.exposed_secrets"]));
+    expect(result.notes.at(-1)).toMatch(/^The server sent an empty app shell, so the script, integrity, mixed-content and exposed-key checks/);
+  });
+
+  it("reads only the server HTML when there was no render", async () => {
+    const { f, result } = await run({ html: shell, headers: STRONG_HEADERS });
+    expect(f["hdr.scripts"]).toMatchObject({ source: "html", value: { total: 1, external: 0 } });
+    expect(result.notes.some((n) => n.includes("app shell"))).toBe(false);
+  });
+});

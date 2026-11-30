@@ -257,7 +257,8 @@ export type FactValue = string | number | boolean | null | FactValue[] | { [key:
 
 // Where a fact came from. "llm" is only for a per-item judgement a room's prompt returned
 // (yes / partly / no with a quote); code still computes every score from it. "rendered" is the
-// page after its JavaScript ran (PageContext.renderedHtml); the pipeline sets it, rooms emit "html".
+// page after its JavaScript ran (PageContext.renderedHtml); the pipeline sets it for RENDERED_ROOMS,
+// which emit "html", and Searchability, Shield and Speed set it on the facts they read from that page.
 export type FactSource =
   | "html"
   | "rendered"
@@ -477,6 +478,8 @@ export interface SiteFetcher {
     url: string,
     opts?: { kind?: ResourceKind; method?: "GET" | "HEAD" },
   ): Promise<FetchOutcome>;
+  // Lets get() request links the rendered page shows, which an empty app shell's server HTML lacks.
+  discover?(urls: string[]): void;
 }
 
 // Absolute http(s) URLs the main HTML references, de-duplicated, in document order.
@@ -559,10 +562,11 @@ export interface PageContext {
   // Raw server HTML as decoded text. Not rendered: no JavaScript ran.
   html: string;
   // The page after its JavaScript ran (document.documentElement.outerHTML). Set only when the server
-  // HTML is an empty app shell and the render worked, and only for the rooms that judge what a
-  // visitor sees (RENDERED_ROOMS in src/lib/pipeline.ts). Read it as `ctx.renderedHtml ?? ctx.html`.
+  // HTML is an empty app shell and the render worked. Rooms that judge what a visitor sees
+  // (RENDERED_ROOMS in src/lib/pipeline.ts) read it as `ctx.renderedHtml ?? ctx.html`; Searchability,
+  // Shield and Speed read it only for their checks of what scripts add.
   renderedHtml?: string;
-  // How that render went; set for the same rooms.
+  // How that render went.
   render?: RenderOutcome;
   // True when the HTML hit the size cap and was cut.
   htmlTruncated: boolean;

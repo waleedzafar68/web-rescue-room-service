@@ -21,6 +21,8 @@ import type {
   LlmClient,
 } from "@/lib/contracts";
 import { lazySource } from "@/lib/collect/alt";
+import { extractResources } from "@/lib/collect/page";
+import { renderedFact } from "@/lib/collect/render";
 import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
 import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, TBT_MS, heroImageAdvice, RB_URL_CAP, renderBlockingAdvice, savingsSeverity } from "./rules";
@@ -79,19 +81,24 @@ function elementType(snippet: string | null): "image" | "video" | "text" | "unkn
 // Facts from the server HTML: the plan's cause phrases that can be read without a browser.
 export function htmlFacts(ctx: PageContext): Fact[] {
   const $ = load(ctx.html);
+  // On an empty app shell, images and third-party scripts load after scripts run: they are read from the rendered page.
+  const rendered = ctx.renderedHtml;
+  const $img = rendered === undefined ? $ : load(rendered);
+  const shown = (f: Fact): Fact => (rendered === undefined ? f : renderedFact(f));
+  const scriptUrls = rendered === undefined ? ctx.resources.scripts : [...new Set([...ctx.resources.scripts, ...extractResources(rendered, ctx.finalUrl).scripts])];
   const site = siteOf(hostOf(ctx.finalUrl) ?? "");
   const thirdParty = [
-    ...new Set(ctx.resources.scripts.map(hostOf).filter((h): h is string => !!h && siteOf(h) !== site)),
+    ...new Set(scriptUrls.map(hostOf).filter((h): h is string => !!h && siteOf(h) !== site)),
   ];
   const blocking = $("head script[src]")
     .toArray()
     .filter((el) => !$(el).is("[async], [defer], [type=module]"))
     .map((el) => $(el).attr("src") ?? "");
-  const imgs = $("img").toArray().filter((el) => !($(el).attr("src") ?? "").startsWith("data:"));
-  const unsized = imgs.filter((el) => !$(el).attr("width") || !$(el).attr("height"));
+  const imgs = $img("img").toArray().filter((el) => !($img(el).attr("src") ?? "").startsWith("data:"));
+  const unsized = imgs.filter((el) => !$img(el).attr("width") || !$img(el).attr("height"));
   // A lazy image's name is in its lazy attribute (data-src) when src is empty or a placeholder.
   const srcOf = (el: (typeof imgs)[number]) => {
-    const src = ($(el).attr("src") ?? "").trim();
+    const src = ($img(el).attr("src") ?? "").trim();
     return src && !/^data:/i.test(src) ? src : ((lazySource(el) ?? "").trim().split(/[\s,]+/)[0] ?? "");
   };
   const unsizedNames = clip([...new Set(unsized.map((el) => fileName(srcOf(el))).filter(Boolean))].slice(0, 3).join(", "), 300);
@@ -115,7 +122,7 @@ export function htmlFacts(ctx: PageContext): Fact[] {
       evidence: encoding ? clip(`content-encoding: ${encoding}`, 300) : "no content-encoding header",
     },
     { id: "speed.script_count", value: ctx.resources.scripts.length, source: "html", label: "Script files the page loads" },
-    { id: "speed.third_party_script_hosts", value: thirdParty.slice(0, 20), source: "html", label: "Other companies' servers the page loads scripts from" },
+    shown({ id: "speed.third_party_script_hosts", value: thirdParty.slice(0, 20), source: "html", label: "Other companies' servers the page loads scripts from" }),
     {
       id: "speed.blocking_head_scripts",
       value: blocking.length,
@@ -123,14 +130,14 @@ export function htmlFacts(ctx: PageContext): Fact[] {
       label: "Scripts in the page head without async or defer",
       ...(blocking[0] ? { evidence: clip(blocking[0], 300) } : {}),
     },
-    { id: "speed.image_count", value: imgs.length, source: "html", label: "Images in the server HTML" },
-    {
+    shown({ id: "speed.image_count", value: imgs.length, source: "html", label: "Images in the server HTML" }),
+    shown({
       id: "speed.images_without_dimensions",
       value: unsized.length,
       source: "html",
       label: "Images without width and height",
       ...(unsizedNames ? { evidence: unsizedNames } : {}),
-    },
+    }),
     { id: "speed.html_element_count", value: $("*").length, source: "html", label: "Elements in the server HTML (before scripts run)" },
     { id: "speed.inline_css_bytes", value: inlineCss, source: "html", label: "Bytes of CSS inlined in the page" },
     { id: "speed.google_fonts_without_swap", value: fonts.slice(0, 5), source: "html", label: "Google Fonts links without display=swap" },
@@ -329,6 +336,7 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
     if (severityRank(d.severity) < severityRank(prev.severity)) Object.assign(prev, { severity: d.severity, impact: d.impact });
   };
   const notes: string[] = [];
+  const rendered = F["speed.image_count"]?.source === "rendered"; // an empty app shell, read after its JavaScript ran
 
   const rbFact = F["psi.audit_render_blocking_insight"] ?? F["psi.audit_render_blocking_resources"];
   const urlsOf = (f: Fact | undefined) => (f?.value as { urls?: string[] } | undefined)?.urls;
@@ -500,8 +508,10 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       );
     const fonts = F["speed.google_fonts_without_swap"]?.value;
     if (Array.isArray(fonts) && fonts.length) add(draft("font_loading", "low", ["speed.google_fonts_without_swap"], { confidence: "likely" }));
-    notes.push("Google's lab test was unavailable, so these causes come from the page HTML alone, before any script runs.");
+    notes.push(rendered ? "Google's lab test was unavailable, so these causes come from the page HTML alone." : "Google's lab test was unavailable, so these causes come from the page HTML alone, before any script runs.");
   }
+  if (rendered)
+    notes.push("The server sent an empty app shell, so the image and third-party script checks read the page after its JavaScript ran; the head scripts, page size and compression checks read the HTML the server sends.");
 
   // The app's own fetch asked for compression and got none; skipped when Google's document check
   // passed, or its checklist says compression passed.

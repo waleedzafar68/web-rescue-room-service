@@ -151,5 +151,8 @@ export function createSiteFetcher(opts: {
       memo.set(key, p);
       return p;
     },
+    discover(urls) {
+      for (const u of urls) discover(u, opts.pageUrl);
+    },
   };
 }

@@ -19,6 +19,7 @@ import type {
 import { byKindAndSeverity } from "@/lib/findings";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
+import { TAG } from "./collect";
 
 const GOOGLE = "https://developers.google.com/search/docs";
 const LEARN = {
@@ -98,6 +99,10 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   const list = (id: string) => (Array.isArray(v(id)) ? (v(id) as string[]) : []);
   const ev = (id: string) => byId.get(id)?.evidence;
   const ids = (...xs: string[]) => xs.filter(has);
+  // An empty app shell that was rendered: body facts come from the rendered page, head tags from the server HTML.
+  const renderedPage = byId.get("seo.h1_count")?.source === "rendered";
+  // A head tag group missing from the server HTML that JavaScript adds is reported once, as added by JavaScript.
+  const jsAdded = (tag: string) => list("seo.client_rendered_tags").includes(tag);
 
   const findings: Finding[] = [];
   const checks: Check[] = [];
@@ -202,11 +207,21 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
       findings.push(finding({
         slug: "client_rendered", severity: "high", target: "client_rendering", impact: "high", effort: "multi-day",
         confidence: clientOnly.length ? "confirmed" : "likely",
-        title: clientOnly.length
+        // Rendered, the tags have their own finding below, and seo.word_count counts the rendered page.
+        title: clientOnly.length && !renderedPage
           ? `The ${clientOnly.join(" and ")} appear only after JavaScript runs`
           : "The page is an empty shell until JavaScript runs, so crawlers may see no content",
         recommendation: "Render the title, description, headings and main text on the server (server-side rendering or prerendering) so every crawler receives them.",
-        factIds: ids("seo.client_rendered_tags", "seo.app_shell", "seo.word_count"), learnMoreUrl: LEARN.js,
+        factIds: renderedPage ? ids("seo.app_shell") : ids("seo.client_rendered_tags", "seo.app_shell", "seo.word_count"), learnMoreUrl: LEARN.js,
+      }));
+    }
+    if (renderedPage && clientOnly.length) {
+      const many = clientOnly.length > 1 || clientOnly[0].endsWith("s");
+      findings.push(finding({
+        slug: "added_by_javascript", severity: "medium", target: "client_rendering", action: "add", impact: "medium",
+        title: `The ${clientOnly.length > 1 ? `${clientOnly.slice(0, -1).join(", ")} and ${clientOnly.at(-1)}` : clientOnly[0]} ${many ? "are" : "is"} added by JavaScript: Google can see ${many ? "them" : "it"} after rendering, but AI crawlers and link previews do not`,
+        recommendation: `AI crawlers (GPTBot, ClaudeBot, PerplexityBot) and link previews (WhatsApp, LinkedIn, Slack) read the HTML the server sends and run no JavaScript. Put ${many ? "these tags" : "this tag"} in that HTML, for example in the page template or with prerendering.`,
+        factIds: ids("seo.client_rendered_tags"), learnMoreUrl: LEARN.js,
       }));
     }
     if (zeros) {
@@ -295,7 +310,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const canon = str("seo.canonical");
     const fIds = ids("seo.canonical_status", "seo.canonical", "seo.canonical_count");
     const evid = [ev("seo.canonical") ?? ""];
-    if (status === "missing") {
+    if (status === "missing" && !jsAdded(TAG.canonical)) {
       findings.push(finding({ slug: "canonical_missing", severity: "low", target: "canonical", action: "add", impact: "low",
         title: "No canonical tag to say which address is the main one",
         recommendation: "Add <link rel=\"canonical\"> pointing to this page's own preferred address.", factIds: fIds, learnMoreUrl: LEARN.canonical }));
@@ -336,7 +351,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
           : `Point the canonical tag straight at the final address (${target.final_url}), not at one that redirects.`,
         factIds: ids("seo.canonical_target", "seo.canonical"), evidence: [ev("seo.canonical_target") ?? ""], learnMoreUrl: LEARN.canonical }));
     }
-    line("Canonical tag points to this page", 8, !status ? null : status === "self" ? 1 : status === "missing" || status === "variant" ? 0.5 : 0, fIds);
+    line("Canonical tag points to this page", 8, !status || jsAdded(TAG.canonical) ? null : status === "self" ? 1 : status === "missing" || status === "variant" ? 0.5 : 0, fIds);
   }
 
   // 6. Headings: exactly one non-empty H1, no skipped levels (seo-audit; empty H1 trap).
@@ -350,7 +365,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         recommendation: "Add one H1 that states what the page is about in plain words.", factIds: fIds }));
     } else if (empty) {
       findings.push(finding({ slug: "h1_empty", severity: "medium", target: "headings",
-        title: "The main heading (H1) is empty in the HTML crawlers receive",
+        title: renderedPage ? "The main heading (H1) is empty on the rendered page" : "The main heading (H1) is empty in the HTML crawlers receive",
         recommendation: "Put the heading text in the H1 itself, not in an image or a script that fills it later.", factIds: fIds }));
     } else if (count > 1) {
       findings.push(finding({ slug: "h1_multiple", severity: "low", target: "headings", impact: "low",
@@ -378,12 +393,12 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const lang = str("seo.html_lang");
     const valid = v("seo.html_lang_valid") === true;
-    if (!lang || !valid) {
+    if ((!lang || !valid) && !jsAdded(TAG.lang)) {
       findings.push(finding({ slug: lang ? "lang_invalid" : "lang_missing", severity: "low", target: "html_lang", action: lang ? "change" : "add", impact: "low",
         title: lang ? `The page language code "${lang.slice(0, 20)}" is not valid` : "The page does not declare its language",
         recommendation: "Set the language on the html tag, for example <html lang=\"en\">.", factIds: ids("seo.html_lang", "seo.html_lang_valid") }));
     }
-    line("Page language declared", 5, valid ? 1 : 0, ids("seo.html_lang", "seo.html_lang_valid"));
+    line("Page language declared", 5, jsAdded(TAG.lang) ? null : valid ? 1 : 0, ids("seo.html_lang", "seo.html_lang_valid"));
     const alts = list("seo.hreflang");
     const bad = list("seo.hreflang_invalid");
     if (bad.length) {
@@ -500,7 +515,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     const og = (v("seo.open_graph") ?? {}) as Record<string, string | null>;
     const present = [og.title, og.description, og.image, v("seo.twitter_card")].filter(Boolean).length;
     const fIds = ids("seo.open_graph", "seo.og_image", "seo.twitter_card");
-    if (present < 4) {
+    if (present < 4 && !jsAdded(TAG.share)) {
       const lacking = [!og.title && "og:title", !og.description && "og:description", !og.image && "og:image", !v("seo.twitter_card") && "twitter:card"].filter(Boolean);
       findings.push(finding({ slug: "social_preview", severity: present === 0 || !og.image ? "medium" : "low", target: "social_preview", action: "add", impact: present === 0 ? "medium" : "low",
         title: present === 0 ? "No share preview tags, so links shared on social media look bare" : `Share preview is missing ${lacking.join(", ")}`,
@@ -509,7 +524,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
           : `Add ${lacking.join(", ")}${lacking.includes("og:image") ? " (an image of 1200x630)" : ""}.${present === 3 ? " The other share tags are already there." : ""}`,
         factIds: fIds, learnMoreUrl: LEARN.og }));
     }
-    line("Share preview tags (Open Graph and Twitter)", 6, present / 4, fIds);
+    line("Share preview tags (Open Graph and Twitter)", 6, jsAdded(TAG.share) ? null : present / 4, fIds);
     if (v("robots.og_image_blocked") === true) {
       findings.push(finding({ slug: "og_image_blocked", severity: "medium", target: "social_preview", impact: "medium",
         title: "robots.txt blocks the share image, so previews show no picture",
@@ -520,25 +535,26 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
 
   // 11. Viewport (seo-audit on-page list).
   {
-    if (!str("seo.viewport")) {
+    if (!str("seo.viewport") && !jsAdded(TAG.viewport)) {
       findings.push(finding({ slug: "viewport_missing", severity: "medium", target: "viewport", action: "add", impact: "medium",
         title: "No mobile viewport tag, so phones show a shrunken desktop page",
         recommendation: "Add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">.", factIds: ids("seo.viewport") }));
     }
-    line("Mobile viewport tag", 2, str("seo.viewport") ? 1 : 0, ids("seo.viewport"));
+    line("Mobile viewport tag", 2, jsAdded(TAG.viewport) ? null : str("seo.viewport") ? 1 : 0, ids("seo.viewport"));
   }
 
   // 12. Body text crawlers can read (Searchability's side of the body_copy conflict).
   {
     const words = num("seo.word_count");
     const shell = v("seo.app_shell") === true;
-    // A page scripts fill in is short in its server HTML by construction: the count says nothing there.
-    if (!shell && v("seo.partial_html") !== true && words < THIN_WORDS) {
+    // A page scripts fill in is short in its server HTML by construction: the count says nothing there, unless it was rendered.
+    const judged = renderedPage || (!shell && v("seo.partial_html") !== true);
+    if (judged && words < THIN_WORDS) {
       findings.push(finding({ slug: "thin_text", severity: "low", target: "body_copy", action: "add", effort: "half-day",
-        title: `Only ${words} words of text for search engines to read`,
+        title: renderedPage ? `Only ${words} words of text on the rendered page` : `Only ${words} words of text for search engines to read`,
         recommendation: "Add a few short paragraphs in plain words about what you offer, where and for whom.", factIds: ids("seo.word_count") }));
     }
-    line(`At least ${THIN_WORDS} words of readable text`, 4, shell || v("seo.partial_html") === true ? null : Math.min(1, words / THIN_WORDS), ids("seo.word_count"));
+    line(`At least ${THIN_WORDS} words of readable text`, 4, judged ? Math.min(1, words / THIN_WORDS) : null, ids("seo.word_count"));
   }
 
   // 13. robots.txt and AI crawlers (claude-seo seo-geo: training and search reported separately).
@@ -773,7 +789,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const meta = str("seo.charset_meta");
     const header = str("seo.charset_header");
-    if (has("seo.charset_meta") && !meta && !header) {
+    if (has("seo.charset_meta") && !meta && !header && !jsAdded(TAG.charset)) {
       findings.push(finding({ slug: "charset", severity: "medium", target: "html_document", action: "add", impact: "medium",
         title: "The page does not say which character encoding it uses",
         recommendation: "Add <meta charset=\"utf-8\"> as the first tag in the head and send charset=utf-8 in the Content-Type header, so accented letters and quote marks do not turn into garbled symbols in search results.",
@@ -880,7 +896,11 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   const earned = checks.reduce((s, c) => s + (c.weight ? c.line.points : 0), 0);
   const ordered = sortFindings(findings);
   const scored = possible > 0 ? finalScore((earned / possible) * 100, ordered) : null;
-  notes.push("Checks read the HTML the server sends; anything added later by JavaScript is not seen.");
+  notes.push(
+    renderedPage
+      ? "The server sent an empty app shell, so headings, image alt text, link text, word count, structured data and the link sample read the page after its JavaScript ran (as Google sees it), while the head tags (title, description, canonical, robots, share preview, language, viewport) and the empty-shell check read the HTML the server sends (as most AI crawlers and link previews see it)."
+      : "Checks read the HTML the server sends; anything added later by JavaScript is not seen.",
+  );
   const coverageLow = has("robots.fetch_error") || has("sitemap.fetch_error") || v("seo.links_cap_reached") === true;
   const psiDown = has("seo.psi_status") && str("seo.psi_status") !== "ok";
   return {

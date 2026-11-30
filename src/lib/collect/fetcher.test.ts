@@ -87,6 +87,13 @@ describe("site fetcher passive policy", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("fetches a link the rendered page shows only once it is discovered", async () => {
+    const { fetcher } = setup();
+    expect(await fetcher.get("/pricing", { kind: "page", method: "HEAD" })).toMatchObject({ ok: false, error: "not_discovered" });
+    fetcher.discover!(["https://shop.example/pricing#plans"]);
+    expect(await fetcher.get("/pricing", { kind: "page", method: "HEAD" })).toMatchObject({ ok: true });
+  });
+
   it("learns URLs from robots.txt, sitemaps and stylesheets", async () => {
     const { fetcher } = setup({
       "https://shop.example/robots.txt": "Sitemap: https://shop.example/sm-index.xml",

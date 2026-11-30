@@ -50,8 +50,10 @@ const SCOUT_WAIT_MS = 60_000; // other rooms stop waiting for Scout after this a
 const STAGE_GRACE_MS = 20_000; // critic and chair may run this far past the run deadline
 
 // Rooms that judge what a visitor reads or sees read the page after its JavaScript ran when the
-// server HTML is an empty app shell. Searchability, Shield and Speed judge what servers and
-// crawlers receive (most AI crawlers run no JavaScript), so they keep the server HTML.
+// server HTML is an empty app shell; the pipeline labels their facts and adds the note. Searchability,
+// Shield and Speed judge what servers and crawlers receive (most AI crawlers run no JavaScript), so
+// they keep the server HTML and read the rendered page only for the checks of what scripts add,
+// labelling those facts and writing their notes themselves.
 export const RENDERED_ROOMS: ReadonlySet<AuditRoomId> = new Set(["scout", "access", "relevance", "content", "text-slop", "design-slop", "coach"]);
 
 // A rendered room's facts and wording: "html" facts become "rendered", "server HTML" is reworded.
@@ -217,7 +219,7 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
       return;
     }
     const ctx = page.ctx;
-    // One render per run, only for an empty app shell. Rooms in RENDERED_ROOMS wait for it; the rest start at once.
+    // One render per run, only for an empty app shell. Every room waits for it; it settles at once when no render is needed.
     const rendering = d.render(ctx).catch((): Rendered => ({ outcome: { status: "failed", reason: "the browser failed", ms: 0 } }));
     const visitorCtx = rendering.then((r): PageContext => ({ ...ctx, render: r.outcome, ...(r.outcome.status === "rendered" && r.html !== undefined ? { renderedHtml: r.html } : {}) }));
 
@@ -302,9 +304,9 @@ export async function runAudit(opts: RunAuditOptions): Promise<void> {
         room.id,
         (async () => {
           try {
-            const roomCtx = RENDERED_ROOMS.has(room.id) ? await visitorCtx : ctx;
+            const roomCtx = await visitorCtx;
             const raw = await room.collect(roomCtx);
-            const facts = acceptFacts(room.id, roomCtx.renderedHtml === undefined ? raw : asRendered(raw));
+            const facts = acceptFacts(room.id, RENDERED_ROOMS.has(room.id) && roomCtx.renderedHtml !== undefined ? asRendered(raw) : raw);
             send({ type: "facts", room: room.id, facts });
             return facts;
           } catch (err) {

@@ -537,3 +537,25 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     expect((await run({ html, psi: samplePsi() })).result.findings.find((f) => f.id === "speed.inline_css")).toBeDefined();
   });
 });
+
+describe("speed on an empty app shell that was rendered", () => {
+  const shell = '<!doctype html><html><head><script type="module" src="/app.js"></script></head><body><div id="root"></div></body></html>';
+  const shown =
+    '<html><head><script type="module" src="/app.js"></script><script async src="https://a.example.net/1.js"></script><script async src="https://b.example.org/2.js"></script><script async src="https://c.example.io/3.js"></script></head>' +
+    '<body><div id="root"><img src="/a.png"><img src="/b.png" width="10" height="10"></div></body></html>';
+
+  it("reads images and third-party scripts from the rendered page and the head from the server HTML", async () => {
+    const ctx = { ...fakePageContext({ html: shell }), renderedHtml: shown, render: { status: "rendered" as const, ms: 1000 } };
+    const facts = await room.collect(ctx);
+    const F = factMap(facts);
+    expect(F["speed.image_count"]).toMatchObject({ value: 2, source: "rendered", label: "Images in the rendered page" });
+    expect(F["speed.images_without_dimensions"]).toMatchObject({ value: 1, source: "rendered" });
+    expect(F["speed.third_party_script_hosts"]).toMatchObject({ value: ["a.example.net", "b.example.org", "c.example.io"], source: "rendered" });
+    expect(F["speed.blocking_head_scripts"]).toMatchObject({ value: 0, source: "html" });
+    expect(F["speed.html_element_count"].source).toBe("html");
+    const result = await room.interpret({ facts, siteType: OTHER_SITE }, undefined);
+    expect(result.findings.map((f) => f.id)).toEqual(expect.arrayContaining(["speed.layout_shift", "speed.third_party_scripts"]));
+    expect(result.notes).toContain("Google's lab test was unavailable, so these causes come from the page HTML alone.");
+    expect(result.notes.some((n) => n.startsWith("The server sent an empty app shell, so the image and third-party script checks"))).toBe(true);
+  });
+});

@@ -8,7 +8,7 @@
 
 import { load, type CheerioAPI } from "cheerio";
 import type { Browser, BrowserContext, Page, Route, WebSocketRoute } from "playwright";
-import type { RenderOutcome, SafeResponse } from "../contracts";
+import type { Fact, RenderOutcome, SafeResponse } from "../contracts";
 import { createLimiter } from "../limit";
 import { safeFetch, USER_AGENT, type SafeFetchOptions } from "../safeFetch";
 import { TOTAL_BYTES_PER_RUN } from "./fetcher";
@@ -71,6 +71,8 @@ export function renderedWording(s: string): string {
     .replace(/ \(before (?:JavaScript|scripts run)\)/g, "")
     .replace(/before (?:JavaScript runs|any script runs)/g, "after JavaScript ran");
 }
+// A fact a crawler-facing room read from the rendered page: "html" becomes "rendered", its label reworded.
+export const renderedFact = (f: Fact): Fact => ({ ...f, ...(f.source === "html" ? { source: "rendered" as const } : {}), ...(f.label ? { label: renderedWording(f.label) } : {}) });
 export const renderedNote = (ms: number) =>
   `The server sent an empty app shell, so this room read the page after its JavaScript ran (${(ms / 1000).toFixed(1)} s), as a visitor's browser shows it.`;
 export const renderFailedNote = (reason: string) =>

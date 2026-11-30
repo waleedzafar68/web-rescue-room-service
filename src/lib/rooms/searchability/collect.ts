@@ -10,7 +10,8 @@ import robotsParser from "robots-parser";
 import { gunzipSync } from "node:zlib";
 import type { Fact, FactSource, FactValue, FetchOutcome, PageContext, PsiAudit, PsiResult } from "@/lib/contracts";
 import { blankAlt } from "@/lib/collect/alt";
-import { serverText } from "@/lib/collect/render";
+import { extractResources } from "@/lib/collect/page";
+import { renderedFact, serverText } from "@/lib/collect/render";
 import { pageH1s } from "@/lib/collect/headline";
 import { sameSite } from "@/lib/guard";
 import { emptyStateIn, mainImageInHtml } from "../content/signals";
@@ -482,6 +483,52 @@ export function htmlFacts(html: string, pageUrl: string, headers: Record<string,
   return facts;
 }
 
+// On an empty app shell these checks of the page body read the rendered page, as Google does after rendering.
+const BODY_FACTS = new Set([
+  "seo.h1_count", "seo.h1_texts", "seo.h1_empty_count", "seo.heading_count", "seo.heading_skips",
+  "seo.image_count", "seo.images_missing_alt", "seo.images_poor_alt", "seo.images_described", "seo.images_empty_alt", "seo.images_all_empty_alt",
+  "seo.jsonld_blocks", "seo.jsonld_invalid", "seo.jsonld_untyped", "seo.jsonld_types", "seo.microdata_types", "seo.jsonld_placeholders",
+  "seo.jsonld_incomplete", "seo.jsonld_deprecated_types", "seo.same_as_count",
+  "seo.internal_link_count", "seo.external_link_count", "seo.vague_link_count", "seo.vague_link_texts", "seo.word_count", "seo.text_excerpt",
+  "seo.tel_links", "seo.schema_phone_on_page", "seo.schema_postcode_on_page", "seo.dead_google_links", "seo.analytics_tags",
+]);
+
+// Head tag groups as seo.client_rendered_tags names them. Head tags stay the server's: AI crawlers and link previews read only that.
+export const TAG = {
+  title: "title",
+  description: "meta description",
+  canonical: "canonical tag",
+  robots: "robots meta tag",
+  share: "share preview tags",
+  hreflang: "hreflang language tags",
+  charset: "character encoding tag",
+  viewport: "viewport tag",
+  lang: "page language",
+};
+const HEAD_GROUPS: [string, string[]][] = [
+  [TAG.title, ["seo.title"]],
+  [TAG.description, ["seo.meta_description"]],
+  [TAG.canonical, ["seo.canonical"]],
+  [TAG.robots, ["seo.robots_meta"]],
+  [TAG.share, ["seo.open_graph", "seo.twitter_card"]],
+  [TAG.hreflang, ["seo.hreflang"]],
+  [TAG.charset, ["seo.charset_meta"]],
+  [TAG.viewport, ["seo.viewport"]],
+  [TAG.lang, ["seo.html_lang"]],
+];
+const filled = (v: FactValue | undefined): boolean => (Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.values(v).some(Boolean) : !!v);
+
+// Body facts from the rendered page, head facts from the server HTML, and the head tag groups only the rendered page has.
+function withRendered(server: Fact[], rendered: Fact[]): { facts: Fact[]; added: string[] } {
+  const s = new Map(server.map((f) => [f.id, f]));
+  const r = new Map(rendered.map((f) => [f.id, f]));
+  const has = (m: Map<string, Fact>, ids: string[]) => ids.some((id) => filled(m.get(id)?.value));
+  return {
+    facts: server.map((f) => (BODY_FACTS.has(f.id) && r.has(f.id) ? renderedFact(r.get(f.id)!) : f)),
+    added: HEAD_GROUPS.filter(([, ids]) => !has(s, ids) && has(r, ids)).map(([name]) => name),
+  };
+}
+
 // RFC 9309 group selection (a named group replaces *, nothing inherits) as robots-parser does it.
 // Bot names from claude-seo seo-geo (MIT); the vendors' crawler pages were not re-checked (PLAN).
 // The extra training bots are from geo-seo-claude scripts/fetch_page.py (MIT); the user-triggered agents from claude-seo agentic_check.py.
@@ -797,8 +844,10 @@ async function robotsAndSitemap(ctx: PageContext, ogImage: string | null, alsoTh
   return facts;
 }
 
-async function linkSample(ctx: PageContext, alsoThisPage: string[]): Promise<Fact[]> {
-  const sample = sampleLinks(ctx.resources.links, ctx.finalUrl, alsoThisPage);
+// renderedLinks: an empty app shell's links, read from its rendered page.
+async function linkSample(ctx: PageContext, alsoThisPage: string[], renderedLinks: string[] | null): Promise<Fact[]> {
+  const sample = sampleLinks(renderedLinks ?? ctx.resources.links, ctx.finalUrl, alsoThisPage);
+  if (renderedLinks) ctx.fetcher.discover?.(sample);
   // The inner page compared with this one: never a home-page address (/home, /index.html, /en/),
   // which is most often this page again.
   const child = sample.find((l) => !FILE_LINK.test(new URL(l).pathname) && !homeLike(l));
@@ -829,7 +878,9 @@ async function linkSample(ctx: PageContext, alsoThisPage: string[]): Promise<Fac
   const backHere = childRes?.ok && [ctx.finalUrl, ...alsoThisPage].some((u) => selfKey(u) === selfKey(childRes.res.url));
   if (childRes?.ok && !backHere && childRes.res.status === 200 && /html/i.test(childRes.res.headers["content-type"] ?? "html")) {
     const $c = load(childRes.res.text());
-    const t = clean($c("title").filter((_, el) => $c(el).parents("svg").length === 0).first().text());
+    // The shell's inner page is the same shell: its title and description repeat what client_rendered reports.
+    if (renderedLinks && serverText($c).appShell) return facts;
+    const t =clean($c("title").filter((_, el) => $c(el).parents("svg").length === 0).first().text());
     const canon = $c('link[rel="canonical"]').first();
     const c = abs(canon.attr("href"), childRes.res.url);
     const d = clean($c("meta[name]").filter((_, el) => ($c(el).attr("name") ?? "").trim().toLowerCase() === "description").first().attr("content"));
@@ -865,8 +916,10 @@ async function hostVariant(ctx: PageContext): Promise<Fact[]> {
   return facts;
 }
 
-function psiFacts(psi: PsiResult, html: Fact[]): Fact[] {
-  if (!psi.ok) return [fact("seo.psi_status", psi.reason, "psi", "Lighthouse (PageSpeed Insights) status", psi.detail)];
+// added: head tag groups the rendered page has and the server HTML lacks.
+function psiFacts(psi: PsiResult, html: Fact[], added: string[]): Fact[] {
+  const clientTags = (lighthouse: string[]) => fact("seo.client_rendered_tags", [...new Set([...lighthouse, ...added])], "derived", "Tags that appear only after JavaScript runs");
+  if (!psi.ok) return [fact("seo.psi_status", psi.reason, "psi", "Lighthouse (PageSpeed Insights) status", psi.detail), ...(added.length ? [clientTags([])] : [])];
   const seo = psi.categories.seo;
   const failed = (seo?.auditRefs ?? [])
     .filter((ref) => ref.weight > 0)
@@ -876,14 +929,14 @@ function psiFacts(psi: PsiResult, html: Fact[]): Fact[] {
   const val = (id: string) => html.find((f) => f.id === id)?.value;
   // Lighthouse sees the rendered page; a tag it finds that the server HTML lacks arrives by JavaScript.
   const clientOnly = [
-    !val("seo.title") && passes("document-title") ? "title" : null,
-    !val("seo.meta_description") && passes("meta-description") ? "meta description" : null,
+    !val("seo.title") && passes("document-title") ? TAG.title : null,
+    !val("seo.meta_description") && passes("meta-description") ? TAG.description : null,
   ].filter((x): x is string => !!x);
   return [
     fact("seo.psi_status", "ok", "psi", "Lighthouse (PageSpeed Insights) status"),
     fact("seo.lighthouse_seo_score", seo?.score ?? null, "psi", "Google Lighthouse SEO score (mobile, unmodified)"),
     fact("seo.lighthouse_failed", failed.map((a) => a.title).slice(0, 10), "psi", "Lighthouse SEO audits that did not pass"),
-    fact("seo.client_rendered_tags", clientOnly, "derived", "Tags that appear only after JavaScript runs"),
+    clientTags(clientOnly),
     headingOrderFact(psi.audits["heading-order"]),
   ];
 }
@@ -897,7 +950,10 @@ function headingOrderFact(a: PsiAudit | undefined): Fact {
 }
 
 export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
-  const html = htmlFacts(ctx.html, ctx.finalUrl, ctx.headers, ctx.resources.scripts);
+  const server = htmlFacts(ctx.html, ctx.finalUrl, ctx.headers, ctx.resources.scripts);
+  // An empty app shell's rendered page, unless the render still shows an empty shell.
+  const shown = ctx.renderedHtml !== undefined && !serverText(load(ctx.renderedHtml)).appShell ? ctx.renderedHtml : null;
+  const { facts: html, added } = shown ? withRendered(server, htmlFacts(shown, ctx.finalUrl, ctx.headers, ctx.resources.scripts)) : { facts: server, added: [] };
   const val = (id: string) => html.find((f) => f.id === id)?.value;
   const ogImage = (val("seo.og_image") as string | null) ?? null;
   const canonical = val("seo.canonical");
@@ -905,7 +961,7 @@ export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   const alsoThisPage = [ctx.url, ...(typeof canonical === "string" && canonical !== "invalid" ? [canonical] : []), ...(ogUrl ? [ogUrl] : [])];
   const [site, links, variant, canon, llms, psi] = await Promise.all([
     robotsAndSitemap(ctx, ogImage, alsoThisPage),
-    linkSample(ctx, alsoThisPage),
+    linkSample(ctx, alsoThisPage, shown ? extractResources(shown, ctx.finalUrl).links : null),
     hostVariant(ctx),
     canonicalTarget(ctx, canonical, val("seo.canonical_status")),
     llmsTxt(ctx),
@@ -918,5 +974,5 @@ export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
   const emptyLine = imageInHtml === false ? emptyStateIn(ctx.html) : null;
   html.push(fact("seo.partial_html", imageInHtml === null ? null : !imageInHtml && emptyLine !== null, "derived", "The server HTML is filled in by scripts after it loads", emptyLine));
-  return [...html, ...site, ...links, ...variant, ...canon, ...llms, ...psiFacts(psi, html)];
+  return [...html, ...site, ...links, ...variant, ...canon, ...llms, ...psiFacts(psi, html, added)];
 }

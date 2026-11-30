@@ -364,3 +364,63 @@ describe("addresses of this page", () => {
     expect(sampleLinks(["https://dental.example/", "https://www.dental.example/home/", "https://dental.example/prices"], "https://dental.example/site/", ["https://dental.example/", "http://dental.example/home"])).toEqual(["https://dental.example/prices"]);
   });
 });
+
+describe("an empty app shell that was rendered", () => {
+  const head = '<meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="description" content="Gentle family dentistry in Leeds.">';
+  const shell = `<!doctype html><html lang="en"><head>${head}</head><body><div id="root"></div><script src="/app.js"></script></body></html>`;
+  const shown = `<html lang="en"><head>${head}<title>Smile Studio dental care in Leeds</title></head><body><div id="root"><h1>Smile Studio</h1><img src="/team.jpg" alt="Our dental team"><a href="/about">About us</a></div><script src="/app.js"></script></body></html>`;
+  const ctx = (renderedHtml?: string) => ({
+    ...fakePageContext({ url: URL_, html: shell, files: { "https://dental.example/about": { headers: { "content-type": "text/html" }, body: shell } } }),
+    ...(renderedHtml ? { renderedHtml, render: { status: "rendered" as const, ms: 1000 } } : {}),
+  });
+
+  it("judges the body on the rendered page, names the title as added by JavaScript, and keeps the shell finding", async () => {
+    const facts = await collectSearchability(ctx(shown));
+    const f = factMap(facts);
+    expect(f["seo.h1_count"]).toMatchObject({ value: 1, source: "rendered" });
+    expect(f["seo.image_count"]).toMatchObject({ value: 1, source: "rendered", label: "Images in the rendered page" });
+    expect(f["seo.title"]).toMatchObject({ value: null, source: "html" }); // head tags stay the server's
+    expect(f["seo.app_shell"].value).toBe(true);
+    expect(f["seo.client_rendered_tags"].value).toEqual(["title"]);
+    expect(f["seo.links_sampled"].value).toBe(1); // /about, from the rendered page
+    expect(f["seo.child_page"]).toBeUndefined(); // the inner page is the same shell
+    const r = interpretSearchability({ facts, siteType: OTHER_SITE });
+    const ids = r.findings.map((x) => x.id);
+    expect(ids).not.toContain("searchability.h1_missing");
+    expect(ids.filter((id) => id.startsWith("searchability.image_alt"))).toEqual([]);
+    expect(ids).not.toContain("searchability.title_missing");
+    expect(r.findings.filter((x) => /added by JavaScript/.test(x.title)).map((x) => [x.id, x.title])).toEqual([
+      ["searchability.added_by_javascript", "The title is added by JavaScript: Google can see it after rendering, but AI crawlers and link previews do not"],
+    ]);
+    expect(r.findings.find((x) => x.id === "searchability.client_rendered")).toMatchObject({
+      title: "The page is an empty shell until JavaScript runs, so crawlers may see no content",
+      factIds: ["seo.app_shell"],
+    });
+    expect(r.notes.at(-1)).toMatch(/^The server sent an empty app shell, so headings, image alt text/);
+  });
+
+  it("reads the server HTML alone when the render still shows an empty shell", async () => {
+    const f = factMap(await collectSearchability(ctx(shell)));
+    expect(f["seo.h1_count"]).toMatchObject({ value: 0, source: "html" });
+    expect(f["seo.client_rendered_tags"]).toBeUndefined();
+  });
+
+  it("leaves a server-rendered page exactly as before", async () => {
+    const html = page(
+      '<title>Smile Studio dentists</title><meta name="description" content="Gentle dentistry"><link rel="canonical" href="https://dental.example/">',
+      '<h1>Smile Studio</h1><img src="/a.jpg"><a href="/about">About us</a><a href="/gone">read more</a>',
+    );
+    const facts = await collectSearchability(fakePageContext({ url: URL_, html, psi: samplePsi() }));
+    expect(facts.filter((x) => x.source === "rendered")).toEqual([]);
+    const r = interpretSearchability({ facts, siteType: OTHER_SITE });
+    // Pinned from the code before the rendered page was wired in.
+    expect(r.score).toBe(55);
+    expect(r.findings.map((x) => x.id)).toEqual([
+      "searchability.image_alt_missing", "searchability.social_preview", "searchability.viewport_missing", "searchability.title_length",
+      "searchability.description_quality", "searchability.structured_data_missing", "searchability.thin_text", "searchability.robots_missing",
+      "searchability.sitemap_missing", "searchability.broken_links", "searchability.vague_link_text", "searchability.indexable",
+      "searchability.llms_txt", "searchability.analytics_missing",
+    ]);
+    expect(r.notes.at(-1)).toBe("Checks read the HTML the server sends; anything added later by JavaScript is not seen.");
+  });
+});
