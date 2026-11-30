@@ -378,6 +378,14 @@ describe("coach phrasing call", () => {
     expect(issues.slice(1).every((f) => !f.recommendation.includes("37 testimonials"))).toBe(true);
   });
 
+  it("keeps rendered page text out of the facts block", async () => {
+    const facts = (await room.collect(fakePageContext({ url: "https://tasklyn.example/", html: WEAK }))).map((f) => (f.source === "html" ? { ...f, source: "rendered" as const } : f));
+    const llm = fakeLlm(() => ({ items: [] }));
+    await room.interpret({ facts, siteType: SAAS }, llm);
+    expect(llm.calls).toHaveLength(1);
+    expect(JSON.stringify(llm.calls[0].facts)).not.toMatch(/Welcome to Tasklyn|Our Platform Universe/);
+  });
+
   it("falls back to templates when the gateway is unavailable", async () => {
     const { result } = await run(WEAK, SAAS, fakeLlm(() => undefined));
     expect(result.usedLlm).toBe(false);

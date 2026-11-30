@@ -226,7 +226,7 @@ Answer with {"type":"<one id from the list>","subtype":"<sub-type id or null>","
 Example: {"type":"local-services","subtype":"clinic","confidence":"medium","quotes":["Book your dental check-up in Leeds"]}`,
       // Page text (title, description, headline, menu, schema types) reaches the model only inside
       // the evidence block; <facts> holds code-derived values.
-      facts: facts.filter((f) => f.source !== "html"),
+      facts: facts.filter((f) => f.source !== "html" && f.source !== "rendered"),
       evidence: excerpt,
       schema: LlmAnswer,
       maxTokens: 300,

@@ -182,7 +182,7 @@ Answer with {"items":[{"id":"<item id>","you":"<what the site does now>","change
 Examples show the shape and tone only. Example 1: {"items":[{"id":"saas.risk_reducer","you":"Your 'Get started' button has nothing beside it about cost.","change":"If it is true for you, add a short line under the button that removes the fear of paying.","wording":"Free plan, no card needed"}]}
 Example 2: {"items":[{"id":"agency.named_clients","you":"Your page names no client.","change":"Name two or three clients you have permission to mention, with one line on what you did for each.","wording":""}]}`,
     // Measured counts only: page text (headline, links, alt text) never goes in the <facts> block.
-    facts: facts.filter((f) => f.id.startsWith("coach.") && (f.source !== "html" || typeof f.value === "number")),
+    facts: facts.filter((f) => f.id.startsWith("coach.") && ((f.source !== "html" && f.source !== "rendered") || typeof f.value === "number")),
     evidence,
     schema: Phrased,
     maxTokens: 900,

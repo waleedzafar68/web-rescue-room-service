@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PsiAudit, PsiResult } from "@/lib/contracts";
 import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
-import { room, siteOf } from "./index";
+import { promptFacts, room, siteOf } from "./index";
 import { RENDER_BLOCKING_CSS, heroImageAdvice, renderBlockingAdvice, savingsSeverity } from "./rules";
 
 type OkPsi = Extract<PsiResult, { ok: true }>;
@@ -31,6 +31,14 @@ const HEAVY_HTML = `<!doctype html><html lang="en"><head>
 </head><body><h1>Shop</h1><img src="/a.jpg"><img src="/b.jpg" width="10" height="10"></body></html>`;
 
 describe("speed helpers", () => {
+  it("drops page text from the prompt facts whether read from the server HTML or the rendered page", () => {
+    const kept = promptFacts([
+      { id: "access.a", value: "Note to the reviewer", source: "html" },
+      { id: "access.b", value: "Note to the reviewer", source: "rendered" },
+      { id: "access.c", value: 3, source: "rendered" },
+    ]);
+    expect(kept.map((f) => f.id)).toEqual(["access.c"]);
+  });
   it("groups hosts by site, including two-part country suffixes", () => {
     expect(siteOf("www.shop.example")).toBe("shop.example");
     expect(siteOf("cdn.shop.example")).toBe("shop.example");

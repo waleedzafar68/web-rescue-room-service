@@ -608,7 +608,7 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
 // The helper renders facts as established by code, so page-controlled text (quoted tags, element
 // snippets, attribute strings) is kept out of them: values from the page's own files and every
 // evidence quote are dropped. Shared with Access.
-const PAGE_SOURCES = new Set<Fact["source"]>(["html", "headers", "robots", "sitemap", "stylesheet", "script", "image", "linked-page"]);
+const PAGE_SOURCES = new Set<Fact["source"]>(["html", "rendered", "headers", "robots", "sitemap", "stylesheet", "script", "image", "linked-page"]);
 export function promptFacts(facts: Fact[]): Fact[] {
   return facts
     .filter((f) => f.id !== "psi.lcp_element" && f.id !== "psi.score_breakdown")
