@@ -59,6 +59,12 @@ cp .env.example .env.local
 npm run dev
 ```
 
+To judge client-rendered pages (an empty app shell in the server HTML) on what a visitor sees, install the headless browser once. Without it those pages are judged on their server HTML, as before:
+
+```sh
+npx playwright install chromium
+```
+
 Open http://localhost:3000. Every key is optional, and every key is server-only except `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, which Clerk puts in the browser by design. It is read when the app is built (the static pages and the proxy inline it), so set it before the build; a build without it has sign-in off until rebuilt:
 
 - Live audits and comparisons need a signed-in user. Sign-in is Clerk: set `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` from a Clerk application. Without them the app renders and makes no Clerk request; for local development set `DEV_AUTH_USER` to any id (for example `DEV_AUTH_USER=dev-owner`) to act as that user, and `DEV_ADMIN=1` to make it an admin. Both are honoured only when `NODE_ENV` is `development` or `test` (`next dev`, the tests). The recorded example needs no sign-in.
@@ -69,6 +75,7 @@ Open http://localhost:3000. Every key is optional, and every key is server-only 
 - `PSI_API_KEY` turns on Google's PageSpeed Insights lab results for Speed and Access. Without it those rooms say Google's data is unavailable and Access falls back to static checks.
 - `DATABASE_URL` is the Postgres database (on Railway, the Postgres service's `DATABASE_URL`) that holds users, groups, limits, the spend ledger, the audit log and the result cache. Migrations in `db/migrations/` run when the server starts (retried in the background until the database answers), or with `npm run db:migrate`. Without it no run can reserve AI spend (live audits are code-only, comparisons are refused). If it is configured but cannot be read or written, live audits show the recorded example instead and comparisons are refused, since a run could not be counted. For local development and tests `DATABASE_URL=pglite:memory` (or `pglite:<directory>` to keep the data) runs an in-process Postgres with no server.
 - `RECORDED_ONLY=1` serves only the recorded example and makes no live calls.
+- `RENDER_JS=0` switches off the JavaScript renderer. Deployed, the root `Dockerfile` (selected by `railway.json`) builds on the official Playwright image, so Chromium is always there; declare any build-time `NEXT_PUBLIC_` variable as an `ARG` in it, since Railway passes service variables to a Docker build only that way.
 
 Fill in `.env.local` with your own values. It is ignored by git and must never be committed. When deployed, set the same variables in the host's settings.
 

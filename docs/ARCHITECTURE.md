@@ -42,7 +42,7 @@ Static data a room ships (phrase lists, marker tables, playbook JSON) goes in it
 
 1. `POST /api/audit` normalises the URL and applies the guard chain (`src/lib/guard.ts`, `src/lib/auth.ts`, `src/lib/ledger.ts`): forgery rules, a signed-in user (401 otherwise, 403 when suspended), the model profile, the cache for this URL and profile, the provider balance flag, then the ledger's reservation against the admin-configured limits. See "Service: models, cost and quotas" and "Accounts, limits and audit log".
 2. `runAudit` (`src/lib/pipeline.ts`) starts PSI and the guarded page fetch together. A page that is not HTTP 200 HTML on the submitted site ends the run as unreachable before any room starts.
-3. Every room's `collect(ctx)` starts at once. Facts stream to the browser as each finishes.
+3. Every room's `collect(ctx)` starts at once. Facts stream to the browser as each finishes. When the server HTML is an empty app shell, the page is rendered once first and the rooms that judge what a visitor sees wait for it (see "Rendering client-side pages").
 4. Scout's `interpret` runs first. Every other room's `interpret` waits for Scout's site type (at most 60 s, then `"other"`). The coach's `interpret` also waits until every other room has collected.
 5. Rooms still running at 200 s are cut and shown as timed out. A room that throws becomes "no opinion" and the run continues.
 6. Code pre-pass, code conflict detection, rebuttals (first two conflicts, only with an LLM), the critic, then the chair. At 240 s outstanding requests abort and code fallbacks fill in.
@@ -76,6 +76,7 @@ interface InterpretInput { facts: Fact[]; siteType: SiteTypeGuess | null } // nu
 | `setCookies` | Raw `Set-Cookie` lines of the final response |
 | `redirects` | Each earlier hop: `url`, `status`, `headers`, `setCookies` (HTTP to HTTPS, apex to www) |
 | `html`, `htmlTruncated` | Raw server HTML (no JavaScript ran), cut at 3 MB |
+| `renderedHtml`, `render` | The page after its JavaScript ran, and how that went (`rendered` with `ms`, `not-needed`, or `failed` with a plain `reason`). Only for Scout, Access, Relevance, Content, Text slop, Design slop and the coach, and only when the server HTML is an empty app shell. Read `ctx.renderedHtml ?? ctx.html` |
 | `tls` | The one ordinary handshake of the page fetch: protocol, cipher, issuer, subject, validity, up to 20 names. Null on http |
 | `fetchedAt` | ISO time |
 | `resources` | Absolute URLs the HTML references: `stylesheets`, `scripts`, `images` (src, srcset, poster), `icons`, `links` (`a[href]`) |
@@ -108,14 +109,36 @@ Results are memoised: two rooms asking for the same URL and method cause one req
 
 Shield's fixed public APIs (Google and Cloudflare DNS-over-HTTPS, hstspreload.org, the Observatory API) go through `fetchPublicJson` in `src/lib/collect/publicApi.ts`. ESLint forbids global `fetch`, `node:http(s)`, `net`, `tls`, `dns`, `undici` and direct `safeFetch` imports inside `src/lib/rooms/`.
 
+## Rendering client-side pages
+
+A page built in the browser (React, Vue or Angular with an empty root element) sends crawlers almost no text, so the rooms that judge what a visitor reads would have nothing to judge. `src/lib/collect/render.ts` renders such a page once per run in headless Chromium (Playwright) and the pipeline hands the result to the rooms that judge what a visitor reads or sees.
+
+- **When.** Only when `needsRender(ctx.html)` holds: under 50 words of server text and an empty framework root (`#root`, `#__next`, `#app`, `#__nuxt`, `[data-reactroot]`, `app-root`), the same test as Searchability's `seo.app_shell`. A page with real server text is never rendered.
+- **Who reads it.** Scout, Access, Relevance, Content, Text slop, Design slop and the coach get `ctx.renderedHtml` (`RENDERED_ROOMS` in `src/lib/pipeline.ts`): they judge what a visitor reads, sees or hears through a screen reader, which is the page after its scripts ran. Searchability, Shield and Speed keep the server HTML: they judge what servers and crawlers receive, and most AI crawlers run no JavaScript, so `seo.client_rendered_tags` and `seo.app_shell` still fire and a render never turns "not measured" into a pass for them. `ctx.resources` and `ctx.fetcher` stay those of the server HTML.
+- **Honesty.** In those rooms the pipeline marks `html` facts as `rendered`, rewords "server HTML" to "rendered page" in labels, notes and finding text, and adds a note that the room read the page after its JavaScript ran. When a needed render fails, the rooms read the server HTML as before ("not enough text") and a note gives the reason. When the renderer is unavailable (no Chromium installed, or `RENDER_JS=0`), the run is exactly what it was without one.
+- **The passive boundary.** Chromium opens no connection of its own. Every request it makes is intercepted (`context.route("**/*")`): the page itself is served once from the server HTML already fetched; every other GET or HEAD goes through `safeFetch` (public addresses only, DNS checked and pinned, ports 80 and 443, re-checked redirects) and is fulfilled with its status, headers and decoded body; everything else is aborted. Behind that, Chromium resolves no names (`--host-resolver-rules=MAP * ~NOTFOUND`) and its only proxy has a name that cannot exist (`proxy.invalid`, loopback included), so a preconnect, DNS prefetch or WebRTC packet that skipped interception fails inside the browser. The browser gets no server environment variables, runs scripts without JIT and with a 512 MB heap, and uses the OS sandbox where the host allows it (a container without user namespaces runs without it, which the log says at launch).
+
+| Limit | Value |
+|---|---|
+| Methods | GET and HEAD; anything else, and any non-http(s) scheme, is aborted |
+| Refused outright | Images, media and fonts (not needed to read text); WebSockets (closed before they connect); service workers (blocked); downloads; popups (closed); permission prompts (none granted); dialogs (dismissed) |
+| Documents | The page itself once, from the server HTML; any other navigation, frame or popup document gets 204 No Content, so the page stays where it is |
+| Time | 15 s per render: load, then until the page shows at least 50 words and either the network is idle or the text stops growing for 0.75 s (a loading screen keeps it waiting); at most 15 s more waiting for a free slot |
+| Requests | 150 per render, 6 at once, 10 s and 5 MB each |
+| Bytes | 30 MB per render (the fetcher's per-run total) |
+| Rendered HTML | 3 MB and the page fetch's element and depth caps; past them the render fails |
+| Concurrency | 2 renders at once per process; one shared browser, launched on first use and again after a crash; a fresh context per render, always closed |
+
+Rooms never import Playwright or call the renderer (ESLint forbids both inside `src/lib/rooms/`). The production image (`Dockerfile`, built by Railway via `railway.json`) is based on the official Playwright image whose version matches the pinned `playwright` package, so the browser is always the one that package expects.
+
 ## Facts
 
 ```ts
 interface Fact {
   id: string;          // "<prefix>.<snake_case>", stable across runs
   value: FactValue;    // JSON-safe; prefer number, string, boolean or a short string list
-  source: FactSource;  // html | headers | psi | robots | sitemap | stylesheet | script | image |
-                       // linked-page | tls | dns | public-api | playbook | derived | llm
+  source: FactSource;  // html | rendered | headers | psi | robots | sitemap | stylesheet | script |
+                       // image | linked-page | tls | dns | public-api | playbook | derived | llm
   label?: string;      // plain name for the UI: "Largest Contentful Paint (lab)"
   evidence?: string;   // verbatim quote, at most 300 characters
 }
@@ -293,7 +316,7 @@ Then import it in `src/lib/recorded.ts` ahead of the placeholder; `src/lib/recor
 
 ## Environment
 
-Names only (values live in `.env.local` locally and in the host's settings; never read, print or commit them). Server-only, never with a `NEXT_PUBLIC_` prefix: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `SERVICE_DEFAULT_ROOMS_MODEL`, `SERVICE_DEFAULT_JUDGE_MODEL`, `DATABASE_URL`, `CLERK_SECRET_KEY`, `ADMIN_USER_IDS`, `ADMIN_EMAILS`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `DEV_AUTH_USER`, `DEV_ADMIN`, `PSI_API_KEY`, `RECORDED_ONLY`. Public by design: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. Without a provider key, runs whose profile needs it are code-only. Without `PSI_API_KEY`, `ctx.psi` resolves to `no_key`. Without `DATABASE_URL` no run can reserve spend (live audits are code-only, comparisons are refused) and the result cache is per-instance memory. `RECORDED_ONLY=1` serves only the recorded run. Spend caps are database rows set in the admin dashboard, not variables; see "Accounts, limits and audit log". This service never uses the competition's LiteLLM gateway or any `LITELLM_*` variable.
+Names only (values live in `.env.local` locally and in the host's settings; never read, print or commit them). Server-only, never with a `NEXT_PUBLIC_` prefix: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `SERVICE_DEFAULT_ROOMS_MODEL`, `SERVICE_DEFAULT_JUDGE_MODEL`, `DATABASE_URL`, `CLERK_SECRET_KEY`, `ADMIN_USER_IDS`, `ADMIN_EMAILS`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, `DEV_AUTH_USER`, `DEV_ADMIN`, `PSI_API_KEY`, `RECORDED_ONLY`, `RENDER_JS`. Public by design: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. Without a provider key, runs whose profile needs it are code-only. Without `PSI_API_KEY`, `ctx.psi` resolves to `no_key`. Without `DATABASE_URL` no run can reserve spend (live audits are code-only, comparisons are refused) and the result cache is per-instance memory. `RECORDED_ONLY=1` serves only the recorded run. `RENDER_JS=0` switches the JavaScript renderer off (the tests set it). Spend caps are database rows set in the admin dashboard, not variables; see "Accounts, limits and audit log". This service never uses the competition's LiteLLM gateway or any `LITELLM_*` variable.
 
 ## Installed libraries
 

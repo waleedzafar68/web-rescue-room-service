@@ -1,0 +1,12 @@
+node_modules
+.next
+.git
+.env*
+.claude
+.vercel
+coverage
+reports
+*.tsbuildinfo
+*.log
+*.ndjson
+.DS_Store
