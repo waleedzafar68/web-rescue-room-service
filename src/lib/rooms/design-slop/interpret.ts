@@ -325,6 +325,8 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
   const linked = num(v("stylesheets_linked"));
   if (!lowCoverage && linked > num(v("stylesheets_read"))) notes.push(`Read ${num(v("stylesheets_read"))} of the ${linked} stylesheets the page links; tells in the others were not checked.`);
   if (v("screenshot_status") !== "ok") notes.push("Google's screenshot was not available, so the palette and screenshot checks did not run.");
+  else if (v("screenshot_source") === "final_may_show_loading")
+    notes.push("Google's full-page capture could not be used, so the colours come from its first-screen screenshot, which may show a loading screen instead of the page.");
 
   // One LLM call: explain the code facts, and judge the screenshot when the model can see it.
   let usedLlm = false;

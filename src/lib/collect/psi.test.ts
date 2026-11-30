@@ -44,6 +44,22 @@ describe("trimPsi", () => {
     expect(r.audits["final-screenshot"]).toBeUndefined();
     expect(r.audits["screenshot-thumbnails"]).toBeUndefined();
   });
+  it("keeps the full-page capture with its size, and drops one that is too big, not a raster image or has no size", () => {
+    const withFull = (screenshot: unknown) => trimPsi({ lighthouseResult: { ...raw.lighthouseResult, fullPageScreenshot: { screenshot, nodes: {} } } }, "https://shop.example/");
+    const ok = withFull({ data: "data:image/webp;base64,UklGRg==", width: 412, height: 2400 });
+    expect(ok.ok && ok.fullPageScreenshot).toEqual({ data: "data:image/webp;base64,UklGRg==", width: 412, height: 2400 });
+    for (const bad of [
+      { data: `data:image/webp;base64,${"A".repeat(2_000_001)}`, width: 412, height: 2400 },
+      { data: "data:image/svg+xml;base64,PHN2Zz4=", width: 412, height: 2400 },
+      { data: "data:image/jpeg;base64,/9j/", width: 0, height: 2400 },
+      { data: "data:image/jpeg;base64,/9j/" },
+    ]) {
+      const r = withFull(bad);
+      expect(r.ok && r.fullPageScreenshot).toBeNull();
+    }
+    const none = trimPsi(raw, "https://shop.example/");
+    expect(none.ok && none.fullPageScreenshot).toBeNull();
+  });
   it("keeps a checklist's parts (the document check) as rows", () => {
     const checklist = {
       noRedirects: { label: "Avoid 1 redirect", value: false },

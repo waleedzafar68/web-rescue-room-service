@@ -525,6 +525,9 @@ export type PsiResult =
       audits: Record<string, PsiAudit>;
       // final-screenshot as a data:image/jpeg;base64 URI, or null.
       screenshot: string | null;
+      // lighthouseResult.fullPageScreenshot.screenshot, taken after the page settled (a WebP data
+      // URI from PSI today; JPEG, PNG or WebP accepted, at most 2 MB of text), or null.
+      fullPageScreenshot: { data: string; width: number; height: number } | null;
       runWarnings: string[];
     }
   | {

@@ -1,8 +1,9 @@
 import jpeg from "jpeg-js";
+import sharp from "sharp";
 import { describe, expect, it } from "vitest";
 import type { Fact, LlmClient, LlmJsonRequest, PsiResult, RoomResult } from "@/lib/contracts";
 import { fakeLlm, fakePageContext, factMap, OTHER_SITE, samplePsi, type FakeFile } from "@/lib/testing";
-import { colour, detectBuilders, normCssValue, normFamily, paletteLook, screenshotPalette } from "./collect";
+import { colour, designScreenshot, detectBuilders, firstScreenCrop, normCssValue, normFamily, paletteLook, screenshotPalette } from "./collect";
 import { room } from "./index";
 
 const URL0 = "https://shop.example/";
@@ -83,6 +84,84 @@ describe("screenshot palette (V17)", () => {
   });
   it("returns null for a non-JPEG data URI", () => {
     expect(screenshotPalette("data:image/webp;base64,AAAA")).toBeNull();
+  });
+});
+
+describe("first screen of the full-page capture", () => {
+  // A synthetic JPEG: white above row `split`, red from it down (the full page below its first screen).
+  const jpg = (width: number, height: number, split = height) => {
+    const data = Buffer.alloc(width * height * 4, 255);
+    for (let y = split; y < height; y++) for (let x = 0; x < width; x++) data.set([255, 0, 0, 255], (y * width + x) * 4);
+    return `data:image/jpeg;base64,${jpeg.encode({ data, width, height }, 90).data.toString("base64")}`;
+  };
+  const size = (uri: string) => {
+    const img = jpeg.decode(Buffer.from(uri.split(",")[1], "base64"));
+    return { width: img.width, height: img.height };
+  };
+  const psiWith = (full: { data: string; width: number; height: number } | null) => {
+    const psi = samplePsi();
+    if (!psi.ok) throw new Error("expected ok");
+    return { ...psi, screenshot: jpg(20, 40), fullPageScreenshot: full };
+  };
+  const FULL = { data: jpg(40, 300, 80), width: 40, height: 300 };
+
+  it("crops the top of the full page to the first screen's shape", async () => {
+    const crop = await firstScreenCrop(FULL, 40 / 20);
+    expect(size(crop!)).toEqual({ width: 40, height: 80 });
+    const top = screenshotPalette(crop!)![0]; // only the first screen: white, none of the red below it
+    expect(top.share).toBeGreaterThan(0.95);
+    expect(top.l).toBeGreaterThan(0.95);
+    expect(size((await firstScreenCrop({ ...FULL, data: jpg(40, 50), height: 50 }, 2))!)).toEqual({ width: 40, height: 50 }); // a page shorter than one screen is kept whole
+  });
+
+  it("reads the WebP that PSI sends", async () => {
+    const webp = await sharp({ create: { width: 40, height: 300, channels: 3, background: "#0000ff" } }).webp().toBuffer();
+    const crop = await firstScreenCrop({ data: `data:image/webp;base64,${webp.toString("base64")}`, width: 40, height: 300 }, 2);
+    expect(crop).toMatch(/^data:image\/jpeg;base64,/);
+    expect(size(crop!)).toEqual({ width: 40, height: 80 });
+  });
+
+  it("refuses a capture too large to decode safely, or not an image", async () => {
+    expect(await firstScreenCrop({ ...FULL, width: 5_000, height: 5_000 }, 2)).toBeNull();
+    expect(await firstScreenCrop({ ...FULL, data: "data:image/jpeg;base64,AAAA" }, 2)).toBeNull();
+    expect(await firstScreenCrop({ ...FULL, data: "data:image/svg+xml;base64,PHN2Zz4=" }, 2)).toBeNull();
+  });
+
+  it("uses the crop only for a page that needed a render, else falls back to the first-screen screenshot", async () => {
+    const psi = psiWith(FULL);
+    expect(await designScreenshot(psi, { status: "not-needed" })).toEqual({ uri: psi.screenshot, source: "final" });
+    expect(await designScreenshot(psi, undefined)).toEqual({ uri: psi.screenshot, source: "final" });
+    const shell = await designScreenshot(psi, { status: "rendered", ms: 900 });
+    expect(shell?.source).toBe("first_screen");
+    expect(size(shell!.uri)).toEqual({ width: 40, height: 80 });
+    expect((await designScreenshot(psi, { status: "failed", reason: "renderer unavailable", ms: 0 }))?.source).toBe("first_screen");
+    for (const full of [null, { ...FULL, width: 5_000, height: 5_000 }, { ...FULL, data: "data:image/png;base64,AAAA" }])
+      expect(await designScreenshot(psiWith(full), { status: "rendered", ms: 900 })).toEqual({ uri: psi.screenshot, source: "final_may_show_loading" });
+  });
+
+  it("labels the image it used; a normal page keeps exactly today's facts", async () => {
+    const html = page("<title>Shop</title>", '<div id="root"></div>');
+    const collect = async (render: Parameters<typeof designScreenshot>[1], full: typeof FULL | null) => {
+      const ctx = { ...fakePageContext({ url: URL0, html, psi: psiWith(full) }), ...(render ? { render } : {}) };
+      const facts = await room.collect(ctx);
+      return { facts, f: factMap(facts), result: await room.interpret({ facts, siteType: OTHER_SITE }) };
+    };
+    const plain = await collect(undefined, FULL);
+    expect(plain.f["dslop.screenshot"]).toMatchObject({ value: psiWith(null).screenshot, label: "First-screen screenshot (Google PageSpeed Insights)" });
+    expect(plain.f["dslop.screenshot_palette"].label).toBe("First-screen colours from Google's screenshot");
+    expect(plain.f["dslop.screenshot_source"]).toBeUndefined();
+    expect(plain.facts).toEqual((await collect({ status: "not-needed" }, FULL)).facts);
+
+    const shell = await collect({ status: "rendered", ms: 900 }, FULL);
+    expect(size(String(shell.f["dslop.screenshot"].value))).toEqual({ width: 40, height: 80 });
+    expect(shell.f["dslop.screenshot"].label).toBe("The first screen after the page finished loading, from Google's full-page capture");
+    expect(shell.f["dslop.screenshot_source"].value).toBe("first_screen");
+    expect(shell.result.notes.join(" ")).not.toMatch(/loading screen/);
+
+    const fallback = await collect({ status: "rendered", ms: 900 }, null);
+    expect(fallback.f["dslop.screenshot"].value).toBe(psiWith(null).screenshot);
+    expect(fallback.f["dslop.screenshot_source"]).toMatchObject({ value: "final_may_show_loading", label: "Google's first-screen screenshot, which may show a loading screen" });
+    expect(fallback.result.notes).toContain("Google's full-page capture could not be used, so the colours come from its first-screen screenshot, which may show a loading screen instead of the page.");
   });
 });
 

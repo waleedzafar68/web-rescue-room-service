@@ -10,6 +10,7 @@ const TIMEOUT_MS = 90_000;
 const RETRY_IF_FAILED_WITHIN_MS = 45_000;
 const ITEMS_PER_AUDIT = 10;
 const DROP_AUDITS = new Set(["final-screenshot", "screenshot-thumbnails", "full-page-screenshot"]);
+const FULL_PAGE_MAX_CHARS = 2_000_000; // the full-page capture's data URI; a longer one is dropped
 
 type Scalar = string | number | boolean | null;
 
@@ -68,7 +69,7 @@ interface RawAudit {
   details?: { type?: string; data?: string; items?: unknown; overallSavingsMs?: number; overallSavingsBytes?: number };
 }
 
-// Keep what rooms use; drop screenshots (except the first-screen one), traces and long tables.
+// Keep what rooms use; drop screenshots (except the first-screen one and the full-page capture), traces and long tables.
 export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
   const lr = (json as { lighthouseResult?: Record<string, unknown> })?.lighthouseResult;
   if (!lr) return { ok: false, reason: "error", detail: "PageSpeed Insights returned no Lighthouse result." };
@@ -116,6 +117,18 @@ export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
     };
   }
   const shot = rawAudits["final-screenshot"]?.details?.data;
+  const full = (lr.fullPageScreenshot as { screenshot?: { data?: unknown; width?: unknown; height?: unknown } } | undefined)?.screenshot;
+  const fullPageScreenshot =
+    full &&
+    typeof full.data === "string" &&
+    full.data.length <= FULL_PAGE_MAX_CHARS &&
+    /^data:image\/(jpeg|png|webp);base64,/.test(full.data) &&
+    typeof full.width === "number" &&
+    full.width > 0 &&
+    typeof full.height === "number" &&
+    full.height > 0
+      ? { data: full.data, width: full.width, height: full.height }
+      : null;
   return {
     ok: true,
     strategy: "mobile",
@@ -126,6 +139,7 @@ export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
     categories,
     audits,
     screenshot: typeof shot === "string" && shot.startsWith("data:image/") ? shot : null,
+    fullPageScreenshot,
     runWarnings: Array.isArray(lr.runWarnings) ? (lr.runWarnings as unknown[]).map(String).slice(0, 10) : [],
   };
 }

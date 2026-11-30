@@ -196,6 +196,8 @@ function DesignSlopView({ facts }: { facts: Map<string, Fact> }) {
   const palette = val<string[]>(facts, "dslop.screenshot_palette", []);
   const look = val<string | null>(facts, "dslop.screenshot_look", null);
   const shot = val<string | null>(facts, "dslop.screenshot", null);
+  const shotSource = val<string | null>(facts, "dslop.screenshot_source", null);
+  const cropped = shotSource === "first_screen";
   // Raster data URIs only: never a remote URL or an SVG.
   const shotSrc = shot && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(shot) ? shot : null;
   const builder = ai ?? site;
@@ -237,13 +239,24 @@ function DesignSlopView({ facts }: { facts: Map<string, Fact> }) {
       {shotSrc && (
         <figure>
           {/* eslint-disable-next-line @next/next/no-img-element -- an inline data URI, nothing for next/image to optimise */}
-          <img src={shotSrc} alt="The site's first screen on a phone, as Google's PageSpeed test captured it" className="h-auto max-h-96 w-auto max-w-full border-2 border-ink" />
-          <figcaption className="mt-1 text-sm">The first screen as Google&apos;s phone test saw it. The colours below come from this image.</figcaption>
+          <img
+            src={shotSrc}
+            alt={cropped ? "The site's first screen on a phone after the page finished loading, cut from Google's full-page capture" : "The site's first screen on a phone, as Google's PageSpeed test captured it"}
+            className="h-auto max-h-96 w-auto max-w-full border-2 border-ink"
+          />
+          <figcaption className="mt-1 text-sm">
+            {cropped
+              ? "The first screen after the page finished loading, from Google's full-page capture."
+              : shotSource === "final_may_show_loading"
+                ? "The first screen as Google's phone test saw it. It may show a loading screen instead of the page."
+                : "The first screen as Google's phone test saw it."}{" "}
+            The colours below come from this image.
+          </figcaption>
         </figure>
       )}
       {palette.length > 0 && (
         <div>
-          <p className="text-sm font-bold">First-screen colours, from Google&apos;s screenshot{look ? `: looks like ${look}` : ""}</p>
+          <p className="text-sm font-bold">First-screen colours, from Google&apos;s {cropped ? "full-page capture" : "screenshot"}{look ? `: looks like ${look}` : ""}</p>
           <ul className="mt-2 flex flex-wrap gap-2">
             {palette.map((p) => {
               const [hex, share] = p.split(" ");

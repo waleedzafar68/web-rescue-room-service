@@ -8,13 +8,16 @@ import { converter, differenceCiede2000, formatHex, parse as parseColour, type C
 import jpeg from "jpeg-js";
 import postcss, { type AtRule, type Root, type Rule } from "postcss";
 import quantize from "quantize";
+import sharp from "sharp";
 import { CSS_URL_RE } from "@/lib/collect/fetcher";
-import type { Fact, FactSource, FactValue, PageContext } from "@/lib/contracts";
+import type { Fact, FactSource, FactValue, PageContext, PsiResult, RenderOutcome } from "@/lib/contracts";
 import * as T from "./tables";
 
 const MAX_SHEETS = 8; // the room's own cap; the fetcher also caps stylesheets per run
 const SHELL_TEXT_CHARS = 200;
 const SCREENSHOT_FACT_MAX = 140_000;
+const FULL_PAGE_MAX_PIXELS = 20_000_000; // decode guard for Google's full-page capture
+const CROP_LABEL = "The first screen after the page finished loading, from Google's full-page capture";
 
 // ---------------------------------------------------------------------------------------------
 // CSS model
@@ -258,6 +261,39 @@ export function screenshotPalette(dataUri: string): { hex: string; share: number
   }
 }
 
+// The top of Google's full-page capture (JPEG, PNG or WebP), cut to the first screen's shape
+// (aspect = height / width) and re-encoded as JPEG. Null when unusable or too large to decode.
+export async function firstScreenCrop(full: { data: string; width: number; height: number }, aspect: number): Promise<string | null> {
+  const b64 = /^data:image\/(?:jpeg|png|webp);base64,([\s\S]+)$/.exec(full.data)?.[1];
+  if (!b64 || !(aspect > 0) || full.width * full.height > FULL_PAGE_MAX_PIXELS) return null;
+  try {
+    const img = sharp(Buffer.from(b64, "base64"), { limitInputPixels: FULL_PAGE_MAX_PIXELS });
+    const { width, height } = await img.metadata();
+    if (!width || !height) return null;
+    const out = await img.extract({ left: 0, top: 0, width, height: Math.min(height, Math.round(width * aspect)) }).jpeg({ quality: 80 }).toBuffer();
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
+// The image the room reads. Google's first-screen screenshot can catch a page drawn by JavaScript
+// still on its loading screen, so for an empty app shell the room reads the first screen of the
+// full-page capture instead, taken after the page settled; failing that, the first-screen shot.
+export type ScreenshotSource = "final" | "first_screen" | "final_may_show_loading";
+export async function designScreenshot(psi: Extract<PsiResult, { ok: true }>, render: RenderOutcome | undefined): Promise<{ uri: string; source: ScreenshotSource } | null> {
+  if (!psi.screenshot) return null;
+  if (!render || render.status === "not-needed") return { uri: psi.screenshot, source: "final" };
+  let crop: string | null = null;
+  if (psi.fullPageScreenshot) {
+    const meta = await sharp(Buffer.from(psi.screenshot.replace(/^data:[^,]*,/, ""), "base64"))
+      .metadata()
+      .catch(() => null);
+    if (meta?.width && meta.height) crop = await firstScreenCrop(psi.fullPageScreenshot, meta.height / meta.width);
+  }
+  return crop ? { uri: crop, source: "first_screen" } : { uri: psi.screenshot, source: "final_may_show_loading" };
+}
+
 // The second-order "looks" from Anthropic's frontend-design skill (idea source only).
 export function paletteLook(p: { hex: string; share: number; l: number; c: number; h: number }[]): string | null {
   const bg = p[0];
@@ -383,17 +419,21 @@ export async function collectDesign(ctx: PageContext): Promise<Fact[]> {
 
   // V17 does not depend on HTML or CSS coverage.
   const psi = await ctx.psi;
-  let shotStatus: string = psi.ok ? (psi.screenshot ? "ok" : "missing") : psi.reason;
-  if (psi.ok && psi.screenshot) {
-    const palette = screenshotPalette(psi.screenshot);
+  const shot = psi.ok ? await designScreenshot(psi, ctx.render) : null;
+  const cropped = shot?.source === "first_screen";
+  let shotStatus: string = psi.ok ? (shot ? "ok" : "missing") : psi.reason;
+  if (shot) {
+    const palette = screenshotPalette(shot.uri);
     if (!palette) shotStatus = "decode_failed";
     else {
-      add("screenshot_palette", palette.slice(0, 8).map((p) => `${p.hex} ${pct(p.share)}`), "psi", "First-screen colours from Google's screenshot");
+      add("screenshot_palette", palette.slice(0, 8).map((p) => `${p.hex} ${pct(p.share)}`), "psi", cropped ? "First-screen colours from Google's full-page capture, after the page finished loading" : "First-screen colours from Google's screenshot");
       add("screenshot_look", paletteLook(palette), "derived", "Default palette look on the first screen (V17)");
-      if (psi.screenshot.length <= SCREENSHOT_FACT_MAX) add("screenshot", psi.screenshot, "psi", "First-screen screenshot (Google PageSpeed Insights)");
+      if (shot.uri.length <= SCREENSHOT_FACT_MAX) add("screenshot", shot.uri, "psi", cropped ? CROP_LABEL : "First-screen screenshot (Google PageSpeed Insights)");
     }
   }
   add("screenshot_status", shotStatus, "psi", "First-screen screenshot");
+  // Only for a page drawn by JavaScript, so every other page keeps exactly the facts it had.
+  if (shot && shot.source !== "final") add("screenshot_source", shot.source, "psi", cropped ? CROP_LABEL : "Google's first-screen screenshot, which may show a loading screen");
 
   if (reason) return facts; // V20 suppresses V4 to V16, V21, V22 (and the V14 cluster built on them)
 

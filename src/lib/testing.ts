@@ -181,6 +181,7 @@ export function samplePsi(): PsiResult {
       },
     },
     screenshot: null,
+    fullPageScreenshot: null,
     runWarnings: [],
   };
 }
