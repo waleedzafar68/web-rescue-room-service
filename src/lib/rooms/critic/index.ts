@@ -102,14 +102,14 @@ function merge(base: Ruling, c: Conflict, ai: CriticAnswer["rulings"][number], k
     const other = outcome === "a" ? "b" : "a";
     outcome = verdictOf(other) === "refuted" ? "compromise" : other;
   }
-  // The model's own ruling text names the side it picked; when code overrides that, say so instead.
+  // The model's own ruling text names the side it picked; when code overrides that, say so instead, in owner words.
   const overridden = outcome !== ai.outcome;
   const ruling = !overridden
     ? clip(ai.ruling)
     : outcome === "compromise"
-      ? `The facts contradict both rooms, so neither change goes ahead as proposed.`
-      : `${ROOM_TITLES[c[outcome].room]}'s point stands: ${c[outcome].recommendation}`;
-  const reason = overridden ? `The critic found the facts contradict ${ROOM_TITLES[c[ai.outcome as "a" | "b"].room]}'s position, so it cannot win.` : clip(ai.reason);
+      ? "The facts contradict both findings, so neither change goes ahead as proposed."
+      : `This point stands: ${c[outcome].recommendation}`;
+  const reason = overridden ? "The facts contradict the other finding, so it cannot go first." : clip(ai.reason);
   const ceiling = stronger(c.a.severity, c.b.severity);
   const severity = severityRank(ai.severity) < severityRank(ceiling) ? ceiling : ai.severity; // demote only
   const fix = ai.fixAssessment?.trim();

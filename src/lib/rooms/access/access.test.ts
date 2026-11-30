@@ -398,6 +398,8 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(count((t) => `<button data-bs-toggle="collapse">Show more options for ${t}</button>`)).toBe(5);
     expect(count((t) => `<button>Toggle sub-menu for ${t}</button>`)).toBe(5);
     expect(count((t) => `<button data-bs-toggle="modal">Open an account for ${t}</button>`)).toBe(0);
+    expect(count((t) => `<button data-modal-toggle="m">Open the form for ${t}</button>`)).toBe(0);
+    expect(count((t) => `<button data-tooltip-toggle="m">Open the form for ${t}</button>`)).toBe(0);
     expect(count((t) => `<button>Open live chat with ${t}</button>`)).toBe(0);
   });
 
@@ -407,6 +409,8 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(factMap(facts)["a11y.image_link_sentence_count"].value).toBe(12);
     expect(factMap(facts)["a11y.image_link_sentences"].value).toHaveLength(5);
     expect(result.findings.find((f) => f.id === "access.image_link_names")).toMatchObject({ kind: "issue", severity: "low", title: "12 image links read out a whole sentence instead of a short name" });
+    const name = "Large seeded sourdough loaf with rye and spelt flour baked in a stone oven, sliced and wrapped in recycled paper for the weekend market stall";
+    expect(factMap(htmlFacts(council(`<a href="/loaf"><img src="/loaf.jpg" alt="${name}"></a>`)))["a11y.image_link_sentence_count"].value).toBe(0);
   });
 
   const AT = { url: "https://tarnmouth.example/", finalUrl: "https://tarnmouth.example/" };
@@ -425,6 +429,7 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(n(`<a href="/a">Bins</a><a href="/b">Bins</a>`)).toBe(0);
     expect(n(`<a href="mailto:hello@tarnmouth.example">Email the council</a><a href="/contact">Email the council</a>`)).toBe(0);
     expect(n(`<ul><li><a data-tab="a" href="#a">Bin days</a></li><li><a data-tab="b" href="#b">School places</a></li></ul><ul><li><a data-tab="c" href="#c">Bin days</a></li><li><a data-tab="d" href="#d">School places</a></li></ul>`)).toBe(0);
+    expect(n(`<div><a data-tab="a" href="#a">Bin days</a></div><a href="/bins">Bin days</a>`)).toBe(0);
   });
 
   it("titles a Google check with no rule of its own by Google's own words", async () => {
@@ -433,6 +438,23 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     p.categories.accessibility!.auditRefs.push({ id: "td-has-header", weight: 7, group: "a11y-tables-lists" });
     const { result } = await run({ html: CLEAN, psi: p });
     expect(result.findings.find((f) => f.target === "aria_usage")).toMatchObject({ title: "Cells in a large table have no header", recommendation: 'Fix the elements Google\'s test lists under "Cells in a large table have no header".' });
+  });
+
+  it("names a merged audit finding the same way whatever order Google's audits come in", async () => {
+    const titles: string[] = [];
+    for (const first of [true, false]) {
+      const p = samplePsi() as OkPsi;
+      const table = { id: "td-has-header", title: "Cells in a large table have no header", description: "", score: 0, scoreDisplayMode: "binary", items: [] };
+      const aria = { id: "aria-allowed-attr", title: "ARIA attributes are not allowed", description: "", score: 0, scoreDisplayMode: "binary", items: [] };
+      for (const a of first ? [table, aria] : [aria, table]) {
+        p.audits[a.id] = a;
+        p.categories.accessibility!.auditRefs.push({ id: a.id, weight: 7, group: a.id === "td-has-header" ? "a11y-tables-lists" : "a11y-aria" });
+      }
+      const f = (await run({ html: CLEAN, psi: p })).result.findings.find((x) => x.factIds.includes("a11y.lh_td_has_header"));
+      titles.push(`${f?.title} | ${f?.recommendation}`);
+    }
+    expect(titles[0]).toBe(titles[1]);
+    expect(titles[0]).toMatch(/Cells in a large table have no header/);
   });
 
   it("says on Google's score when the audit's own checks found more", async () => {

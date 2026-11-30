@@ -239,16 +239,22 @@ Total Blocking Time at or under 200 ms means taps are not slow: never say they a
 export const RENDER_BLOCKING_CSS =
   "The files holding up the first paint are stylesheets: inline the small amount of CSS the first screen needs and load the rest of the stylesheet after the page appears.";
 
+// Render-blocking addresses kept per audit: at the cap the real count is unknown, so no number is stated.
+export const RB_URL_CAP = 10;
+
 // The render-blocking fix from what Google's test flagged (scripts are .js or .mjs addresses,
 // every other address a stylesheet), else from the head scripts the HTML shows.
 export function renderBlockingAdvice(urls: string[] | undefined, headScripts: number): string {
   if (urls?.length) {
     const s = urls.filter((u) => /\.m?js(?:$|[?#])/i.test(u)).length;
     const c = urls.length - s;
+    const capped = urls.length >= RB_URL_CAP;
+    // "the 3 script files", or at the cap just "the script files".
+    const count = (n: number, word: string) => (capped ? `${word}s` : `${n} ${word}${n > 1 ? "s" : ""}`);
     if (s && c)
-      return `Google's test flagged ${s} script file${s > 1 ? "s" : ""} and ${c} stylesheet${c > 1 ? "s" : ""} that hold up the first paint. Add defer to the script${s > 1 ? "s" : ""}, and load the stylesheet${c > 1 ? "s" : ""} after the CSS the first screen needs.`;
+      return `Google's test flagged ${count(s, "script file")} and ${count(c, "stylesheet")} that hold up the first paint. Add defer to the script${s > 1 || capped ? "s" : ""}, and load the stylesheet${c > 1 || capped ? "s" : ""} after the CSS the first screen needs.`;
     if (!s) return RENDER_BLOCKING_CSS;
-    return `Add defer to the ${s} script file${s > 1 ? "s" : ""} Google's test flagged, so the page can paint before ${s > 1 ? "they run" : "it runs"}.`;
+    return `Add defer to the ${count(s, "script file")} Google's test flagged, so the page can paint before ${s > 1 || capped ? "they run" : "it runs"}.`;
   }
   if (headScripts > 0)
     return `Add defer to the ${headScripts} script${headScripts > 1 ? "s" : ""} in the page head that load${headScripts > 1 ? "" : "s"} without it, so the page can paint first.`;
@@ -256,9 +262,9 @@ export function renderBlockingAdvice(urls: string[] | undefined, headScripts: nu
 }
 
 // The main-image fix from Lighthouse's discovery checklist and the timed element's snippet. A
-// snippet is complete when it ends with ">"; a clipped one ends with "...".
+// snippet is complete when it ends with ">" and holds no "…" (Lighthouse's own shortening); a clipped one ends with "...".
 export function heroImageAdvice(failedParts: string[] | null, snippet: string | null, imageAudit: boolean): string {
-  const complete = !!snippet && snippet.trimEnd().endsWith(">");
+  const complete = !!snippet && snippet.trimEnd().endsWith(">") && !snippet.includes("…");
   const hinted = !!snippet && /fetchpriority\s*=\s*["']?high/i.test(snippet);
   const out: string[] = [];
   if (failedParts?.includes("requestDiscoverable"))
@@ -268,7 +274,8 @@ export function heroImageAdvice(failedParts: string[] | null, snippet: string | 
   // Lighthouse's checklist, when present, decides the priority clause: a preload can carry the hint.
   if (failedParts ? failedParts.includes("priorityHinted") : complete && !hinted) out.push('Add fetchpriority="high" to the main image so the browser fetches it first.');
   else if (!failedParts && snippet && !complete && !hinted) out.push('Check that the main image has fetchpriority="high".');
-  if (imageAudit && !/\.webp|\.avif|f_webp|f_auto|fm=webp|format=webp/i.test(snippet ?? "")) out.push("Serve it as WebP or AVIF at the size it is shown.");
+  // A cut snippet may have lost the file's extension, so it cannot show the format is old.
+  if (imageAudit && (!snippet || complete) && !/\.webp|\.avif|f_webp|f_auto|fm=webp|format=webp/i.test(snippet ?? "")) out.push("Serve it as WebP or AVIF at the size it is shown.");
   if (out.length) return out.join(" ");
   if (!snippet && !failedParts) return 'Check that the main image is in the HTML, is not lazy-loaded and has fetchpriority="high".';
   return "The main image is already in the HTML and marked high priority, so the wait is its size or what loads before it: see the other speed items.";

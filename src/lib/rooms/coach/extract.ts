@@ -6,7 +6,7 @@ import { load, type CheerioAPI } from "cheerio";
 import type { AnyNode, Element } from "domhandler";
 import { inPopup, pageH1s } from "@/lib/collect/headline";
 import type { Fact, PageContext } from "@/lib/contracts";
-import { emptyStateLine, looksEnglish, mainImageInHtml } from "../content/signals";
+import { emptyStateIn, englishShare, looksEnglish, mainImageInHtml } from "../content/signals";
 import { blockText, bodyText, clean, wordCount } from "../scout/text";
 import { lcpSnippet } from "../speed";
 
@@ -78,7 +78,9 @@ const WEIGHT_SUFFIX = /[-_ ]?(thin|hairline|extralight|ultralight|light|book|reg
 const WEIGHT_ONLY = new RegExp(`^${WEIGHT_SUFFIX.source.replace("[-_ ]?", "")}`, "i");
 const FOUNDRY_SUFFIX = /(?:\s+(?:LT|MT|Std|Pro|Com|W0\d|\d{2,3}))+$/i;
 // Custom properties that hold a setting, not a family ("--font-weight: medium", "--font-selector: ...").
-const NOT_A_FAMILY = /selector|size|weight|style|feature|variation|display/i;
+// "--font-display" is often the display typeface: skipped only when it holds a font-display keyword.
+const NOT_A_FAMILY = /selector|size|weight|style|feature|variation/i;
+const FONT_DISPLAY_VALUE = /^\s*(auto|block|swap|fallback|optional)\s*$/i;
 
 // Distinct typefaces actually used: the first family of each font-family stack (and of font
 // custom properties), counted, plus Google Fonts links. A family seen in a single declaration is
@@ -103,7 +105,7 @@ export function fontFamilies(css: string, googleHrefs: string[]): string[] {
   // Custom properties are matched whole and the "font" test runs in code, and the shorthand scan is
   // bounded: the old patterns backtracked quadratically on crafted CSS ("-----...", " font: font: ...").
   for (const m of css.matchAll(/(?<![\w-])--([\w-]*)\s*:\s*([^;}]+)/gi))
-    if (/font/i.test(m[1]) && !NOT_A_FAMILY.test(m[1]) && /["'a-z]/i.test(m[2]) && !/^\s*\d/.test(m[2])) bump(m[2].split(",")[0], 2);
+    if (/font/i.test(m[1]) && !NOT_A_FAMILY.test(m[1]) && !(/display/i.test(m[1]) && FONT_DISPLAY_VALUE.test(m[2])) && /["'a-z]/i.test(m[2]) && !/^\s*\d/.test(m[2])) bump(m[2].split(",")[0], 2);
   for (const m of css.matchAll(/(?:^|[;{\s])font\s*:[^;}]{0,200}?\d(?:px|rem|em|%)(?:\/[\d.]+\w*)?\s+([^;},]+)/gi)) bump(m[1], 1);
   for (const href of googleHrefs) {
     for (const m of href.matchAll(/family=([^&:]+)/g)) for (const f of decodeURIComponent(m[1]).split("|")) bump(f.replace(/\+/g, " ").split(":")[0], 2);
@@ -168,7 +170,7 @@ function topNav($: CheerioAPI): string[] {
 const linkLine = ($: CheerioAPI, el: Element) => {
   const $el = $(el);
   // Block-aware, so two lines of one button ("<div>A</div><div>B</div>") read "A B", not "AB".
-  const text = clean(blockText(el)) || clean($el.attr("aria-label")) || clean($el.attr("title"));
+  const text = clean(blockText(el, true)) || clean($el.attr("aria-label")) || clean($el.attr("title"));
   const href = $el.attr("href") ?? (el.name === "input" ? "input" : "button");
   return `${text.slice(0, 80)} | ${href.slice(0, 120)}`;
 };
@@ -279,11 +281,12 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
   const pageTextFull = bodyText($);
   const pageText = pageTextFull.slice(0, MAX_PAGE_TEXT);
   const words = wordCount(pageTextFull);
-  const readsEnglish = looksEnglish($("html").attr("lang")?.trim() || null, pageTextFull);
+  // The lang attribute can be wrong: English text reads as English whatever it says (as Content's own guard does).
+  const readsEnglish = looksEnglish($("html").attr("lang")?.trim() || null, pageTextFull) || englishShare(pageTextFull) >= 0.15;
   // Scripts fill the page in: the largest image Google's browser showed is missing from the HTML and a line reads as an empty list.
   const psi = await ctx.psi;
   const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
-  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateLine(pageTextFull) !== null;
+  const partialHtml = imageInHtml === null ? null : !imageInHtml && emptyStateIn(ctx.html) !== null;
   const copyright = pageTextFull.match(/(?:©|\(c\)|copyright)\s*(?:(?:19|20)\d\d\s*[-–—]\s*)?((?:19|20)\d\d)/i);
 
   // The first screen: title, description, headline and the next 150 words after it.
@@ -324,10 +327,15 @@ export async function collectCoach(ctx: PageContext): Promise<Fact[]> {
 
   // you/your against we/our/us, outside testimonials (customers say "we" about themselves).
   $("blockquote, [class*='testimonial'], [class*='Testimonial'], [itemtype$='/Review']").remove();
-  // Customers' quoted words are not the page's own voice: spans of 40 to 1,200 characters in quotation marks.
-  const QUOTED = /“[^”]{40,1200}”|"[^"]{40,1200}"/g;
-  const voiceText = bodyText($).replace(QUOTED, " ");
-  const quotedShare = pageText.length ? Math.round(((pageText.match(QUOTED) ?? []).join("").length / pageText.length) * 100) / 100 : 0;
+  // Customers' quoted words are not the page's own voice: spans of 40 to 1,200 characters in quotation
+  // marks. Straight quotes pair in order (the first opens, the next closes), so text between two short quotes stays.
+  const quoted = (t: string) => [
+    ...(t.match(/“[^”]{40,1200}”/g) ?? []),
+    ...(t.match(/"[^"]*"/g) ?? []).filter((q) => q.length - 2 >= 40 && q.length - 2 <= 1200),
+  ];
+  const body = bodyText($);
+  const voiceText = quoted(body).reduce((t, q) => t.split(q).join(" "), body);
+  const quotedShare = pageText.length ? Math.round((quoted(pageText).join("").length / pageText.length) * 100) / 100 : 0;
   const you = (voiceText.match(/\byou(?:r|rs|rself|'re|’re|'ll|’ll|'ve|’ve)?\b/gi) ?? []).length;
   const we = (voiceText.match(/\b(?:we|our|ours|us|we're|we’re|we've|we’ve)\b/gi) ?? []).filter((m) => m !== "US").length;
 

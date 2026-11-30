@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChairInput, Finding, RoomResult, Ruling } from "@/lib/contracts";
+import { codePlan, codeRulings, coverageLine } from "@/lib/deliberation";
 import { fakeLlm, OTHER_SITE } from "@/lib/testing";
 import { chair } from "./index";
 
@@ -68,7 +69,7 @@ describe("chair, code-only", () => {
     expect(ids(plan.now)).toEqual(["searchability.desc", "speed.quick"]);
     expect(plan.next).toHaveLength(6);
     expect(ids(plan.later)).toEqual(["searchability.low6", "searchability.low7"]);
-    expect(plan.summary).toMatch(/Then: “Fix speed\.quick”\. Finally, work through the 8 smaller items/);
+    expect(plan.summary).toMatch(/Then: “Fix speed\.quick”\. Finally, work through the 8 remaining items/);
   });
 
   it("writes who it affects and how to tell the fix failed", async () => {
@@ -348,5 +349,127 @@ describe("chair: plan rows an owner can act on", () => {
     expect((await chair.plan(input([minor]))).now[0].impact).toBe("medium");
     const llm = fakeLlm(() => ({ now: ["shield.hsts"], next: [], later: [], items: [{ findingId: "shield.hsts", why: "The critic ruled for Speed first.", checkIt: "" }], summary: "" }));
     expect((await chair.plan(input([hsts]), llm)).now[0].why).toBe("Affects every visitor and blocks the browser's built-in protections.");
+  });
+});
+
+describe("chair: round-2 review fixes", () => {
+  const access = finding({
+    id: "access.audit_coverage",
+    room: "access",
+    target: "audit_coverage",
+    kind: "advisory",
+    status: "not-measured",
+    severity: "info",
+    title: "Not tested here: keyboard order, screen-reader announcements, zoom, hover and outlines",
+  });
+  const redirect = finding({
+    id: "shield.redirect_untested",
+    room: "shield",
+    target: "audit_coverage",
+    kind: "advisory",
+    status: "untested",
+    severity: "info",
+    title: "The http:// to https:// redirect could not be checked",
+  });
+  const psiDown = { ...access, title: "Colour contrast and rendered-page checks did not run: Google's test was unavailable" };
+  const down = (room: RoomResult["room"], reason: NonNullable<RoomResult["degraded"]>["reason"]): RoomResult => ({ ...result(room, null), degraded: { reason, detail: "x" } });
+
+  it("words the not-checked line the same way whatever order rooms finished in, and never from a reason after a colon", () => {
+    const rooms = [down("relevance", "llm_unavailable"), down("content", "llm_unavailable"), down("text-slop", "llm_unavailable"), down("design-slop", "llm_unavailable"), down("speed", "llm_unavailable")];
+    const a = coverageLine([redirect, access], rooms);
+    expect(a).toBe(coverageLine([access, redirect], [...rooms].reverse()));
+    // Four rooms without a model still leave room for the untested areas; code-only rooms ran their checks.
+    expect(a).toBe(
+      "This audit read one page, once. Not checked: the reading of your message, the reading of your text and the check for generic wording (the AI reading did not run); keyboard order, screen-reader announcements, zoom, hover and outlines.",
+    );
+    expect(coverageLine([psiDown], [down("access", "psi_unavailable")])).toBe("This audit read one page, once. Not checked: accessibility in a real browser (Google's test did not run).");
+  });
+
+  it("keeps a reading and what must follow it out of NOW, and says what waits", async () => {
+    const reading = finding({ id: "content.helpful_gaps", room: "content", target: "body_copy", confidence: "hypothesis", severity: "high", impact: "high" });
+    const after = finding({ id: "speed.caching", room: "speed", target: "caching", confidence: "confirmed", severity: "low", dependsOn: ["body_copy"] });
+    const plan = await chair.plan(input([reading, after]));
+    expect(plan.now).toEqual([]);
+    expect(plan.summary).toMatch(/work through the 2 remaining items/);
+    // A ruling the reading wins makes the loser wait with it.
+    const loser = finding({ id: "shield.csp_missing", room: "shield", target: "csp_header", confidence: "confirmed", severity: "high" });
+    expect(ids((await chair.plan(input([reading, loser], [ruling("content.helpful_gaps", "shield.csp_missing", "a")]))).now)).toEqual([]);
+    // The deliberation fallback keeps it out too, and ends with the coverage line.
+    const code = codePlan([reading], [], []);
+    expect(code.now).toEqual([]);
+    expect(code.summary).toMatch(/This audit read one page, once\.$/);
+  });
+
+  it("frees a NOW slot only for a reading the chair itself put in NOW", async () => {
+    const critical = finding({ id: "content.helpful_gaps", room: "content", target: "body_copy", confidence: "hypothesis", severity: "critical" });
+    const caching = finding({ id: "speed.caching", room: "speed", target: "caching", confidence: "confirmed" });
+    const csp = finding({ id: "shield.csp_missing", room: "shield", target: "csp_header", confidence: "confirmed" });
+    const llm = fakeLlm(() => ({ now: ["speed.caching"], next: ["content.helpful_gaps", "shield.csp_missing"], later: [], items: [], summary: "" }));
+    expect(ids((await chair.plan(input([critical, caching, csp]), llm)).now)).toEqual(["speed.caching"]);
+  });
+
+  it("keeps a merged figure in a code-built row even under long advice", async () => {
+    const head = `Rewrite the description as a one-sentence summary of what is on this page. Why it matters: ${"search results show this line under your title, and a line that matches the page earns the click. ".repeat(2)}`.trim();
+    const merged = finding({
+      id: "searchability.description_quality",
+      room: "searchability",
+      target: "meta_description",
+      severity: "low",
+      recommendation: `${head} Also: The meta description is 203 characters; 120 to 160 fits search results.`,
+      mergedFrom: ["searchability", "relevance"],
+    });
+    const row = [...(await chair.plan(input([merged]))).next, ...(await chair.plan(input([merged]))).later][0];
+    expect(row.why).toContain("Also: The meta description is 203 characters");
+    expect(row.why.length).toBeLessThanOrEqual(400);
+  });
+
+  it("writes ruling notes and merge counts in owner words, and clips a long doubt", async () => {
+    const hstsLow = { ...hsts, severity: "low" as const };
+    const csp = finding({ id: "shield.csp", room: "shield", target: "csp_header", severity: "high" });
+    const r = { ...ruling("shield.csp", "shield.hsts", "a"), ruling: "The critic ruled for Speed first." };
+    const plan = await chair.plan(input([csp, hstsLow], [r]));
+    const loserRow = [...plan.now, ...plan.next, ...plan.later].find((i) => i.findingId === "shield.hsts")!;
+    expect(loserRow.why).toMatch(/Do this after the related item above\.$/);
+    const plain = await chair.plan(input([csp, hstsLow], [ruling("shield.csp", "shield.hsts", "a")]));
+    expect([...plain.now, ...plain.next].find((i) => i.findingId === "shield.hsts")!.why).toContain("Do this after the related item above: Use a hash for the inline CSS.");
+    for (const [n, word] of [[3, "Three"], [4, "Four"], [5, "Several"]] as const) {
+      const f = finding({ id: "access.alt", room: "access", target: "image_alt", severity: "low", mergedFrom: ["access", "searchability", "relevance", "content", "coach"].slice(0, n) as Finding["room"][] });
+      expect([...(await chair.plan(input([f]))).next, ...(await chair.plan(input([f]))).now][0].why).toContain(`${word} separate checks found this.`);
+    }
+    const sure = finding({
+      id: "shield.hsts",
+      room: "shield",
+      target: "hsts_header",
+      severity: "high",
+      confidence: "confirmed",
+      recommendation: "Send the Strict-Transport-Security header on every response, so browsers only ever reach the site over a secure connection.",
+    });
+    const doubt = { ...ruling("shield.hsts", "shield.csp", "b", ["refuted", "confirmed"]) };
+    doubt.positions[0].evidence = `The header is sent ${"with a max-age and includeSubDomains on every response the scan saw ".repeat(8)}.`;
+    const row = [...(await chair.plan(input([sure, csp], [doubt]))).now, ...(await chair.plan(input([sure, csp], [doubt]))).next].find((i) => i.findingId === "shield.hsts")!;
+    expect(row.why).toMatch(/A second review doubted this: /);
+    expect(row.why).toContain("What to do:");
+  });
+
+  it("never opens the code summary with a score line, and drops a capitalised process word", async () => {
+    const only = finding({ id: "speed.caching", room: "speed", target: "caching", confidence: "confirmed" });
+    const plan = await chair.plan(input([only], [], [result("text-slop", 95), result("coach", 93)]));
+    expect(plan.summary).toMatch(/^What is working best: 2 parts of the audit scored 90 or more of 100/);
+    const llm = fakeLlm(() => ({ now: ["shield.hsts"], next: [], later: [], items: [{ findingId: "shield.hsts", why: "The critic preferred this fix.", checkIt: "" }], summary: "" }));
+    expect((await chair.plan(input([hsts]), llm)).now[0].why).toBe("Affects every visitor and blocks the browser's built-in protections.");
+  });
+});
+
+describe("deliberation fallback rulings", () => {
+  const side = (findingId: string, severity: Finding["severity"]) => ({ room: "speed" as const, findingId, target: "caching" as const, action: "change" as const, severity, title: "t", recommendation: `Do ${findingId}.`, factIds: ["x.1"] });
+  it("says why in owner words: severity, a tie, or the standing rule", () => {
+    const conflict = (a: Finding["severity"], b: Finding["severity"], rule?: string) => ({ id: "conflict.1", a: side("a", a), b: side("b", b), tradeoff: "t", source: "table" as const, ...(rule ? { rule } : {}) });
+    const [win] = codeRulings([conflict("high", "medium")]);
+    expect([win.ruling, win.reason]).toEqual(["The more serious finding (high against medium) goes first: Do a.", "Decided by a fixed rule: the more serious finding goes first."]);
+    const [tie] = codeRulings([conflict("low", "low")]);
+    expect([tie.outcome, tie.reason]).toEqual(["compromise", "Decided by a fixed rule: equal findings are both kept."]);
+    expect(tie.ruling).toBe("Both findings are rated low, so neither change goes ahead alone: make one change to caching that meets both points.");
+    const [rule] = codeRulings([conflict("high", "medium", "Specific, true detail wins over keyword volume.")]);
+    expect([rule.ruling, rule.reason]).toEqual(["Specific, true detail wins over keyword volume.", "Decided by the standing rule for this pair."]);
   });
 });

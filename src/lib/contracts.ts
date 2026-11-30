@@ -867,7 +867,7 @@ export type LlmCallOutcome =
   | "timeout"
   | "error";
 
-// One HTTP call to a provider. Calls the run's spend ceiling refused before sending are not recorded.
+// One HTTP call to a provider, or a call the spend check refused before sending (outcome budget_exceeded, zero usage).
 export interface LlmCallRecord {
   label: string; // room or stage: "content", "critic", "speed:rebuttal"
   role: Role;

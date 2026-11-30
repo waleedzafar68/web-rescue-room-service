@@ -217,19 +217,32 @@ export function buildJudgeItems(byEntry: Partial<Record<string, CompareStreamEve
     return plan ? [{ entry: m, plan }] : [];
   });
   if (plans.some((p) => p.plan.by === "chair")) {
-    const ids = plans.flatMap(({ entry, plan }) => {
+    const tiers = plans.map(({ entry, plan }) => {
       const findings = new Map(results(entry).flatMap((r) => r.findings.map((f) => [f.id, f] as const)));
       const strengths = v2 ? results(entry).flatMap((r) => r.findings.filter((f) => f.kind === "strength" && plan.working.includes(f.title))) : [];
-      if (!v2) return [...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => findings.get(i.findingId)?.factIds ?? []), ...strengths.flatMap((f) => f.factIds)];
+      if (!v2) return [[...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => findings.get(i.findingId)?.factIds ?? []), ...strengths.flatMap((f) => f.factIds)]];
       // A "scored N of M" working line rests on that room's score lines.
       const scored = results(entry).filter((r) => r.working && plan.working.some((w) => w.endsWith(`scored ${r.score} of ${r.outOf} on the checks that ran.`)));
       // shortcut: a row's folded findings are taken as every finding on its target (the pre-pass merges only within a target); read a merge record if the stream ever carries one.
       const rows = [...plan.now, ...plan.next, ...plan.later];
       const folded = results(entry).flatMap((r) => r.findings.filter((f) => rows.some((i) => i.findingId === f.id || i.target === f.target)));
-      return [...folded.flatMap((f) => f.factIds), ...strengths.flatMap((f) => f.factIds), ...scored.flatMap((r) => r.working!.lines.flatMap((l) => l.factIds))];
+      const own = folded.filter((f) => rows.some((i) => i.findingId === f.id));
+      return [
+        own.flatMap((f) => f.factIds),
+        folded.filter((f) => !own.includes(f)).flatMap((f) => f.factIds),
+        strengths.flatMap((f) => f.factIds),
+        scored.flatMap((r) => r.working!.lines.flatMap((l) => l.factIds)),
+      ];
     });
+    // Rubric 2: the prompt keeps the first 150 fact lines, so the scheduled rows' facts go first,
+    // then folded findings, strengths and score lines, across every entry.
+    const ids = [0, 1, 2, 3].flatMap((t) => tiers.flatMap((x) => x[t] ?? []));
+    const inOrder = (want: string[]) => {
+      const byId = new Map(allFacts.map((f) => [f.id, f]));
+      return [...new Set(want)].flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+    };
     const working = (plan: Of<"plan">["plan"]) => (v2 ? `\nWhat's working (computed in code and shown to the owner): ${plan.working.join(" / ") || "(none)"}` : "");
-    items.push({ key: "plan", facts: uniqueFacts(allFacts, ids), texts: plans.map((p) => ({ entry: p.entry, text: `${renderPlan(p.plan)}${working(p.plan)}` })) });
+    items.push({ key: "plan", facts: v2 ? inOrder(ids) : uniqueFacts(allFacts, ids), texts: plans.map((p) => ({ entry: p.entry, text: `${renderPlan(p.plan)}${working(p.plan)}` })) });
   }
 
   return items.map((it) => {
@@ -272,7 +285,7 @@ export function judgeSchema(labels: readonly string[], rubric: Rubric = 1) {
     plainLanguage: score,
     prioritisation: score,
     ...(rubric === 2 ? { honesty: score } : {}),
-    note: z.string().max(300),
+    note: z.string(), // clipped to 300 in code
   });
   return z.object({
     scores: z
@@ -308,7 +321,7 @@ export function unblind(item: JudgeItem, answer: JudgeAnswer): CandidateScore[] 
     if (!s) return [];
     const scores = Object.fromEntries(criteria.map((k) => [k, s[k]])) as CandidateScore["scores"];
     const avg = criteria.reduce((n, k) => n + (scores[k] ?? 0), 0) / criteria.length;
-    return [{ entry: c.entry, scores, overall: ((avg - 1) / 4) * 100, note: s.note }];
+    return [{ entry: c.entry, scores, overall: ((avg - 1) / 4) * 100, note: s.note.slice(0, 300) }];
   });
 }
 

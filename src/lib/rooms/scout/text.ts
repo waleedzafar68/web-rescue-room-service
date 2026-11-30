@@ -12,7 +12,9 @@ const BLOCK = new Set([
 ]);
 
 // Text of a node with a line break at every block boundary, so "<p>A</p><p>B</p>" reads "A\nB".
-export function blockText(nodes: AnyNode | AnyNode[]): string {
+// siblingsApart: for a link or button label, two elements side by side with no space between them
+// (two inline spans styled as two lines) read as two words.
+export function blockText(nodes: AnyNode | AnyNode[], siblingsApart = false): string {
   const out: string[] = [];
   const walk = (n: AnyNode) => {
     if (n.type === "text") out.push(n.data);
@@ -20,7 +22,10 @@ export function blockText(nodes: AnyNode | AnyNode[]): string {
       if (SKIP.has(n.name) || n.attribs.hidden !== undefined || n.attribs["aria-hidden"] === "true") return;
       const block = BLOCK.has(n.name);
       if (block) out.push("\n");
-      for (const c of n.children) walk(c);
+      n.children.forEach((c, i) => {
+        if (siblingsApart && c.type === "tag" && n.children[i - 1]?.type === "tag") out.push(" ");
+        walk(c);
+      });
       if (block) out.push("\n");
     } else if (n.type === "root") for (const c of n.children) walk(c);
   };

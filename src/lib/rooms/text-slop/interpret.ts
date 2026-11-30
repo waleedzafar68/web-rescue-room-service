@@ -326,15 +326,17 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
     // paragraph code found generic, only a word code's test cannot read counts: an acronym, a
     // mixed-case name or a digit.
     const flagged = codeGeneric.includes(i);
-    const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]) && (!flagged || /.\p{Lu}|\d/u.test(x.trim()))).slice(0, 3);
+    // A capital after a letter (NHS, McDonald), not one that opens a sentence.
+    const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]) && (!flagged || /\p{L}\p{Lu}|\d/u.test(x.trim()))).slice(0, 3);
     if (p.fitsAny === "no" && !specifics.length) {
-      if (flagged && p.specifics.some((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]))) overruled += 1;
+      if (flagged) overruled += 1;
       continue;
     }
     verdicts.set(i, { fitsAny: p.fitsAny === "yes", quote: p.quote, missing: p.missing, specifics });
   }
   // Three verdicts are the minimum D needs; fewer falls back to the code proxy instead of "not measured".
-  const useLlmD = verdicts.size >= 3;
+  // A "no" set aside on a paragraph code found generic means the code count stands: dropping it would hide that paragraph.
+  const useLlmD = verdicts.size >= 3 && !overruled;
   const generic = useLlmD ? [...verdicts.entries()].filter(([, v]) => v.fitsAny).map(([i]) => i) : codeGeneric;
   const judged = useLlmD ? verdicts.size : sample.length;
   const dMeasured = bMeasured && judged >= 3;
@@ -370,7 +372,7 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
         evidence: example ? [example.slice(0, 200)] : undefined,
         learnMoreUrl: HELPFUL,
       });
-    } else if (useLlmD && genericShare <= 1 / 3 && !overruled) {
+    } else if (useLlmD && genericShare <= 1 / 3) {
       findings.push({
         ...base,
         id: "text-slop.specific_copy",
@@ -427,10 +429,11 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
   }
   // The model can reject a claim only when code found no source beside it.
   const judgedUnsupported = [...claimVerdicts.entries()].filter(([i, v]) => v === "no" && !claims[i].sourced).map(([i]) => claims[i]);
-  const unsourced = claimVerdicts.size ? judgedUnsupported : claims.filter((c) => !c.sourced);
+  // A claim the model gave no verdict on keeps code's reading: no source beside it.
+  const unsourced = [...judgedUnsupported, ...claims.filter((c, i) => !claimVerdicts.has(i) && !c.sourced)];
   if (unsourced.length) {
     eProblems += 1;
-    const llmJudged = claimVerdicts.size > 0;
+    const llmJudged = judgedUnsupported.length > 0;
     findings.push({
       ...base,
       id: "text-slop.unsupported_claims",

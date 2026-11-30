@@ -77,6 +77,8 @@ const ADDRESSES_READER = /\b(you|your|yours|our|we)\b/i;
 const isSentence = (alt: string) => alt.split(/\s+/).filter(Boolean).length >= 8 && (/[.!?]$/.test(alt) || SENTENCE_VERB.test(alt) || ADDRESSES_READER.test(alt));
 // A script's show/hide hook on a button whose state is added after load (data-menu-toggle, data-collapse-target).
 const TOGGLE_ATTR = /(^|-)(toggle|collapse|accordion|expand|disclosure)(-|$)/i;
+// A toggle attribute that opens a modal, tooltip or side panel is not a show/hide button.
+const OVERLAY_ATTR = /modal|tooltip|popover|offcanvas|drawer/i;
 
 // The longest run of leading words that four or more show/hide button names share, leaving at
 // least one word that differs. Names of four or more words, grouped by their first three.
@@ -155,7 +157,7 @@ export function htmlFacts(html: string, at?: { url: string; finalUrl: string }):
   ];
   push("generic_link_texts", generic.slice(0, 10), "Links whose text does not say where they go");
   // Block-aware, so two lines of one link read with a space between them, as the browser shows them.
-  const sampleTexts = links.map((el) => norm(blockText(el)));
+  const sampleTexts = links.map((el) => norm(blockText(el, true)));
   push("link_text_sample", [...new Set(sampleTexts.filter((t) => t && t.length <= 80))].slice(0, 30), "Link texts on the page (first 30)");
 
   push("link_count", links.length, "Links on the page");
@@ -174,10 +176,11 @@ export function htmlFacts(html: string, at?: { url: string; finalUrl: string }):
     const own = norm($(el).text());
     const named = ["aria-label", "aria-labelledby"].some((a) => ($(el).attr(a) ?? "").trim()); // the aria name wins over the alt
     const shown = (textCount.get(alt.toLowerCase()) ?? 0) - (own ? 1 : 0) > 0;
-    return alt && !named && !shown && (!own || own.toLowerCase() === alt.toLowerCase()) ? [`${clip(alt, 120)} -> ${clip(($(el).attr("href") ?? "").trim(), 100)}`] : [];
+    return alt && !named && !shown && (!own || own.toLowerCase() === alt.toLowerCase()) ? [{ alt, entry: `${clip(alt, 120)} -> ${clip(($(el).attr("href") ?? "").trim(), 100)}` }] : [];
   });
-  push("image_links", [...new Set(imageLinks)].slice(0, 10), "Image links: alt text and where the link goes (first 10)");
-  const sentences = [...new Set(imageLinks)].filter((e) => isSentence(e.slice(0, e.lastIndexOf(" -> ")).trim())).sort((a, b) => b.length - a.length);
+  push("image_links", [...new Set(imageLinks.map((x) => x.entry))].slice(0, 10), "Image links: alt text and where the link goes (first 10)");
+  // Tested on the whole alt: the clip's "..." would read as end punctuation.
+  const sentences = [...new Set(imageLinks.filter((x) => isSentence(x.alt)).map((x) => x.entry))].sort((a, b) => b.length - a.length);
   push("image_link_sentence_count", sentences.length, "Image links whose alt text reads out a sentence");
   push("image_link_sentences", sentences.slice(0, 5), "Image links whose alt text reads out a sentence (first 5, longest first)");
 
@@ -192,7 +195,7 @@ export function htmlFacts(html: string, at?: { url: string; finalUrl: string }):
     $(el).is("[aria-expanded], [aria-controls]") ||
     /^toggle\b/i.test(buttonName(el)) ||
     Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).some(
-      ([a, v]) => TOGGLE_ATTR.test(a) && (!/^data-(bs-)?toggle$/i.test(a) || /^(collapse|dropdown)$/i.test(v.trim())),
+      ([a, v]) => TOGGLE_ATTR.test(a) && !OVERLAY_ATTR.test(a) && (!/^data-(bs-)?toggle$/i.test(a) || /^(collapse|dropdown)$/i.test(v.trim())),
     );
   const toggleNames = [...new Set(buttons.filter(showHide).map(buttonName).filter(Boolean))];
   const opening = sharedOpening(toggleNames);
@@ -232,7 +235,7 @@ export function htmlFacts(html: string, at?: { url: string; finalUrl: string }):
       return null;
     }
   };
-  const tabSet = new Set(tabLinks);
+  const tabSet = new Set(tabby); // every tab-script link, a lone one too
   const sameLabel = new Map<string, { label: string; keys: string[]; shown: string[] }>();
   links.forEach((el, i) => {
     if (tabSet.has(el)) return;
@@ -620,13 +623,26 @@ export function analyse(facts: Fact[]) {
   const psiOk = F["a11y.psi_status"]?.value === "ok";
   // Keyed on the finding's slug (its target unless a check names its own).
   const byTarget = new Map<string, Draft>();
-  const add = (d: Draft, key: string = d.target) => {
+  const googleTitled = new Set<Draft>(); // drafts named by Google's own audit title
+  const add = (d: Draft, key: string = d.target, ownTitle = false) => {
+    if (ownTitle) googleTitled.add(d);
     const prev = byTarget.get(key);
     if (!prev) return void byTarget.set(key, d);
     prev.factIds = [...new Set([...prev.factIds, ...d.factIds])];
     prev.evidence = [...new Set([...(prev.evidence ?? []), ...(d.evidence ?? [])])].slice(0, 3);
     // The more severe problem names the finding, so its title and advice match its severity.
-    if (severityRank(d.severity) < severityRank(prev.severity)) Object.assign(prev, { severity: d.severity, title: d.title, recommendation: d.recommendation, impact: d.impact });
+    if (severityRank(d.severity) < severityRank(prev.severity)) {
+      Object.assign(prev, { severity: d.severity, title: d.title, recommendation: d.recommendation, impact: d.impact });
+      if (googleTitled.has(d)) googleTitled.add(prev);
+      else googleTitled.delete(prev);
+    } else if (d.severity === prev.severity && d.title !== prev.title && (googleTitled.has(d) || googleTitled.has(prev))) {
+      // Fact order must not name the finding: a ruled title beats Google's own, and the other audit is named in the advice.
+      const dWins = !googleTitled.has(d) || (googleTitled.has(prev) && d.title.localeCompare(prev.title) < 0);
+      const [keep, other] = dWins ? [d, prev] : [prev, d];
+      Object.assign(prev, { title: keep.title, recommendation: `${keep.recommendation} Also fix the elements Google's test lists under "${other.title}".`, impact: keep.impact });
+      if (googleTitled.has(keep)) googleTitled.add(prev);
+      else googleTitled.delete(prev);
+    }
   };
   const thin = F["a11y.js_shell"]?.value === true;
 
@@ -652,6 +668,8 @@ export function analyse(facts: Fact[]) {
           [f.id],
           rule.recommendation ? { recommendation: rule.recommendation } : {},
         ),
+        undefined,
+        !!own,
       );
     }
   }

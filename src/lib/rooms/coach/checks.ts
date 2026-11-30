@@ -52,13 +52,27 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // Text with every name the site goes by taken out.
 const withoutBrands = (text: string, brands: string[]) => brands.reduce((t, b) => (b.trim().length > 1 ? t.replace(new RegExp(escapeRe(b.trim()), "gi"), " ") : t), text);
 
+// A name, not a title's tagline: one word (the domain, "Tasklyn") or every word capitalised ("Fernway Gardens").
+const isName = (b: string) => b.trim().split(/\s+/).every((w, _, ws) => ws.length === 1 || /^[\p{Lu}\p{N}]/u.test(w));
+
 function headlineIsGeneric(h1: string, brands: string[]): boolean {
-  // "Tasklyn | Home" is a greeting too, once the name is taken out.
-  const left = withoutBrands(h1, brands).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  return GENERIC_H1.test(h1) || !left || GENERIC_H1.test(left) || brands.some((b) => norm(b).length > 1 && norm(b) === norm(h1));
+  // "Tasklyn | Home" is a greeting too, once the name is taken out; "Acme Home Insurance" is not.
+  const left = withoutBrands(h1, brands.filter(isName)).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return GENERIC_H1.test(h1) || !left || (!left.includes(" ") && GENERIC_H1.test(left)) || brands.some((b) => norm(b).length > 1 && norm(b) === norm(h1));
 }
-// A digit inside a name ("RT2", "3M Freight") is not a figure: names with a digit are taken out first.
-const withoutDigitBrands = (text: string, f: Facts) => withoutBrands(text, list(f.get("coach.brand_names")).filter((b) => /\d/.test(b)));
+// A digit inside a name ("RT2", "3M Freight") is not a figure: names where a digit touches a letter are taken out first.
+const withoutDigitBrands = (text: string, f: Facts) => withoutBrands(text, list(f.get("coach.brand_names")).filter((b) => /\p{L}\d|\d\p{L}/u.test(b)));
+
+// HTML that scripts fill in after load shows a bare 0 where the real count goes: not a figure.
+const placeholderZeros = (tokens: string[], f: Facts) => (f.get("coach.partial_html") === true ? tokens.filter((t) => t !== "0") : tokens);
+
+// Why a check was withheld, said once per cause in the room's notes.
+export const WITHHELD = {
+  partial: "The page's HTML is filled in by scripts after it loads, so this was not judged from it.",
+  language: "This check reads English wording, and this page is in another language, so it was not measured.",
+  quoted: "Most of this page is quoted customer words, so the page's own voice was not measured.",
+  menu: "Only one top menu link was found in the server HTML, so the menu was not measured.",
+} as const;
 
 const quoteOf = (s: string, max = 100) => (s.length > max ? `${s.slice(0, max - 3)}...` : s);
 
@@ -132,7 +146,7 @@ const SHARED: Record<string, Shared> = {
   hero_number(p, f) {
     const hero = withoutDigitBrands(str(f.get("coach.hero_text")), f).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
     // A number token never touches a letter.
-    const tokens: string[] = (hero.match(/(?<![\p{L}\p{N}.])(?:[$£€]\s?)?\d[\d,.]*\s?(?:%|\+|k\b|m\b|million|billion|x\b)?(?![\p{L}\d])/giu) ?? []).map((t) => t.trim().replace(/[.,]+$/, ""));
+    const tokens: string[] = placeholderZeros((hero.match(/(?<![\p{L}\p{N}.])(?:[$£€]\s?)?\d[\d,.]*\s?(?:%|\+|k\b|m\b|million|billion|x\b)?(?![\p{L}\d])/giu) ?? []).map((t) => t.trim().replace(/[.,]+$/, "")), f);
     const ok = tokens.length >= Number(p.min ?? 1);
     return {
       result: ok ? "pass" : "fail",
@@ -145,7 +159,7 @@ const SHARED: Record<string, Shared> = {
   stat_count(p, f) {
     const text = withoutDigitBrands(str(f.get("coach.page_text")), f).replace(/(?:©|\(c\)|copyright)\s*(?:\d{4}\s*[-–—]\s*)?\d{4}/gi, "");
     const re = p.bare ? /(?<![\p{L}\p{N}.])\d[\d,.]*\+?(?:\s?%)?(?![\p{L}\d])/gu : /(?<![\p{L}\p{N}.])(?:\d[\d,.]*\s?(?:%|\+|[KMBT]\b|x\b)|[$£€]\s?\d[\d,.]*)/gu;
-    const tokens: string[] = (text.match(re) ?? []).map((t) => t.trim().replace(/[.,]+$/, ""));
+    const tokens: string[] = placeholderZeros((text.match(re) ?? []).map((t) => t.trim().replace(/[.,]+$/, "")), f);
     const ok = tokens.length >= Number(p.min ?? 3);
     return {
       result: ok ? "pass" : "fail",
@@ -158,7 +172,7 @@ const SHARED: Record<string, Shared> = {
   nav(p, f) {
     const labels = list(f.get("coach.nav_labels"));
     if (!labels.length) return { result: "unknown", you: "No menu was found in the server HTML.", vars: {}, factIds: ["coach.nav_labels"] };
-    if (labels.length < 2) return { result: "unknown", you: "Only one top menu link was found in the server HTML, so the menu was not measured.", vars: {}, factIds: ["coach.nav_labels"] };
+    if (labels.length < 2) return { result: "unknown", you: WITHHELD.menu, vars: {}, factIds: ["coach.nav_labels"] };
     const vague = typeof p.vague === "string" ? new RegExp(p.vague, "i") : null;
     const maxWords = Number(p.max_words ?? 99);
     const bad = labels.find((l) => wordCount(l) > maxWords || vague?.test(l));
@@ -202,7 +216,7 @@ const SHARED: Record<string, Shared> = {
     const we = num(f.get("coach.we_count")) ?? 0;
     if (you + we < 6) return { result: "unknown", you: "There is too little body text to judge the voice.", vars: { you: String(you), we: String(we) }, factIds: ["coach.you_count", "coach.we_count"] };
     if ((num(f.get("coach.quoted_share")) ?? 0) > 0.5)
-      return { result: "unknown", you: "Most of this page is quoted customer words, so the page's own voice was not measured.", vars: { you: String(you), we: String(we) }, factIds: ["coach.quoted_share", "coach.you_count", "coach.we_count"] };
+      return { result: "unknown", you: WITHHELD.quoted, vars: { you: String(you), we: String(we) }, factIds: ["coach.quoted_share", "coach.you_count", "coach.we_count"] };
     return {
       result: you >= Number(p.ratio ?? 1) * we ? "pass" : "fail",
       you: `Your page says "you/your" ${you} times and "we/our/us" ${we} times.`,
@@ -318,9 +332,9 @@ export function runCheck(check: PlaybookCheck, f: Facts): CheckOutcome {
     // A page that builds its content with JavaScript cannot be judged on its server HTML.
     if (out.result === "fail" && check.shared?.id !== "font_families") {
       if ((num(f.get("coach.word_count")) ?? 0) < 30) return { ...out, result: "unknown" };
-      if (f.get("coach.partial_html") === true) return { ...out, result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." };
+      if (f.get("coach.partial_html") === true) return { ...out, result: "unknown", you: WITHHELD.partial, factIds: [...out.factIds, "coach.partial_html"] };
       if (f.get("coach.reads_english") === false && readsWords(check, f))
-        return { ...out, result: "unknown", you: "This check reads English wording, and this page is in another language, so it was not measured." };
+        return { ...out, result: "unknown", you: WITHHELD.language, factIds: [...out.factIds, "coach.reads_english"] };
     }
   }
   return out;

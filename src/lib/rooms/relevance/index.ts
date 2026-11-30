@@ -11,7 +11,7 @@ import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
 import { isVerbatim } from "@/lib/llm";
 import { isHomePage, pageH1s } from "@/lib/collect/headline";
-import { emptyStateLine, extractMain, IMAGE_NOT_IN_HTML, looksEnglish, mainImageInHtml, PARTIAL_HTML } from "../content/signals";
+import { emptyStateIn, extractMain, IMAGE_NOT_IN_HTML, looksEnglish, mainImageInHtml, PARTIAL_HTML } from "../content/signals";
 import { headlineOf } from "../coach/extract";
 import { blockText } from "../scout/text";
 import { lcpSnippet } from "../speed";
@@ -117,13 +117,13 @@ export const room: Room = {
     const snippet = psi.ok ? lcpSnippet(psi) : null;
     facts.push(fact("rel.main_image_in_html", mainImageInHtml(ctx.html, snippet), "The largest image Google's test browser showed is in the server HTML", "derived", snippet ? /alt="([^"]*)"/i.exec(snippet)?.[1] : undefined));
     // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
-    const empty = emptyStateLine(extracted.pageText);
+    const empty = emptyStateIn(ctx.html);
     facts.push(fact("rel.empty_state", empty, "A line of the server HTML that reads as an empty list (\"0 results\", \"Loading\")", "html", empty ?? undefined));
     // The excerpt drops menus and link lists, so their labels go to the model separately.
     const labels: string[] = [];
     for (const el of $("a[href], button").toArray()) {
       if (labels.length >= 40) break;
-      const t = clean(blockText(el));
+      const t = clean(blockText(el, true));
       if (t && t.length <= 60 && !labels.includes(t)) labels.push(t);
     }
     facts.push(fact("rel.link_labels", labels, "Links and buttons on the page (first 40)"));
@@ -498,12 +498,13 @@ export const room: Room = {
     const score = measured >= 2 ? Math.floor(lines.reduce((s, l) => s + l.points, 0) + 1e-9) : null;
     if (score !== null) notes.push(`Scale: ${LEVELS[score]}`);
     if (one) notes.push("Only one of four checks could run, so no verdict is shown.");
+    const noVerdict = one ? "No verdict: only one of four checks could run" : "No verdict: none of the four checks could run";
 
     return {
       room: "relevance",
       score,
       outOf: 3,
-      scoreLabel: one ? "No verdict: only one of four checks could run" : "Relevance verdict (0 to 3)",
+      scoreLabel: score === null ? noVerdict : "Relevance verdict (0 to 3)",
       working: score === null
         ? null
         : {

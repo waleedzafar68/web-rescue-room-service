@@ -5,7 +5,7 @@
 // the judge client are injected.
 
 import type { CompareStreamEvent } from "../contracts";
-import type { LlmRunClient } from "../llm";
+import { IMAGE_TOKENS, type LlmRunClient } from "../llm";
 import { MODELS, runEstimateUsd, worstCallUsd, type ConfigId, type ModelConfig, type ModelId } from "../models";
 import { buildJudgeItems, judgeRequest, unblind, type JudgeVerdict, type Rubric } from "./judge";
 import { splitByEntry } from "./metrics";
@@ -40,9 +40,10 @@ export const JUDGE_ITEMS_PER_SITE = 12;
 // cut-off reply). The worst case counts both, like CALLS_PER_RUN does for the judge role.
 export const JUDGE_ATTEMPTS_PER_ITEM = 2;
 // Assumed judge prompt: five candidates' findings plus up to 150 fact lines. Rubric 2 adds long
-// facts in full (up to 15,000 characters) and each candidate's score, notes and gaps.
+// facts in full (up to 15,000 characters), each candidate's score, notes and gaps, and the
+// design-slop screenshot. The prompt keeps 150 fact lines whatever the item gathers.
 export const JUDGE_INPUT_TOKENS = 18_000;
-export const JUDGE_INPUT_TOKENS_V2 = 24_000;
+export const JUDGE_INPUT_TOKENS_V2 = 24_000 + IMAGE_TOKENS;
 
 // A comparison's worst case: the same per-model reservation /api/compare makes, summed.
 export const compareWorstUsd = (entries: readonly ModelConfig[]) => entries.reduce((n, e) => n + runEstimateUsd(e.profile), 0);

@@ -81,12 +81,13 @@ export function trimPsi(json: unknown, requestedUrl: string): PsiResult {
   for (const [id, a] of Object.entries(rawAudits)) {
     if (DROP_AUDITS.has(id)) continue;
     const raw = a.details?.items;
+    // A list detail's blocks are capped one by one, so a long first table cannot push out a later
+    // node or checklist; a plain table is capped as a whole.
+    const blocks = Array.isArray(raw) ? raw.filter(isObj).map((i) => rowsOf(i).filter((r) => Object.keys(r).length)) : [];
     const items = Array.isArray(raw)
-      ? raw
-          .filter(isObj)
-          .flatMap((i) => rowsOf(i))
-          .filter((r) => Object.keys(r).length)
-          .slice(0, ITEMS_PER_AUDIT)
+      ? a.details?.type === "list"
+        ? blocks.flatMap((b) => b.slice(0, ITEMS_PER_AUDIT)).slice(0, 3 * ITEMS_PER_AUDIT)
+        : blocks.flat().slice(0, ITEMS_PER_AUDIT)
       : a.details?.type === "checklist" && raw && typeof raw === "object"
         ? checklistRows(raw as Record<string, unknown>)
         : undefined;

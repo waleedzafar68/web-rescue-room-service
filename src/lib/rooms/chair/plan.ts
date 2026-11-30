@@ -48,8 +48,9 @@ export interface Scheduled {
   deps: string[]; // finding ids to do first
   notes: string[];
   doubt?: string; // the critic's refutation of a code-confirmed finding: always shown in its why
-  // NOW is for what was measured: a reading no code check backs waits in NEXT, unless a NOW item depends on it
-  reading: boolean;
+  reading: boolean; // a hypothesis: the AI's reading, or a weak code proxy, with no code check behind it
+  // NOW is for what was measured: a reading never takes a NOW slot, and whatever must follow it waits with it
+  waits: boolean;
 }
 
 export interface Schedule {
@@ -71,7 +72,7 @@ function eligible(f: Finding): boolean {
 
 // Process words the owner has never met (rooms, the critic, rulings): text that uses them falls back to code wording.
 export const PROCESS_WORDS =
-  /\b(the critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
+  /\b([Tt]he critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
 const noteOf = (lead: string, text: string) => (PROCESS_WORDS.test(text) ? `${lead}.` : `${lead}: ${text}`);
 const SEEN_BY = ["", "", "Two", "Three", "Four"];
 
@@ -109,7 +110,7 @@ export function schedule(input: ChairInput): Schedule {
         if (byId.get(p.findingId)?.confidence !== "confirmed") dropped.add(p.findingId);
         else if (!doubted.has(p.findingId)) {
           // The position's evidence is the critic's reason; the ruling is an instruction for the winner.
-          doubted.set(p.findingId, noteOf("A second review doubted this", p.evidence.trim().replace(/[.\s]*$/, ".")));
+          doubted.set(p.findingId, noteOf("A second review doubted this", clipSentence(p.evidence.trim().replace(/[.\s]*$/, "."), 160)));
           demoted.add(p.findingId);
         }
       }
@@ -144,10 +145,14 @@ export function schedule(input: ChairInput): Schedule {
       ...(renderRoot && RENDER_DEPENDENT.has(f.target) ? [renderRoot.id] : []),
     ].filter((id) => id !== f.id && inPool.has(id));
     const rank = Math.min(4, Math.max(severityRank(f.severity), ruled.get(f.id) ?? 0) + (demoted.has(f.id) ? 1 : 0));
-    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [], ...(doubted.has(f.id) ? { doubt: doubted.get(f.id) } : {}), reading: false };
+    return { f, rank, urgency: rank, deps: [...new Set(deps)], notes: notes.get(f.id) ?? [], ...(doubted.has(f.id) ? { doubt: doubted.get(f.id) } : {}), reading: f.confidence === "hypothesis", waits: f.confidence === "hypothesis" };
   });
-  for (const s of items) s.reading = s.f.confidence === "hypothesis" && !items.some((x) => x !== s && x.deps.includes(s.f.id));
   const item = new Map(items.map((s) => [s.f.id, s]));
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const s of items)
+      if (!s.waits && s.deps.some((d) => item.get(d)!.waits)) [s.waits, changed] = [true, true];
+  }
 
   // A prerequisite is as urgent as the most urgent item waiting on it.
   for (let changed = true, guard = 0; changed && guard < items.length + 1; guard++) {
@@ -187,10 +192,10 @@ export function schedule(input: ChairInput): Schedule {
   // left. NEXT: the urgent overflow (never cut), then the next best up to NEXT_LIMIT. LATER: the rest.
   const bucket = new Map<string, Bucket>();
   const quickWin = (s: Scheduled) => s.f.impact === "high" && s.f.effort === "hours";
-  const now = order.filter((s) => s.urgency <= 2 && !s.reading).slice(0, NOW_LIMIT);
+  const now = order.filter((s) => s.urgency <= 2 && !s.waits).slice(0, NOW_LIMIT);
   // A quick win joins NOW only when everything it depends on is already there.
   for (const s of order)
-    if (now.length < NOW_LIMIT && s.urgency > 2 && !s.reading && quickWin(s) && s.deps.every((d) => now.some((n) => n.f.id === d))) now.push(s);
+    if (now.length < NOW_LIMIT && s.urgency > 2 && !s.waits && quickWin(s) && s.deps.every((d) => now.some((n) => n.f.id === d))) now.push(s);
   now.forEach((s) => bucket.set(s.f.id, 0));
   const rest = order.filter((s) => !bucket.has(s.f.id));
   let room = NEXT_LIMIT - rest.filter((s) => s.urgency <= 2).length;
@@ -215,7 +220,10 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
       : s.rank <= 1
         ? `Affects ${a.who} and blocks ${a.what}.`
         : `Improves ${a.what} for ${a.who}.`;
-  const whatToDo = f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${clipSentence(rec, 240)}`] : [];
+  // A merge's "Also:" figure rides at the end of the advice: clip the advice before it, never the figure.
+  const cut = rec.indexOf(" Also: ");
+  const [head, also] = cut < 0 ? [rec, ""] : [rec.slice(0, cut), rec.slice(cut)];
+  const whatToDo = f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${clipSentence(head, Math.max(80, 240 - also.length))}${also}`] : [];
   const seen = f.mergedFrom?.length ?? 0;
   const notes = [...(seen > 1 ? [`${SEEN_BY[seen] ?? "Several"} separate checks found this.`] : []), ...s.notes];
   return {
@@ -240,19 +248,29 @@ const VERDICT_WORDS: Record<ActionPlan["verdict"], string> = {
 };
 
 const bare = (t: string) => t.replace(/[.\s]+$/, "");
+const SCORE_LINE = /scored \d+ of \d+ on the checks that ran\.$/;
 
 // 3 to 5 sentences: biggest strength, top three priorities, verdict (seo-audit plugin skill), in
 // the "First fix ... Then address ... Finally ..." sequence (addyosmani/web-quality-skills, MIT).
 export function codeSummary(plan: Pick<ActionPlan, "now" | "next" | "later" | "verdict" | "working">, waiting: number): string {
   const s: string[] = [];
-  s.push(plan.working.length ? `What is working best: ${bare(plan.working[0])}.` : "The audit found no clear strengths to report.");
+  // A score line names a part of the audit, not the site, so it never opens the summary.
+  const best = plan.working.find((w) => !SCORE_LINE.test(w));
+  const scores = plan.working.filter((w) => SCORE_LINE.test(w)).length;
+  s.push(
+    best
+      ? `What is working best: ${bare(best)}.`
+      : scores
+        ? `What is working best: ${scores === 1 ? "one part" : `${scores} parts`} of the audit scored 90 or more of 100 on the checks that ran.`
+        : "The audit found no clear strengths to report.",
+  );
   const [first, ...then] = plan.now;
   if (first) {
     s.push(`First fix this: “${bare(first.title)}”, because it ${severityRank(first.severity) <= 1 ? "affects" : "helps"} ${audienceFor(first.target).who}.`);
     if (then.length) s.push(`Then: ${then.map((i) => `“${bare(i.title)}”`).join(" and ")}.`);
   } else s.push("Nothing measured needs fixing this week.");
   if (waiting > 0) s.push(`${waiting} more urgent ${waiting === 1 ? "item waits" : "items wait"} in NEXT, because NOW holds only three.`);
-  else if (plan.next.length + plan.later.length) s.push(`Finally, work through the ${plan.next.length + plan.later.length} smaller items in NEXT and LATER.`);
+  else if (plan.next.length + plan.later.length) s.push(`Finally, work through the ${plan.next.length + plan.later.length} remaining items in NEXT and LATER.`);
   s.push(`Verdict: ${VERDICT_WORDS[plan.verdict]}.`);
   return s.join(" ");
 }

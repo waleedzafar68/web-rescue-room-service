@@ -139,6 +139,7 @@ describe("relevance room", () => {
     expect(llm.calls).toHaveLength(0);
     expect(result.score).toBeNull();
     expect(result.working).toBeNull();
+    expect(result.scoreLabel).toMatch(/^No verdict/);
     expect(result.notes.join(" ")).toMatch(/too little text/);
     // Too little text is the page's limit, not a missing model.
     expect(result.degraded).toMatchObject({ reason: "low_coverage", detail: expect.stringMatching(/too little text for a fair AI reading/) });
@@ -244,6 +245,9 @@ describe("relevance: the page's own headline and the home page", () => {
     const both = await run(page("<title>Tarnmouth Council</title>", `<div role="dialog"><h1>Cookie settings</h1></div>${body}`));
     expect(factMap(both.facts)["rel.h1"].value).toBe("Tarnmouth Council");
     expect(factMap(both.facts)["rel.h1_in_dialog_only"].value).toBe(false);
+    const wrapped = await run(page("<title>Tarnmouth Council</title>", `<div id="page" class="has-cookie-banner"><h1>Tarnmouth Council</h1><p>${"Bins, schools and parking across the district. ".repeat(8)}</p></div>`));
+    expect(factMap(wrapped.facts)["rel.h1"].value).toBe("Tarnmouth Council");
+    expect(factMap(wrapped.facts)["rel.h1_in_dialog_only"].value).toBe(false);
   });
 
   it("takes the root address as the home page whatever path it redirects to", async () => {

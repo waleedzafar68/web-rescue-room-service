@@ -20,9 +20,10 @@ import type {
   Target,
   LlmClient,
 } from "@/lib/contracts";
+import { lazySource } from "@/lib/collect/alt";
 import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { severityRank } from "@/lib/score";
-import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, TBT_MS, heroImageAdvice, renderBlockingAdvice, savingsSeverity } from "./rules";
+import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, TBT_MS, heroImageAdvice, RB_URL_CAP, renderBlockingAdvice, savingsSeverity } from "./rules";
 
 const SCRIPT_SIZE_AUDITS = new Set(["unused-javascript", "legacy-javascript", "legacy-javascript-insight", "duplicated-javascript", "duplicated-javascript-insight", "unminified-javascript"]);
 const SKIP_MODES = new Set(["notApplicable", "manual", "informative", "error", "unknown"]);
@@ -88,6 +89,12 @@ export function htmlFacts(ctx: PageContext): Fact[] {
     .map((el) => $(el).attr("src") ?? "");
   const imgs = $("img").toArray().filter((el) => !($(el).attr("src") ?? "").startsWith("data:"));
   const unsized = imgs.filter((el) => !$(el).attr("width") || !$(el).attr("height"));
+  // A lazy image's name is in its lazy attribute (data-src) when src is empty or a placeholder.
+  const srcOf = (el: (typeof imgs)[number]) => {
+    const src = ($(el).attr("src") ?? "").trim();
+    return src && !/^data:/i.test(src) ? src : ((lazySource(el) ?? "").trim().split(/[\s,]+/)[0] ?? "");
+  };
+  const unsizedNames = clip([...new Set(unsized.map((el) => fileName(srcOf(el))).filter(Boolean))].slice(0, 3).join(", "), 300);
   const inlineCss = $("style")
     .toArray()
     .reduce((n, el) => n + Buffer.byteLength($(el).text()), 0);
@@ -122,7 +129,7 @@ export function htmlFacts(ctx: PageContext): Fact[] {
       value: unsized.length,
       source: "html",
       label: "Images without width and height",
-      ...(unsized[0] ? { evidence: clip([...new Set(unsized.map((el) => fileName($(el).attr("src") ?? "")).filter(Boolean))].slice(0, 3).join(", "), 300) } : {}),
+      ...(unsizedNames ? { evidence: unsizedNames } : {}),
     },
     { id: "speed.html_element_count", value: $("*").length, source: "html", label: "Elements in the server HTML (before scripts run)" },
     { id: "speed.inline_css_bytes", value: inlineCss, source: "html", label: "Bytes of CSS inlined in the page" },
@@ -178,7 +185,7 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     // What Lighthouse itself flagged as blocking the first paint, so the fix can name the cause.
     if (AUDIT_RULES[id].target === "render_blocking") {
       const urls = (a.items ?? []).map((r) => r.url).filter((u): u is string => typeof u === "string" && !!u);
-      if (urls.length) value.urls = urls.slice(0, 10).map((u) => clip(u, 200));
+      if (urls.length) value.urls = urls.slice(0, RB_URL_CAP).map((u) => clip(u, 200));
     }
     // Lighthouse's own checklist of the parts that failed (the document check: noRedirects,
     // serverResponseIsFast, usesCompression), when the result carries it.
@@ -286,12 +293,12 @@ export function parseSavings(text: string | undefined): { savingsMs?: number; sa
 }
 
 // The failing audit Google's test credits with the largest time saving (500 ms or more), leaving
-// out the document check, whose saving is the server's and not the main content's.
+// out the server's own checks (response time, redirects), whose saving is not the main content's.
 function topSaving(F: Record<string, Fact>): { target: Target; fact: Fact; ms: number } | null {
   let best: { target: Target; fact: Fact; ms: number } | null = null;
   for (const [id, rule] of Object.entries(AUDIT_RULES)) {
     const fact = F[`psi.audit_${snake(id)}`];
-    if (!fact || id === "document-latency-insight") continue;
+    if (!fact || rule.target === "server_response" || rule.target === "redirects") continue;
     const ms = num((fact.value as { savingsMs?: FactValue } | null)?.savingsMs) ?? parseSavings(fact.evidence).savingsMs ?? 0;
     if (ms >= 500 && (!best || ms > best.ms)) best = { target: rule.target, fact, ms };
   }
@@ -313,7 +320,8 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   const notes: string[] = [];
 
   const rbFact = F["psi.audit_render_blocking_insight"] ?? F["psi.audit_render_blocking_resources"];
-  const rbUrls = (rbFact?.value as { urls?: string[] } | undefined)?.urls;
+  const urlsOf = (f: Fact | undefined) => (f?.value as { urls?: string[] } | undefined)?.urls;
+  const rbUrls = urlsOf(F["psi.audit_render_blocking_insight"]) ?? urlsOf(F["psi.audit_render_blocking_resources"]);
   const head = num(F["speed.blocking_head_scripts"]?.value) ?? 0;
   if (psiOk) {
     const lcp = num(F["psi.lcp_ms"]?.value);
@@ -517,19 +525,24 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   if (shift && unsized > 0) {
     shift.factIds = [...new Set([...shift.factIds, "speed.images_without_dimensions"])];
     const names = F["speed.images_without_dimensions"].evidence ?? "";
-    shift.evidence = [`Images with no width and height in the HTML: ${names}${unsized > 3 ? ` (${unsized} in all)` : ""}`, ...(shift.evidence ?? [])].slice(0, 3);
+    if (names) shift.evidence = [`Images with no width and height in the HTML: ${names}${unsized > 3 ? ` (${unsized} in all)` : ""}`, ...(shift.evidence ?? [])].slice(0, 3);
   }
   const hero = byTarget.get("hero_image");
   if (hero) {
     const parts = (F["psi.audit_lcp_discovery_insight"]?.value as { failedParts?: string[] } | undefined)?.failedParts;
     const snippet = F["psi.lcp_element"]?.value;
     const imageAudit = ["psi.audit_image_delivery_insight", "psi.audit_modern_image_formats", "psi.audit_uses_optimized_images", "psi.audit_uses_responsive_images"].some((x) => F[x]);
-    hero.recommendation = heroImageAdvice(Array.isArray(parts) ? parts : null, typeof snippet === "string" ? snippet : null, imageAudit);
+    // Only the template sentence is replaced, so the slow-text branch keeps its reason for filing here.
+    const advice = heroImageAdvice(Array.isArray(parts) ? parts : null, typeof snippet === "string" ? snippet : null, imageAudit);
+    const t = ADVICE.hero_image!.recommendation;
+    hero.recommendation = hero.recommendation.includes(t) ? hero.recommendation.replace(t, advice) : advice;
   }
   const font = byTarget.get("font_loading");
   if (font) {
     const fonts = F["speed.google_fonts_without_swap"]?.value;
-    font.recommendation = `Add font-display: swap to your web fonts${Array.isArray(fonts) && fonts.length ? " (or &display=swap to the Google Fonts link)" : ""} and preload the main face.`;
+    const advice = `Add font-display: swap to your web fonts${Array.isArray(fonts) && fonts.length ? " (or &display=swap to the Google Fonts link)" : ""} and preload the main face.`;
+    const t = ADVICE.font_loading!.recommendation;
+    font.recommendation = font.recommendation.includes(t) ? font.recommendation.replace(t, advice) : advice;
   }
   const js = byTarget.get("javascript_weight");
   const big = F["speed.largest_script"];
@@ -603,8 +616,9 @@ function ruledOut(sentence: string, facts: Fact[]): boolean {
   });
 }
 
+// No length caps on model output: it is clipped in code (three picks, a 240-character why), so a long answer is not thrown away.
 const RankSchema = z.object({
-  top: z.array(z.object({ findingId: z.string(), why: z.string().min(1).max(400) })).max(3),
+  top: z.array(z.object({ findingId: z.string(), why: z.string().min(1) })),
 });
 
 export const room: Room = {
@@ -686,7 +700,7 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}]}. Examples s
   },
 };
 
-const RebutSchema = z.object({ text: z.string().min(1).max(600), concedes: z.boolean() });
+const RebutSchema = z.object({ text: z.string().min(1), concedes: z.boolean() }); // cut to 70 words in code
 
 // One short reply in a disagreement, at most about 60 words.
 export async function rebuttal(roomId: "speed" | "access", system: string, input: RebuttalInput, llm: LlmClient): Promise<Rebuttal | null> {

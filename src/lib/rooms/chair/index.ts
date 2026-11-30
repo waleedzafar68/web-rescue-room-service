@@ -68,7 +68,7 @@ function evidenceOf(sched: Schedule): string {
 
 const clip = (s: string) => clipSentence(s, MAX_TEXT);
 // A summary sentence claiming nothing was left unchecked: the code line after the summary says what was.
-const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
+export const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
 
 export const chair: ChairStage = {
   async plan(input, llm) {
@@ -95,9 +95,9 @@ export const chair: ChairStage = {
     for (const s of sched.order) {
       if (!bucket.has(s.f.id)) bucket.set(s.f.id, sched.bucket.get(s.f.id)!);
       if (s.rank === 0 || blocksListing(s)) bucket.set(s.f.id, 0); // critical, then what stops the page being listed, go first: order by damage, not effort
-      if (s.reading && bucket.get(s.f.id) === 0) {
+      if (s.waits && bucket.get(s.f.id) === 0) {
         bucket.set(s.f.id, 1);
-        moved++;
+        if (r.data.now.includes(s.f.id)) moved++; // only a slot the chair itself filled is freed
       }
     }
     // Nothing goes before what it depends on: a prerequisite moves up to its dependent's bucket.
@@ -127,10 +127,10 @@ export const chair: ChairStage = {
     // shortcut: deliberation.ts codePlan keeps its own sort; add the same key there if that path ever matters.
     const tier = (s: Scheduled) => (s.rank === 0 ? 0 : blocksListing(s) ? 1 : 2);
     [...sched.order].sort((x, y) => tier(x) - tier(y) || at(x) - at(y)).forEach(visit);
-    // Each reading moved out of NOW frees its slot for the next measured item the chair ordered.
+    // Each reading (or item waiting on one) moved out of NOW frees its slot for the next measured item the chair ordered.
     const inNow = () => order.filter((s) => bucket.get(s.f.id) === 0).length;
     for (; moved > 0 && inNow() < NOW_LIMIT; moved--) {
-      const up = order.find((s) => bucket.get(s.f.id) === 1 && s.urgency <= 2 && !s.reading && s.deps.every((d) => bucket.get(d) === 0));
+      const up = order.find((s) => bucket.get(s.f.id) === 1 && s.urgency <= 2 && !s.waits && s.deps.every((d) => bucket.get(d) === 0));
       if (!up) break;
       bucket.set(up.f.id, 0);
     }

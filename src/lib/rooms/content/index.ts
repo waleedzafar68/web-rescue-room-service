@@ -23,7 +23,7 @@ import {
   extractMain,
   firstHandTerms,
   jsShellSignals,
-  emptyStateLine,
+  emptyStateIn,
   englishShare,
   IMAGE_NOT_IN_HTML,
   letterOpening,
@@ -75,7 +75,7 @@ export const room: Room = {
     const linkFact = (k: keyof typeof links, label: string) => fact(`content.link_${k}`, links[k] !== null, label, "html", links[k]);
     const letter = letterOpening(ctx.html);
     // The whole visible text: the extractor drops a short list line such as "( 0 cabins )".
-    const empty = emptyStateLine(main.pageText);
+    const empty = emptyStateIn(ctx.html);
     const psi = await ctx.psi;
     const snippet = psi.ok ? lcpSnippet(psi) : null;
 
@@ -186,15 +186,19 @@ export const room: Room = {
     if (llm && !jsShell && !partial && words >= 50) {
       const r = await askLlm(llm, facts, excerpt, siteType, notAsked);
       if (r.ok) {
-        const asked = r.data.answers.filter((a) => QUESTIONS.find((x) => x.id === a.q)?.llm && !notAsked.has(a.q as QuestionId));
+        const answers = r.data.answers.slice(0, 12); // clipped in code: a thirteenth entry must not void the answer
+        let badQuote = false;
+        let noQuote = false;
+        const asked = answers.filter((a) => QUESTIONS.find((x) => x.id === a.q)?.llm && !notAsked.has(a.q as QuestionId));
         allUnknown = asked.length > 0 && asked.every((a) => a.verdict === "unknown");
-        for (const a of r.data.answers) {
+        for (const a of answers) {
           const q = QUESTIONS.find((x) => x.id === a.q);
           const quote = a.quote.trim();
           const quoteOk = quote !== "" && isVerbatim(quote, excerpt) && !ADDRESSES_AGENTS.test(quote);
           const missing = a.missing.trim();
           // "unknown" leaves the question unanswered; every verdict, "no" included, needs a quote. A code
           // answer stands, and a question not asked of this page is not answered.
+          if (q?.llm && a.verdict !== "unknown" && !quoteOk) [badQuote, noQuote] = quote ? [true, noQuote] : [badQuote, true];
           if (!q?.llm || a.verdict === "unknown" || !quoteOk || judged[q.id].answer !== null || notAsked.has(q.id)) continue;
           judged[q.id] = { answer: a.verdict, by: "llm", factIds: have("content.main_text_excerpt", ...a.factIds), quote: quoteOk ? quote : undefined };
           if (missing && a.verdict !== "yes" && !ADDRESSES_AGENTS.test(missing) && !LINK_LIKE.test(missing)) gapsSaid.set(q.id, missing);
@@ -203,7 +207,11 @@ export const room: Room = {
         if (!usedLlm)
           llmDetail = allUnknown
             ? "The AI could not tell from this page's text, so questions only a reader can judge were not answered."
-            : "The AI answers quoted text that is not on the page, so they were set aside.";
+            : badQuote
+              ? "The AI answers quoted text that is not on the page, so they were set aside."
+              : noQuote
+                ? "The AI gave no answer with a quote from the page, so its answers were set aside."
+                : "The AI answered only questions the page's facts already settled, so its answers were set aside.";
       } else llmDetail = r.detail;
     }
 
@@ -417,7 +425,7 @@ export const room: Room = {
       add({
         id: "content.letter_mid_page",
         kind: "issue",
-        title: `Part-way down, the page starts again as a letter ("${cut(letter.text, 40)}")`,
+        title: "Part-way down, the page starts again as a letter",
         severity: "low",
         confidence: "hypothesis",
         factIds: ["content.letter_opening", "content.is_home_page"],
@@ -425,7 +433,7 @@ export const room: Room = {
         action: "change",
         effort: "hours",
         impact: "low",
-        recommendation: `About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with "${letter.text}". A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. Consider moving the letter to its own page, such as About, or folding its points into the sections above. This is an untested reading of the page's flow, not a visitor test. Keep the letter's own voice; the question is only where it sits.`,
+        recommendation: `About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with a letter greeting. A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. Consider moving the letter to its own page, such as About, or folding its points into the sections above. This is an untested reading of the page's flow, not a visitor test. Keep the letter's own voice; the question is only where it sits.`,
         evidence: [cut(letter.text, 200)],
       });
 
@@ -505,8 +513,7 @@ const ContentAnswers = z.object({
         missing: z.string().default(""), // clipped to 200 where used, so a long sentence does not void the answer
         factIds: z.array(z.string()).default([]),
       }),
-    )
-    .max(12),
+    ),
 });
 
 function askLlm(llm: LlmClient, facts: Fact[], excerpt: string, siteType: SiteTypeGuess | null, notAsked: ReadonlySet<QuestionId>) {

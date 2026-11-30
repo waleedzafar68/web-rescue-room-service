@@ -370,6 +370,11 @@ describe("design-slop room", () => {
     expect(llm.calls[0].system).toMatch(/only when the kit facts list a default value/);
     expect(ids(result)).not.toContain("design-slop.overall");
     expect(result.notes.join(" ")).not.toMatch(/same kit/);
+    for (const summary of ["The page looks like an unedited template.", "It looks like a kit default, so start with the colours.", "It looks like many other sites built from one kit."]) {
+      const other = await run({ html }, fakeLlm(() => ({ summary, summary_fact_ids: ["dslop.kit_core_signals"], screenshot_tells: [] })));
+      expect(other.result.notes).not.toContain(summary);
+      expect(ids(other.result)).not.toContain("design-slop.overall");
+    }
   });
 });
 

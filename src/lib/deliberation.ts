@@ -1,6 +1,6 @@
 // Deterministic fallbacks for the critic and the chair, used when no LLM answer is available and
-// by the pipeline if a stage throws. They keep the run honest: rulings say they were made by
-// code, and the plan never holds more than three NOW items.
+// by the pipeline if a stage throws. They keep the run honest: rulings carry `by: "code"`, and
+// the plan never holds more than three NOW items.
 
 import {
   ROOM_TITLES,
@@ -43,7 +43,11 @@ export function codeRulings(conflicts: Conflict[]): Ruling[] {
         (winner
           ? `The more serious finding (${winner.severity} against ${(winner === c.a ? c.b : c.a).severity}) goes first: ${winner.recommendation}`
           : `Both findings are rated ${c.a.severity}, so neither change goes ahead alone: make one change to ${c.a.target.replace(/_/g, " ")} that meets both points.`),
-      reason: winner ? "Decided by a fixed rule: the more serious finding goes first." : "Decided by a fixed rule: equal findings are both kept.",
+      reason: c.rule
+        ? "Decided by the standing rule for this pair."
+        : winner
+          ? "Decided by a fixed rule: the more serious finding goes first."
+          : "Decided by a fixed rule: equal findings are both kept.",
       tradeoff: c.tradeoff,
       severity: stronger(c.a.severity, c.b.severity),
       by: "code",
@@ -73,14 +77,30 @@ const REASON: Record<DegradedReason, string> = {
   not_built: "not available",
 };
 
+// Rooms whose checks are all code: a missing AI explanation there leaves nothing unchecked.
+const CODE_ROOMS = new Set<AuditRoomId>(["searchability", "speed", "shield", "access", "design-slop", "coach", "scout"]);
+const andList = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
 // The plan summary's closing line on what was not checked, written by code from the run's own results.
+// Degraded rooms are one part, grouped by reason in a fixed room order, so finish order never changes the line.
 export function coverageLine(findings: Finding[], results: RoomResult[]): string {
-  const parts = results.filter((r) => r.degraded).map((r) => `${TOPIC[r.room]} (${REASON[r.degraded!.reason]})`);
-  const cov = findings.find((f) => f.target === "audit_coverage" && f.status !== "measured" && f.title.includes(":"));
-  if (cov) parts.push(cov.title.slice(cov.title.indexOf(":") + 1).trim().replace(/[.\s]+$/, ""));
+  const byReason = new Map<DegradedReason, string[]>();
+  for (const room of Object.keys(TOPIC) as AuditRoomId[]) {
+    const reason = results.find((r) => r.room === room)?.degraded?.reason;
+    if (!reason || (reason === "llm_unavailable" && CODE_ROOMS.has(room))) continue;
+    byReason.set(reason, [...(byReason.get(reason) ?? []), TOPIC[room]]);
+  }
+  const parts = byReason.size ? [[...byReason].map(([reason, topics]) => `${andList(topics)} (${REASON[reason]})`).join(", ")] : [];
+  // Only a "Not tested here:" label lists untested areas; other coverage titles give a reason after their colon.
+  const cov = findings
+    .filter((f) => f.target === "audit_coverage" && f.status !== "measured")
+    .map((f) => f.title.match(/^Not tested here:\s+(.+)$/)?.[1])
+    .filter((t): t is string => !!t)
+    .sort()[0];
+  if (cov) parts.push(cov.trim().replace(/[.\s]+$/, ""));
   const n = results.reduce((k, r) => k + (r.working?.lines.filter((l) => l.result === "not-measured").length ?? 0), 0);
   if (n) parts.push(`${n} scored check${n === 1 ? "" : "s"} marked "not measured" on the cards`);
-  return ["This audit read one page, once.", ...(parts.length ? [`Not checked: ${parts.slice(0, 3).join("; ")}.`] : [])].join(" ");
+  return ["This audit read one page, once.", ...(parts.length ? [`Not checked: ${parts.join("; ")}.`] : [])].join(" ");
 }
 
 const IMPACT_RANK = { high: 0, medium: 1, low: 2 } as const;

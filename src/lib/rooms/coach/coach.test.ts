@@ -56,7 +56,8 @@ describe("coach extraction", () => {
   it("counts typefaces in use, ignoring generics, icon fonts and one-off families", () => {
     const css = "body{font-family:\"Inter\",sans-serif}h1{font-family:Inter}.i{font-family:FontAwesome}.i2{font-family:FontAwesome}.x{font-family:Rare}:root{--font-display:'Fraunces', serif}";
     // A custom property named for a setting (--font-display, --font-weight) is not read as a family.
-    expect(fontFamilies(css, ["https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400&family=Lato"])).toEqual(["Inter", "Roboto Slab", "Lato"]);
+    expect(fontFamilies(css, ["https://fonts.googleapis.com/css2?family=Roboto+Slab:wght@400&family=Lato"])).toEqual(["Inter", "Fraunces", "Roboto Slab", "Lato"]);
+    expect(fontFamilies(":root{--font-display:swap} body{font-family:Inter} p{font-family:Inter}", [])).toEqual(["Inter"]);
     expect(fontFamilies(":root{--font-heading:'Fraunces', serif}", [])).toEqual(["Fraunces"]);
     const weights = ".a{font-family:Fenomen-Sans-Bold}.b{font-family:Fenomen-Sans-Light}.c{font-family:'Brand' !important}.d{font-family:Brand}.e{font-family:var(--f)}.f{font-family:var(--f)}.g{font-family:Menlo}.h{font-family:Menlo}";
     expect(fontFamilies(weights, [])).toEqual(["Fenomen-Sans", "Brand"]);
@@ -107,9 +108,10 @@ describe("coach extraction", () => {
   });
 
   it("reads a link's lines with a space between them", async () => {
-    const html = page('<main><h1>Plan your week</h1><a class="btn" href="/signup"><div>Get started free</div><div>Training and design</div></a></main>');
+    const html = page('<main><h1>Plan your week</h1><a class="btn" href="/signup"><div>Book a table</div><div>Lunch and dinner</div></a><a href="/menu"><span>See the menu</span><span>Served all day</span></a></main>');
     const F = factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html })));
-    expect(F["coach.link_index"].value).toContain("Get started free Training and design | /signup");
+    expect(F["coach.link_index"].value).toContain("Book a table Lunch and dinner | /signup");
+    expect(F["coach.link_index"].value).toContain("See the menu Served all day | /menu");
   });
 
   it("lists a submit button's label and measures how much of the page is quoted", async () => {
@@ -120,6 +122,15 @@ describe("coach extraction", () => {
     expect(Number(F["coach.quoted_share"].value)).toBeGreaterThan(0.5);
     // The quoted "we" are not the page's own voice.
     expect(F["coach.we_count"].value).toBe(1);
+    // Text between two short quotes is the page's own.
+    const short = page('<main><h1>Plan your week</h1><p>"Great" said Ann.</p><p>We build tools so you and your team can plan the whole week ahead.</p><p>"Fast" said Bo.</p></main>');
+    const G = factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html: short })));
+    expect([G["coach.you_count"].value, G["coach.we_count"].value, G["coach.quoted_share"].value]).toEqual([3, 1, 0]); // "your" in the headline, "you" and "your" in the sentence
+  });
+
+  it("reads English text as English whatever the lang attribute says", async () => {
+    const html = page("<main><h1>Plan your week</h1><p>We help your team plan the week ahead, and you can see what is coming up in one place.</p></main>").replace('lang="en"', 'lang="fr"');
+    expect(factMap(await room.collect(fakePageContext({ url: "https://tasklyn.example/", html })))["coach.reads_english"].value).toBe(true);
   });
 
   it("does not take a cookie dialog's heading as the headline, nor a footer heading as the first section", async () => {
@@ -219,6 +230,11 @@ describe("coach shared checks", () => {
     const f = facts({ "coach.partial_html": true, "coach.hero_text": "Hutly\n0 cabins" });
     expect(runCheck(hero, f)).toMatchObject({ result: "unknown", you: "The page's HTML is filled in by scripts after it loads, so this was not judged from it." });
     expect(runCheck(hero, new Map([...f, ["coach.partial_html", false]])).result).toBe("fail");
+    expect(runCheck(hero, f).factIds).toContain("coach.partial_html");
+    // A check that needs one number does not pass on the placeholder zero either.
+    const one = PLAYBOOKS["enterprise-corporate"]!.checks.find((c) => c.id === "ent.hero_number")!;
+    expect(runCheck(one, f).result).toBe("unknown");
+    expect(runCheck(one, new Map([...f, ["coach.partial_html", false]])).result).toBe("pass");
   });
 
   it("counts a demo or call link as a second path, and a bare contact link as not measured", () => {
@@ -240,6 +256,8 @@ describe("coach shared checks", () => {
     expect(hero("3M Freight keeps goods moving.", ["3M Freight"]).result).toBe("fail");
     expect(hero("Tasklyn\n12,000 teams plan their week here").result).toBe("pass");
     expect(hero("Plans from £49 a month").result).toBe("pass");
+    // A headline figure that repeats a title segment is still a figure.
+    expect(hero("Save 50% today\nPlan your team's week", ["Save 50% today", "Tasklyn", "tasklyn"]).result).toBe("pass");
     // The page-wide figure count follows the same rule.
     expect(runCheck(check("saas.numeric_proof"), facts({ "coach.page_text": "RT2 Rail. 3M Freight. A4 paper. 98% renew. 40% fewer meetings. 1,200+ teams.", "coach.brand_names": ["3M Freight"] })).span).toBe("98%");
   });
@@ -261,6 +279,10 @@ describe("coach shared checks", () => {
     const c = check("saas.h1_not_brand_only");
     expect(runCheck(c, facts({ "coach.h1": "Tasklyn | Home", "coach.brand_names": ["Tasklyn"] })).result).toBe("fail");
     expect(runCheck(c, facts({ "coach.h1": "Tasklyn plans your week", "coach.brand_names": ["Tasklyn"] })).result).toBe("pass");
+    // The name plus the title's tagline describes the business.
+    expect(runCheck(c, facts({ "coach.h1": "Fernway – Garden design in Leeds", "coach.brand_names": ["Garden design in Leeds", "Fernway", "fernway"] })).result).toBe("pass");
+    expect(runCheck(c, facts({ "coach.h1": "Tasklyn: team planning software", "coach.brand_names": ["Tasklyn", "team planning software", "tasklyn"] })).result).toBe("pass");
+    expect(runCheck(c, facts({ "coach.h1": "Acme Home Insurance", "coach.brand_names": ["Acme", "acme"] })).result).toBe("pass");
   });
 
   it("fills known placeholders and brackets the rest", () => {

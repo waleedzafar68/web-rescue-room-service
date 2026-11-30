@@ -11,8 +11,7 @@ import type { Fact, FactSource, FactValue, PageContext, PsiAudit, PsiResult } fr
 import { blankAlt } from "@/lib/collect/alt";
 import { pageH1s } from "@/lib/collect/headline";
 import { sameSite } from "@/lib/guard";
-import { emptyStateLine, mainImageInHtml } from "../content/signals";
-import { bodyText as pageText } from "../scout/text";
+import { emptyStateIn, mainImageInHtml } from "../content/signals";
 import { lcpSnippet } from "../speed";
 
 export function fact(id: string, value: FactValue, source: FactSource, label: string, evidence?: string | null): Fact {
@@ -603,7 +602,7 @@ export async function collectSearchability(ctx: PageContext): Promise<Fact[]> {
   if (ctx.htmlTruncated) html.push(fact("seo.html_truncated", true, "html", "The page HTML was cut at 3 MB before parsing"));
   // The largest image Google's browser showed is missing from the HTML, and a line reads as an empty list.
   const imageInHtml = mainImageInHtml(ctx.html, psi.ok ? lcpSnippet(psi) : null);
-  const emptyLine = imageInHtml === false ? emptyStateLine(pageText(load(ctx.html))) : null;
+  const emptyLine = imageInHtml === false ? emptyStateIn(ctx.html) : null;
   html.push(fact("seo.partial_html", imageInHtml === null ? null : !imageInHtml && emptyLine !== null, "derived", "The server HTML is filled in by scripts after it loads", emptyLine));
   return [...html, ...site, ...links, ...variant, ...psiFacts(psi, html)];
 }

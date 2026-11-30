@@ -3,7 +3,7 @@
 // merged over. Verdict scale and "no evidence means it cannot be confirmed" adapted from the
 // developer's own webapp-security-audit skill; the outcome rules are this app's own.
 
-import { ROOM_TITLES, type Conflict, type ConflictSide, type Fact, type Rebuttal, type Ruling, type Severity } from "@/lib/contracts";
+import { type Conflict, type ConflictSide, type Fact, type Rebuttal, type Ruling, type Severity } from "@/lib/contracts";
 import { severityRank } from "@/lib/score";
 
 // Table pairs whose standing rule picks a side. Every other table rule is a compromise that does
@@ -91,9 +91,9 @@ export function codeRuling(c: Conflict, facts: Fact[], rebuttals: Rebuttal[]): R
     tradeoff: c.tradeoff,
     severity: winner ? winner.severity : stronger(c.a.severity, c.b.severity),
     ...(winner
-      ? { fixAssessment: `${ROOM_TITLES[winner.room]}'s fix goes first; ${ROOM_TITLES[loser!.room]}'s fix is done only in a way that keeps it.` }
+      ? { fixAssessment: "The first fix goes ahead; the other is done only in a way that keeps it." }
       : c.rule
-        ? { fixAssessment: "Either room's fix alone would undo the other's goal; the standing rule does both." }
+        ? { fixAssessment: "Either fix alone would undo the other's goal; the standing rule does both." }
         : {}),
     by: "code",
   };

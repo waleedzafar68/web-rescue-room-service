@@ -6,9 +6,10 @@
 
 import { z } from "zod";
 import type { Effort, Fact, Finding, LlmClient, Room, RoomResult, ScoreLine, SiteTypeGuess } from "@/lib/contracts";
+import { clipSentence } from "@/lib/findings";
 import { isVerbatim } from "@/lib/llm";
 import { ERA_VOCABULARY, STOCK_PHRASES } from "../text-slop/lists";
-import { fillTemplate, runCheck, type CheckOutcome, type Facts } from "./checks";
+import { fillTemplate, runCheck, WITHHELD, type CheckOutcome, type Facts } from "./checks";
 import { collectCoach } from "./extract";
 import { GENERIC_CHECKS, PLAYBOOKS, type Playbook, type PlaybookCheck } from "./playbooks";
 
@@ -141,10 +142,9 @@ function toStrength(pb: Playbook | undefined, ev: Evaluated, today: string, subt
 // The one phrasing call and its output checks (PLAN step 10, "How it phrases")
 // ---------------------------------------------------------------------------------------------
 
+// No length caps on model output: it is clipped in code, so one long line does not void the whole answer.
 const Phrased = z.object({
-  items: z
-    .array(z.object({ id: z.string(), you: z.string().max(400), change: z.string().max(500), wording: z.string().max(200).default("") }))
-    .max(MAX_ITEMS),
+  items: z.array(z.object({ id: z.string(), you: z.string(), change: z.string(), wording: z.string().default("") })),
 });
 type PhrasedItem = z.infer<typeof Phrased>["items"][number];
 
@@ -190,7 +190,9 @@ Example 2: {"items":[{"id":"agency.named_clients","you":"Your page names no clie
   if (!r.ok) return { ok: false as const, detail: r.detail };
   // Digits may only come from the fact table, the supplied quotes and templates, or [placeholders].
   const allowed = new Set(digitRuns(JSON.stringify(facts.filter((f) => f.id.startsWith("coach."))) + items.map((i) => i.them + i.change + i.ev.out.you).join(" ")));
-  const byId = new Map(r.data.items.map((p) => [p.id, p]));
+  const byId = new Map(
+    r.data.items.slice(0, MAX_ITEMS).map((p) => [p.id, { ...p, you: clipSentence(p.you, 400), change: clipSentence(p.change, 500), wording: clipSentence(p.wording, 200) }]),
+  );
   return { ok: true as const, byId, allowed };
 }
 
@@ -251,7 +253,8 @@ async function interpret({ facts, siteType }: { facts: Fact[]; siteType: SiteTyp
     notes.push("No category playbook: these are shared checks with generic thresholds, and no brand examples are shown. If a category fits, switch the site type.");
   }
   if (owned.length) notes.push(`${owned.length} more patterns from this playbook (such as alt text and search snippets) are reported by the rooms that measure them, not repeated here.`);
-  if (unknown.length) notes.push(`${unknown.length} check(s) could not be run on the server HTML and are left out of the count.`);
+  if (unknown.length) notes.push(`${unknown.length} check(s) could not be measured on this page and are left out of the count.`);
+  for (const why of Object.values(WITHHELD) as string[]) if (unknown.some((e) => e.out.you === why)) notes.push(why);
   // A score from fewer checks than were left out is thin: flag it, so "2 of 2" is not read as a clean bill.
   if (measured && unknown.length > measured)
     degraded ??= { reason: "low_coverage", detail: `${unknown.length} of ${measured + unknown.length} checks could not run on this page's server HTML, so the count rests on ${measured}.` };

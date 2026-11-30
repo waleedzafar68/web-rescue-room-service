@@ -9,6 +9,11 @@ type El = Parameters<CheerioAPI>[0];
 
 const TINY = 64; // px: icons and spacers declared this small are taken as decoration
 
+// The address a lazy loader fills in later: any attribute but src whose name ends in src, srcset
+// or original (data-src, data-lazy-src, srcset, data-original), holding a real address.
+export const lazySource = (el: El) =>
+  Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).find(([a, v]) => a !== "src" && /(src|srcset|original)$/i.test(a) && !!v.trim() && !/^data:/i.test(v.trim()))?.[1];
+
 export function blankAlt($: CheerioAPI, imgs: El[]): { described: number; blank: El[]; inLinks: number; allBlank: boolean } {
   const tiny = (el: El) => ["width", "height"].some((a) => {
     const v = ($(el).attr(a) ?? "").trim();
@@ -16,10 +21,7 @@ export function blankAlt($: CheerioAPI, imgs: El[]): { described: number; blank:
   });
   // Hidden from screen readers: under aria-hidden, or role presentation or none.
   const hidden = (el: El) => $(el).closest('[aria-hidden="true"]').length > 0 || /^(presentation|none)$/i.test(($(el).attr("role") ?? "").trim());
-  // The address a lazy loader fills in later: any attribute but src whose name ends in src, srcset
-  // or original (data-src, data-lazy-src, srcset, data-original), holding a real address.
-  const lazy = (el: El) =>
-    Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).find(([a, v]) => a !== "src" && /(src|srcset|original)$/i.test(a) && !!v.trim() && !/^data:/i.test(v.trim()))?.[1];
+  const lazy = lazySource;
   // A data: source with nothing to load later is a placeholder or an inline icon, not a picture.
   const placeholder = (el: El) => /^data:/i.test(($(el).attr("src") ?? "").trim()) && !lazy(el);
   // alt="" inside a link or button that has its own name is the right markup: a card's thumbnail

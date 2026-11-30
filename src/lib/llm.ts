@@ -65,7 +65,7 @@ Write for a non-technical business owner in plain words. Respond with only the J
 const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 // Server-side refusal fallback on Claude: a policy decline re-runs on Anthropic's recommended model.
 const CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
-const IMAGE_TOKENS = 1_600; // allowance for the screenshot when estimating a call's worst case
+export const IMAGE_TOKENS = 1_600; // allowance for the screenshot when estimating a call's worst case
 const MAX_FACT_LINES = 150;
 const MAX_EVIDENCE_CHARS = 15_000;
 

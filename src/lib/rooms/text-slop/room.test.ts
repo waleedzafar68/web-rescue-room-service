@@ -318,6 +318,50 @@ describe("text-slop room, LLM path", () => {
     expect(f["tslop.paragraphs_without_specifics"].value).toHaveLength(4);
   });
 
+  it("keeps the code count when one overruled verdict sits among enough others", async () => {
+    const five = [...SPECIFIC, GENERIC[0]];
+    const llm = fakeLlm(() => ({
+      paragraphs: five.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "no", quote: p.split(" ").slice(0, 6).join(" "), specifics: [p.split(" ")[0]] })),
+      claims: [],
+    }));
+    const { result, f } = await run(page(paras(five)), { llm });
+    expect(f["tslop.paragraphs_without_specifics"].value).toEqual([4]);
+    expect(result.working!.lines.find((l) => l.check.includes("(D)"))!.check).toMatch(/1 of 5 paragraphs name nothing specific/);
+  });
+
+  it("does not take two words across a sentence start as a name", async () => {
+    const p = "we listen first. Our team then helps you choose the care that suits you and your family on every single visit you make here.";
+    const llm = fakeLlm(() => ({
+      paragraphs: [
+        { id: "p1", fitsAny: "no", quote: "we listen first", specifics: ["first. Our"] },
+        ...GENERIC.slice(0, 3).map((g, i) => ({ id: `p${i + 2}`, fitsAny: "yes", quote: g.split(" ").slice(0, 6).join(" ") })),
+      ],
+      claims: [],
+    }));
+    const { result, f } = await run(page(paras([p, ...GENERIC.slice(0, 3)])), { llm });
+    expect(f["tslop.paragraphs_without_specifics"].value).toContain(0);
+    expect(result.working!.lines.find((l) => l.check.includes("(D)"))!.check).toMatch(/4 of 4 paragraphs name nothing specific/);
+  });
+
+  it("words the strength for a public body, and rates a reading code does not back as a hypothesis", async () => {
+    const GOV: SiteTypeGuess = { type: "government-public-sector", confidence: "high", signals: [] };
+    const specific = fakeLlm(() => ({
+      paragraphs: SPECIFIC.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "no", quote: p.split(" ").slice(0, 5).join(" "), specifics: p.split(" ").slice(0, 2) })),
+      claims: [],
+    }));
+    expect(finding((await run(page(paras(SPECIFIC)), { llm: specific, siteType: GOV })).result, "specific_copy")?.recommendation).toBe("Keep writing with names, places and numbers.");
+    const flagsAll = fakeLlm(() => ({ paragraphs: SPECIFIC.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "yes", quote: p.split(" ").slice(0, 5).join(" ") })), claims: [] }));
+    expect(finding((await run(page(paras(SPECIFIC)), { llm: flagsAll })).result, "swap_test")?.confidence).toBe("hypothesis");
+  });
+
+  it("raises a claim the model gave no verdict on when code found no source beside it", async () => {
+    const sourced = "Trusted by over 3,000 patients, according to the 2024 Northgate patient survey.";
+    const bare = "Trusted by 10,000+ happy patients across the region.";
+    const llm = fakeLlm(() => ({ paragraphs: [], claims: [{ id: "c1", supported: "no", quote: sourced }] }));
+    const { result } = await run(page(paras(SPECIFIC) + `<p>${sourced}</p><p>${bare}</p>`), { llm });
+    expect(finding(result, "unsupported_claims")).toMatchObject({ kind: "needs-input", title: "1 trust claim with no source, date or named person" });
+  });
+
   it("lets a model 'no' stand on a generic paragraph when it names an acronym", async () => {
     const p = "we are here to help you and your family with friendly NHS care that puts your comfort first on every single visit you make.";
     const llm = fakeLlm(() => ({

@@ -136,6 +136,30 @@ describe("rubric 2 (beside rubric 1)", () => {
     expect(unblind(content, answer)[0]).toMatchObject({ overall: 80, scores: { honesty: 1 } });
   });
 
+  it("brings a praised room's score-line facts into the rubric-2 plan item, after the scheduled rows' facts", () => {
+    const line: Fact = { id: "content.score_line_fact", value: 1, source: "html", label: "Score line" };
+    const ev = Object.fromEntries(
+      Object.entries(byModel).map(([k, es]) => [
+        k,
+        es.map((e) =>
+          e.type === "facts" && e.room === "content"
+            ? { ...e, facts: [line, ...e.facts] }
+            : e.type === "room_finished" && e.room === "content"
+              ? { ...e, result: { ...e.result, score: 95, outOf: 100, working: { method: "m", lines: [{ check: "c", result: "pass" as const, points: 1, outOf: 1, factIds: [line.id] }] } } }
+              : e.type === "plan"
+                ? { ...e, plan: { ...e.plan, working: ["Content scored 95 of 100 on the checks that ran."] } }
+                : e,
+        ),
+      ]),
+    );
+    const plan = buildJudgeItems(ev, "1:gov.uk:1", 2).find((i) => i.key === "plan")!;
+    const factIds = plan.facts.map((f) => f.id);
+    expect(factIds).toContain(line.id);
+    const rowFacts = Object.values(ev)[0].flatMap((e) => (e.type === "room_finished" ? e.result.findings : [])).filter((f) => f.id === "content.thin").flatMap((f) => f.factIds);
+    expect(rowFacts.filter((x) => factIds.includes(x)).length).toBeGreaterThan(0);
+    for (const id of rowFacts.filter((x) => factIds.includes(x))) expect(factIds.indexOf(id)).toBeLessThan(factIds.indexOf(line.id));
+  });
+
   it("sends the design screenshot with a rubric-2 design item only, shows both recommendations and scores code rulings", () => {
     const shot = "data:image/jpeg;base64,/9j/opus+AAAA";
     const withShot = Object.fromEntries(

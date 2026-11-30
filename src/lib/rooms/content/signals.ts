@@ -233,8 +233,8 @@ export function pageDate(
 
 // Trust and policy links (claude-seo trust signals and Agentic-SEO-Skill's link check, MIT).
 export const LINK_PATTERNS = {
-  // Link text; the address has its own pattern (ABOUT_PATH), so "Tell us about a change" is not an About link.
-  about: /^about\b|\babout (us|the|our)\b|who we are|our story/i,
+  // Link text; the address has its own pattern (ABOUT_PATH), so "Tell us about a broken streetlight" is not an About link.
+  about: /^about\b|\babout us\b|^(more |learn more |read more )?about (the|our) (company|team|firm|business|council|organisation)\b|who we are|our story/i,
   contact: /contact|get in touch/i,
   privacy: /privacy/i,
   terms: /\bterms\b|conditions|\blegal\b/i,
@@ -359,6 +359,9 @@ export function emptyStateLine(text: string): string | null {
       .find((l) => wordCount(l) <= 8 && (EMPTY_LINE.test(l) || (ZERO_COUNT.test(l) && !COUNTER_WORD.test(l)))) ?? null
   );
 }
+// The empty-list line of a page's visible text, leaving out the header, menus and buttons: they hold
+// counters ("0 items" in a basket, "0 selected"), not the page's list. Shared so the rooms agree.
+export const emptyStateIn = (html: string) => emptyStateLine(visibleText(html, `${CHROME},header,button,[role=button]`));
 
 // The alt attribute read from the snippet's own text: the snippet can be cut inside a later
 // attribute, where a parser finds no element at all.

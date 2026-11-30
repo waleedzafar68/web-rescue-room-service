@@ -5,7 +5,7 @@ import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/
 import { QUESTIONS, scoreChecklist, type Judged, type QuestionId } from "./checklist";
 import { codePlanFor } from "../chair/plan";
 import { room } from "./index";
-import { byline, contactDetails, emptyStateLine, extractMain, firstHandTerms, jsShellSignals, letterOpening, looksEnglish, mainImageInHtml, pageDate, readability, readingBand, spelling, trustLinks } from "./signals";
+import { byline, contactDetails, emptyStateIn, emptyStateLine, extractMain, firstHandTerms, jsShellSignals, letterOpening, looksEnglish, mainImageInHtml, pageDate, readability, readingBand, spelling, trustLinks } from "./signals";
 
 const LOCAL: SiteTypeGuess = { type: "local-services", subtype: "trades", confidence: "high", signals: [] };
 const page = (head: string, body: string, lang = "en") => `<!doctype html><html lang="${lang}"><head>${head}</head><body>${body}</body></html>`;
@@ -303,8 +303,10 @@ describe("content room", () => {
   });
 
   it("does not take a link that only mentions about for an About link", async () => {
-    const { f } = await run(SHOP.replace('<a href="/about">About us</a>', '<a href="/change">Tell us about a change in circumstances</a>'));
+    const { f } = await run(SHOP.replace('<a href="/about">About us</a>', '<a href="/change">Tell us about a broken streetlight</a>'));
     expect(f["content.link_about"].value).toBe(false);
+    for (const label of ["Read about the council budget", "Tell us about the problem", "Find out about our services"])
+      expect((await run(SHOP.replace('<a href="/about">About us</a>', `<a href="/news">${label}</a>`))).f["content.link_about"].value).toBe(false);
     const byPath = await run(SHOP.replace('<a href="/about">About us</a>', '<a href="/about-us/">Our company</a>'));
     expect(byPath.f["content.link_about"].value).toBe(true);
   });
@@ -339,6 +341,7 @@ describe("content checks for letters, main image and language", () => {
     const letter = result.findings.find((x) => x.id === "content.letter_mid_page")!;
     expect(letter).toMatchObject({ kind: "issue", confidence: "hypothesis", severity: "low", target: "page_layout", evidence: ["Dear Neighbour"] });
     expect(letter.recommendation).toMatch(/untested reading/);
+    expect(`${letter.title} ${letter.recommendation}`).not.toMatch(/Neighbour/); // page words stay in evidence
     expect(letter.recommendation).toMatch(/Keep the letter's own voice; the question is only where it sits\.$/);
     // An issue reaches the plan, but a reading never caps the score.
     const plan = codePlanFor({ findings: result.findings, rulings: [], results: [result], siteType: LOCAL });
@@ -435,6 +438,9 @@ describe("content checks for letters, main image and language", () => {
 
   it("reads a leading zero count as an empty list in any language, and nothing else", () => {
     expect(emptyStateLine("Mökit\n( 0 mökkiä löytyi )")).toBe("( 0 mökkiä löytyi )");
+    // A basket or filter counter in the header or on a button is not the page's list.
+    expect(emptyStateIn("<body><header><a href=\"/basket\">Basket</a><p>0 items</p></header><main><p>Cabins by the lake.</p><button>0 selected</button></main></body>")).toBeNull();
+    expect(emptyStateIn("<body><header><p>0 items</p></header><main><p>0 cabins found</p></main></body>")).toBe("0 cabins found");
     for (const line of ["0% APR for 12 months", "From £0 a month", "Rated 0.5 below average", "Open 24/0", "0 comments", "(0)"]) expect(emptyStateLine(line)).toBeNull();
   });
 

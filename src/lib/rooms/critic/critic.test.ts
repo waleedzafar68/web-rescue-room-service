@@ -127,7 +127,8 @@ describe("critic, with the LLM", () => {
     }));
     const [r] = await critic.rule(i, llm);
     expect(r.outcome).toBe("b");
-    expect(r.ruling).toMatch(/^Speed's point stands/); // not the model's "Shield wins."
+    expect(r.ruling).toMatch(/^This point stands/); // not the model's "Shield wins."
+    for (const title of Object.values(ROOM_TITLES)) expect(`${r.ruling} ${r.reason}`).not.toContain(title);
   });
 
   it("falls back to code rulings when the gateway is unavailable", async () => {
@@ -185,7 +186,7 @@ describe("critic: one ruling per conflict", () => {
     expect(llm.calls[0].task).toContain('"conflictId":"conflict.2"');
     const fallback = rulings.filter((r) => r.by === "code");
     expect(fallback).toHaveLength(1);
-    for (const text of [fallback[0].ruling, fallback[0].reason]) {
+    for (const text of [fallback[0].ruling, fallback[0].reason, fallback[0].fixAssessment ?? ""]) {
       expect(text).not.toMatch(/\b(AI|code)\b/);
       for (const title of Object.values(ROOM_TITLES)) expect(text).not.toContain(title);
     }

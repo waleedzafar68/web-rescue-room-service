@@ -141,4 +141,41 @@ describe("round 2 counters", () => {
     );
     expect(runMetrics("deepseek-flash", ev)).toMatchObject({ processWords: 1, cutText: 1 });
   });
+
+  it("sees a type name after an audit title and in Lighthouse fact evidence", () => {
+    let first = true;
+    const ev = fixtureRun("deepseek-flash", "clean").map((e) => {
+      if (e.type === "room_finished" && e.room === "speed")
+        return { ...e, result: { ...e.result, findings: [finding("speed.third_party_scripts", { room: "speed", target: "third_party_scripts", factIds: ["psi.lcp_ms"], evidence: ["Issues were logged in the Issues panel: Cookie", "Browser errors were logged to the console: console.error"] })] } };
+      if (e.type === "facts" && first) {
+        first = false;
+        return { ...e, facts: [...e.facts, { id: "psi.audit_inspector_issues", value: { score: 0 }, source: "psi" as const, label: "Issues", evidence: "Cookie" }] };
+      }
+      return e;
+    });
+    expect(runMetrics("deepseek-flash", ev).factContradictions).toEqual(["psi.audit_inspector_issues: a type name as evidence", "speed.third_party_scripts: a type name as evidence"]);
+  });
+
+  it("counts as cut only text a model or a clip can cut, and leaves refused calls out of latency", () => {
+    const ev = fixtureRun("deepseek-flash", "clean").map((e) => {
+      if (e.type === "room_finished" && e.room === "speed")
+        return {
+          ...e,
+          result: {
+            ...e.result,
+            findings: [
+              finding("shield.nosniff_missing", { room: "speed", target: "caching", factIds: ["psi.lcp_ms"], recommendation: "Add header: X-Content-Type-Options: nosniff" }),
+              finding("speed.caching", { room: "speed", target: "caching", factIds: ["psi.lcp_ms"], recommendation: "Set a long cache life. Why it matters: repeat visits load faster on a phone" }),
+            ],
+          },
+        };
+      if (e.type === "usage")
+        return { ...e, usage: { ...e.usage, records: [...e.usage.records, { ...e.usage.records[0], outcome: "budget_exceeded" as const, latencyMs: 0 }] } };
+      return e;
+    });
+    const m = runMetrics("deepseek-flash", ev);
+    const base = runMetrics("deepseek-flash", fixtureRun("deepseek-flash", "clean").map((e) => (e.type === "room_finished" && e.room === "speed" ? { ...e, result: { ...e.result, findings: [] } } : e)));
+    expect((m.cutText ?? 0) - (base.cutText ?? 0)).toBe(1); // the cut model sentence, not the header value
+    expect(m.latencyMs.rooms).not.toContain(0);
+  });
 });

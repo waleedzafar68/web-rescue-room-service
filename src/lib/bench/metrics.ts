@@ -6,6 +6,8 @@
 import type { ActionPlan, CompareStreamEvent, Fact, LlmCallOutcome, RoomResult, StreamEvent } from "../contracts";
 import { isVerbatim } from "../llm";
 import { ROLES, type ModelProfile, type Role } from "../models";
+import { ALL_CLEAR } from "../rooms/chair";
+import { PROCESS_WORDS } from "../rooms/chair/plan";
 
 type Ev = CompareStreamEvent;
 type Of<K extends StreamEvent["type"]> = Extract<StreamEvent, { type: K }>;
@@ -65,13 +67,12 @@ const ANSWERED = new Set<LlmCallOutcome>(["ok", "invalid_output", "truncated"]);
 // the code and are the same for every entry, so they are not counted against one.
 const MODEL_DEGRADED = new Set(["llm_unavailable", "error"]);
 
-// The chair's all-clear wording, and words for the audit's own process an owner has never met.
-const ALL_CLEAR = /\b(everything|all (the )?checks?)\b[^.]*\b(checked|tested|ran)\b|\bnothing\b[^.]*\b(unchecked|untested|left out)\b/i;
-const PROCESS = /\b(the critic|critic ruled|ruled for|conflict\.\d+|side [ab] wins|Raised by|Agreed with|per the agreed plan|fresh audit|Text slop detector|Design slop detector|Benchmark coach|(?:Searchability|Speed|Shield|Access|Relevance|Content|Scout) room)\b/;
-const TYPE_NAMES = new Set(["table", "Cookie", "console.error"]);
+// A Lighthouse value type standing where page words belong: alone, or after an audit title.
+const TYPE_NAME = /(^|: )(table|Cookie|console\.error)$/;
 const MEASURED = new Set(["pass", "partial", "fail"]);
 
 // A sentence ends with sentence punctuation, or with "..." after a whole word.
+// shortcut: "..." after a word character also passes when a plain clip cut mid-word; the output alone cannot tell them apart.
 const endsWhole = (s: string) => {
   const t = s.trim();
   return !t || (t.endsWith("...") ? /\w\.\.\.$/.test(t) : /[.!?]["'\u2019\u201d)\]]*$/.test(t));
@@ -83,15 +84,19 @@ function factContradictions(facts: Fact[], results: RoomResult[], plan: ActionPl
   const cls = n("psi.cls");
   const lcpEl = F.get("psi.lcp_element");
   const claims = Array.isArray(F.get("tslop.trust_claims")) ? (F.get("tslop.trust_claims") as { sourced?: unknown }[]) : [];
+  // Lighthouse's own checklist saying the image loads lazily backs the advice even when the clipped snippet does not show it.
+  const lazyFailed = ((F.get("psi.audit_lcp_discovery_insight") as { failedParts?: unknown } | undefined)?.failedParts as unknown[] | undefined)?.includes("eagerlyLoaded") ?? false;
   const out: string[] = [];
+  for (const f of facts) if (f.id.startsWith("psi.audit_") && f.evidence && TYPE_NAME.test(f.evidence.trim())) out.push(`${f.id}: a type name as evidence`);
   for (const r of results)
     for (const f of r.findings) {
       const at = (rule: string) => out.push(`${f.id}: ${rule}`);
-      if ((f.evidence ?? []).some((e) => TYPE_NAMES.has(e.trim()) || e.trim().endsWith(": table"))) at("a type name as evidence");
+      if ((f.evidence ?? []).some((e) => TYPE_NAME.test(e.trim()))) at("a type name as evidence");
       if (r.room === "speed" && /jump/i.test(f.title) && cls !== null && cls <= 0.1) at("content jumps with no shift measured");
       if (r.room === "speed" && /defer/i.test(f.recommendation) && n("speed.blocking_head_scripts") === 0 && !F.has("psi.audit_render_blocking_insight") && !F.has("psi.audit_render_blocking_resources"))
         at("defer advice with nothing blocking");
-      if (f.id === "speed.hero_image" && /lazy/i.test(f.recommendation) && typeof lcpEl === "string" && !/loading\s*=\s*["']?lazy/i.test(lcpEl)) at("lazy advice on an image that is not lazy");
+      if (f.id === "speed.hero_image" && /lazy/i.test(f.recommendation) && typeof lcpEl === "string" && !/loading\s*=\s*["']?lazy/i.test(lcpEl) && !lazyFailed)
+        at("lazy advice on an image that is not lazy");
       if (f.id === "coach.saas_sales_lane" && f.kind === "issue" && /\bdemo\b|book a call/i.test(JSON.stringify(F.get("coach.link_index") ?? ""))) at("sales-lane fail beside a demo or call link");
       if (f.id === "text-slop.unsupported_claims" && claims.length && claims.every((c) => c.sourced === true)) at("unsourced claims when every claim has a source");
       if (f.id === "content.no_sources" && (n("content.external_citations") ?? 0) >= 1) at("no sources beside a cited site");
@@ -144,7 +149,7 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
   const latencyMs: Record<Role, number[]> = { rooms: [], judge: [] };
   for (const r of records) {
     outcomes[r.outcome] = (outcomes[r.outcome] ?? 0) + 1;
-    latencyMs[r.role].push(r.latencyMs);
+    if (r.outcome !== "budget_exceeded") latencyMs[r.role].push(r.latencyMs); // a refused call was never sent
     let call = open.get(r.label);
     if (!call) {
       calls++;
@@ -160,9 +165,9 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     else open.delete(r.label);
   }
 
-  // A room asked the model when a call record carries its label (rooms label calls with their id),
-  // or, on a live run, when it fell to code for a model reason: the client refuses a call past the
-  // budget or a used-up balance before sending it, so that call leaves no record.
+  // A room asked the model when a call record carries its label (rooms label calls with their id;
+  // a call the spend check refused is recorded as budget_exceeded), or, on a live run, when it fell
+  // to code for a model reason: a provider already marked as out of balance leaves no record.
   const labels = new Set(records.map((r) => r.label));
   const live = of(events, "run")[0]?.mode === "live";
   const asked = results.filter((r) => labels.has(r.room) || r.degraded?.reason === "error" || (live && r.degraded?.reason === "llm_unavailable"));
@@ -214,11 +219,12 @@ export function runMetrics(entry: string, events: readonly Ev[]): RunMetrics {
     duplicatePlanTargets: [...byTarget].filter(([, xs]) => xs.length > 1).map(([t, xs]) => `${t}: ${xs.join(", ")}`),
     internalIdsInPlanText: planTexts.flatMap(([where, text]) => ids.filter((id) => idPattern(id).test(text)).map((id) => `${where}: ${id}`)),
     factContradictions: factContradictions(facts, results, plan),
-    processWords: plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].map((i) => `${i.title} ${i.why} ${i.checkIt}`)].filter((t) => PROCESS.test(t)).length : 0,
+    processWords: plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].map((i) => `${i.title} ${i.why} ${i.checkIt}`)].filter((t) => PROCESS_WORDS.test(t)).length : 0,
     criticUsd: records.filter((r) => r.label === "critic").reduce((n, r) => n + r.costUsd, 0),
     chairUsd: records.filter((r) => r.label === "chair").reduce((n, r) => n + r.costUsd, 0),
     chairOutputTokens: records.filter((r) => r.label === "chair").reduce((n, r) => n + r.usage.outputTokens, 0),
-    cutText: [...results.flatMap((r) => r.findings.map((f) => f.recommendation)), ...(plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => [i.why, i.checkIt])] : [])].filter((t) => !endsWhole(t)).length,
+    // Only text that can be cut: plan text, and recommendations that end with a model sentence (code advice can end on a header value).
+    cutText: [...results.flatMap((r) => r.findings.map((f) => f.recommendation).filter((t) => /\b(Why it matters|In plain words):/.test(t))), ...(plan ? [plan.summary, ...[...plan.now, ...plan.next, ...plan.later].flatMap((i) => [i.why, i.checkIt])] : [])].filter((t) => !endsWhole(t)).length,
   };
 }
 

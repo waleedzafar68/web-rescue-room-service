@@ -373,6 +373,20 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     expect(f).toMatchObject({ severity: "high", confidence: "likely" });
     expect(f.title).toBe("The main content takes 9.0 s to appear on Google's test phone, though the first content shows at 0.9 s");
     expect(f.recommendation).not.toMatch(/defer|inline only/i);
+    // A font saving filed here keeps the reason it is filed here.
+    const fontPsi = psiWith({
+      audits: {
+        "largest-contentful-paint": { numericValue: 9000, displayValue: "9.0 s", score: 0 },
+        "first-contentful-paint": { numericValue: 900, displayValue: "0.9 s", score: 1 },
+        "render-blocking-insight": undefined,
+        "render-blocking-resources": undefined,
+        "font-display-insight": { score: 0, displayValue: "Est savings of 1,200 ms" },
+        "server-response-time": { score: 0, savingsMs: 4000, displayValue: "Root document took 4,000 ms" },
+        "lcp-breakdown-insight": { score: 0, items: [{ snippet: '<h1 class="hero">Fresh bread by 7am</h1>' }] },
+      },
+    });
+    const font = (await run({ html: BAKERY, psi: fontPsi })).result.findings.find((x) => x.id === "speed.font_loading")!;
+    expect(font.recommendation).toMatch(/^Nothing in the page head was found holding up the first paint.*\(1,200 ms\) on this: Add font-display: swap/);
   });
 
   it("says images can shift, not that content jumps, when Google measured no shift", async () => {
@@ -393,6 +407,13 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     const f = result.findings.find((x) => x.id === "speed.layout_shift")!;
     expect(f.factIds).toContain("speed.images_without_dimensions");
     expect(f.evidence![0]).toBe("Images with no width and height in the HTML: logo-white.svg, cards.png");
+    // Lazy images carry their address in data-src.
+    const lazy = `<!doctype html><html lang="en"><body><h1>Shop</h1>${["a", "b", "c", "d"].map((n) => `<img data-src="/img/${n}.jpg" alt="${n}">`).join("")}</body></html>`;
+    const l = await run({ html: lazy, psi });
+    expect(factMap(l.facts)["speed.images_without_dimensions"].evidence).toBe("a.jpg, b.jpg, c.jpg");
+    const none = await run({ html: '<!doctype html><html lang="en"><body><h1>Shop</h1><img alt="x"><img alt="y"></body></html>', psi });
+    expect(factMap(none.facts)["speed.images_without_dimensions"].evidence).toBeUndefined();
+    expect(none.result.findings.find((x) => x.id === "speed.layout_shift")!.evidence ?? []).not.toContainEqual(expect.stringMatching(/^Images with no width/));
   });
 
   it("builds the main-image advice from what Lighthouse found", () => {
@@ -400,6 +421,9 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     expect(heroImageAdvice(["eagerlyLoaded"], '<img src="/a.jpg" loading="lazy">', false)).toMatch(/Remove loading="lazy"/);
     expect(heroImageAdvice(null, '<img src="/a.jpg" alt="Loaves">', false)).toMatch(/^Add fetchpriority="high"/);
     expect(heroImageAdvice(null, '<img src="/a.jpg" alt="x" class="c...', false)).toMatch(/^Check that the main image has fetchpriority/);
+    // Lighthouse's own shortening is a cut snippet too.
+    expect(heroImageAdvice(null, '<img src="/a.jpg" alt="x" class="hero" …>', false)).toMatch(/^Check that the main image has fetchpriority/);
+    expect(heroImageAdvice(null, '<img src="/images/hero-ph…" alt="x">', true)).not.toMatch(/WebP/);
   });
 
   it("names the largest partly unused script and its size", async () => {
@@ -428,6 +452,8 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
   it("words the render-blocking fix by what was flagged", () => {
     expect(renderBlockingAdvice(["https://x.example/a.css", "https://fonts.googleapis.com/css2?family=Lumen"], 0)).toBe(RENDER_BLOCKING_CSS);
     expect(renderBlockingAdvice(["https://x.example/a.js", "https://x.example/a.css"], 0)).toMatch(/flagged 1 script file and 1 stylesheet/);
+    // At the kept-address cap the real count is unknown.
+    expect(renderBlockingAdvice(Array.from({ length: 10 }, (_, i) => `https://x.example/${i}.js`), 0)).toBe("Add defer to the script files Google's test flagged, so the page can paint before they run.");
   });
 
   it("never uses a type name or a stray column as evidence", async () => {

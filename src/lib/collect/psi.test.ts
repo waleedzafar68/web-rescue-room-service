@@ -69,6 +69,11 @@ describe("trimPsi", () => {
     expect(r.audits["cls-culprits-insight"].items).toEqual([{ "node.snippet": '<img class="logo" src="/logo.png">', "node.selector": "header > img", score: 0.31 }]);
     expect(r.audits["lcp-discovery-insight"].items).toContainEqual({ part: "priorityHinted", label: "fetchpriority=high should be applied", passed: false });
     expect(JSON.stringify(r.audits)).not.toMatch(/"type":/);
+    const long = { "cls-culprits-insight": { score: 0, scoreDisplayMode: "numeric", details: { type: "list", items: [{ type: "table", headings: [], items: Array.from({ length: 12 }, (_, i) => ({ url: `/f${i}.css` })) }, { type: "node", snippet: '<h1 class="hero">' }] } } };
+    const l = trimPsi({ lighthouseResult: { audits: long, categories: {} } }, "https://fernhill.example/");
+    if (!l.ok) throw new Error("expected ok");
+    expect(l.audits["cls-culprits-insight"].items).toHaveLength(11);
+    expect(l.audits["cls-culprits-insight"].items).toContainEqual({ snippet: '<h1 class="hero">' });
   });
 
   it("reports a Lighthouse runtime error as blocked", () => {

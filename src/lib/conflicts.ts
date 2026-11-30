@@ -136,7 +136,8 @@ const sameAction = (x: Finding, y: Finding) =>
 
 const CONF_UP: Record<Confidence, Confidence> = { hypothesis: "likely", likely: "confirmed", confirmed: "confirmed" };
 const CONF_RANK: Record<Confidence, number> = { confirmed: 0, likely: 1, hypothesis: 2 };
-const numbers = (s: string) => s.match(/\d+(?:[.,]\d+)*/g) ?? [];
+// Digits glued to a letter or slash (H1, HTTP/2) are names, not figures.
+const numbers = (s: string) => s.match(/(?<![A-Za-z/])\d+(?:[.,]\d+)*/g) ?? [];
 
 // html_lang holds two repairs, the lang attribute and the hreflang tags: a finding that rests on
 // hreflang facts stays its own row, so its advice is not lost under the other.
@@ -163,6 +164,8 @@ export function prepass(findings: Finding[], factIds: Set<string>): PrepassResul
   const dropped: DroppedFinding[] = [];
   const kept: Finding[] = [];
   let merged = 0;
+  // Each kept finding's confidence before any merge raised it: the base is chosen on that, so it never depends on finish order.
+  const ownConf: Confidence[] = [];
   for (const original of findings) {
     const ids = original.factIds.filter((id) => factIds.has(id));
     if (!ids.length) {
@@ -182,18 +185,25 @@ export function prepass(findings: Finding[], factIds: Set<string>): PrepassResul
     );
     if (twinIndex < 0) {
       kept.push(f);
+      ownConf.push(f.confidence);
       continue;
     }
     const g = kept[twinIndex];
     // Stronger severity, then the more certain confidence, then room id: the same base on every run.
-    const fFirst = severityRank(f.severity) - severityRank(g.severity) || CONF_RANK[f.confidence] - CONF_RANK[g.confidence] || f.room.localeCompare(g.room);
+    const fFirst =
+      severityRank(f.severity) - severityRank(g.severity) || CONF_RANK[f.confidence] - CONF_RANK[ownConf[twinIndex]] || f.room.localeCompare(g.room);
     const [base, other] = fFirst < 0 ? [f, g] : [g, f];
-    // A merge never loses a measured figure: the folded finding's title rides along when it carries a number the kept one lacks.
+    if (base === f) ownConf[twinIndex] = f.confidence;
+    // A merge never loses a measured figure: the folded finding's title, and any "Also:" it already carries,
+    // ride along when they hold a number the kept one lacks.
     const own = new Set(numbers(`${base.title} ${base.recommendation}`));
-    const lost = base.kind !== "advisory" && numbers(other.title).some((n) => !own.has(n));
+    const carried =
+      base.kind === "advisory"
+        ? []
+        : [`${other.title.replace(/\.\s*$/, "")}.`, ...other.recommendation.split(" Also: ").slice(1)].filter((t) => numbers(t).some((n) => !own.has(n)));
     kept[twinIndex] = {
       ...base,
-      ...(lost ? { recommendation: `${base.recommendation} Also: ${other.title.replace(/\.\s*$/, "")}.` } : {}),
+      ...(carried.length ? { recommendation: `${base.recommendation}${carried.map((t) => ` Also: ${t}`).join("")}` } : {}),
       factIds: [...new Set([...base.factIds, ...other.factIds])],
       evidence: [...new Set([...(base.evidence ?? []), ...(other.evidence ?? [])])].slice(0, 3),
       confidence: oneMeasurement(base, other) ? base.confidence : CONF_UP[base.confidence],

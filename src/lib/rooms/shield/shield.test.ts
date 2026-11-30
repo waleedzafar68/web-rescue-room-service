@@ -261,5 +261,9 @@ describe("shield room", () => {
     const ranked = await room.interpret({ facts: base.facts, siteType: OTHER_SITE }, llm);
     expect(llm.calls[0].task).toMatch(/a guess; do not state it as fact/);
     expect(ranked.findings.find((f) => f.id === "shield.nosniff_missing")!.recommendation).not.toMatch(/log in/);
+    expect(ranked.notes.join(" ")).not.toMatch(/log in/);
+    const variant = fakeLlm(() => ({ top: [{ findingId: "shield.nosniff_missing", plain: "", why: "Members signing in could be tracked." }] }));
+    const ranked2 = await room.interpret({ facts: base.facts, siteType: OTHER_SITE }, variant);
+    expect(`${ranked2.findings.find((f) => f.id === "shield.nosniff_missing")!.recommendation} ${ranked2.notes.join(" ")}`).not.toMatch(/signing in/);
   });
 });

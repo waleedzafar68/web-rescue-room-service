@@ -5,6 +5,7 @@
 
 import { z } from "zod";
 import type { Fact, FactValue, Finding, LlmClient, RoomResult, ScoreLine } from "@/lib/contracts";
+import { clipSentence } from "@/lib/findings";
 import { zFactIds } from "@/lib/llm";
 import { finalScore } from "@/lib/score";
 import { KIT_THRESHOLD } from "./tables";
@@ -26,18 +27,17 @@ const joinAnd = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0,
 
 const LlmAnswer = (facts: Fact[]) =>
   z.object({
-    summary: z.string().max(500),
+    summary: z.string(), // model strings are clipped in code, so a long answer is not thrown away
     summary_fact_ids: z.array(z.string()).default([]),
     screenshot_tells: z
       .array(
         z.object({
           tell: z.enum(["bento_grid", "3d_blob", "generic_illustration", "any_product_hero"]),
-          region: z.string().min(3).max(80),
-          note: z.string().max(200),
+          region: z.string().min(3),
+          note: z.string(),
           factIds: zFactIds(facts),
         }),
-      )
-      .max(3),
+      ),
   });
 
 const TELL_TEXT: Record<string, { title: string; target: Finding["target"] }> = {
@@ -343,10 +343,10 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
     if (r.ok) {
       usedLlm = true;
       // The model may explain, never score or name an author; a summary that does either is dropped.
-      const summary = r.data.summary.trim();
+      const summary = clipSentence(r.data.summary, 500);
       const cites = [...new Set(r.data.summary_fact_ids.filter((id) => promptFacts.some((f) => f.id === id)))];
       // "Same kit" or "a default" needs a default value in the kit facts.
-      const kitClaim = !list(v("kit_core_signals")).length && /same kit|looks like (a|an unedited) default/i.test(summary);
+      const kitClaim = !list(v("kit_core_signals")).length && /same kit|one kit|kit default|looks like (a|an)( \w+)? (default|template)/i.test(summary);
       if (summary && !kitClaim && !/\b(score[sd]?|grade[sd]?|\d+\s*(\/|out of)\s*100)\b|\b(made|built|generated|written|created) (by|with|using) (an? )?(AI|LLM|ChatGPT|language model)\b|\bAI[- ](made|built|generated|written)\b/i.test(summary)) {
         // As an advisory finding the reader and the chair see it; it is never scored and
         // never in a conflict. Without a fact to cite it stays a note.
@@ -368,7 +368,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
       }
       sawShot = !!shot && r.imageSent === true;
       if (sawShot)
-        for (const t of r.data.screenshot_tells)
+        for (const t of r.data.screenshot_tells.slice(0, 3))
           findings.push(
             make({
               slug: `screenshot_${t.tell}`,
@@ -379,7 +379,7 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
               factIds: [F("screenshot_status"), ...t.factIds.filter((id) => id !== F("screenshot_status"))],
               target: TELL_TEXT[t.tell].target,
               action: "change",
-              recommendation: `Seen at ${t.region}: ${t.note} This is an untested model judgement of the screenshot.`,
+              recommendation: `Seen at ${clipSentence(t.region, 80)}: ${clipSentence(t.note, 200)} This is an untested model judgement of the screenshot.`,
             }),
           );
     } else llmDetail = `No AI explanation (${r.detail}); every score and finding here comes from code.`;

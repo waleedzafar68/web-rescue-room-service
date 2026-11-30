@@ -138,6 +138,25 @@ describe("prepass: merge base and figures", () => {
     const a = finding({ id: "access.headings", room: "access", target: "headings", action: "change", title: "The page has no main heading", recommendation: "Add one main heading." });
     const b = finding({ id: "searchability.h1_missing", room: "searchability", target: "headings", action: "add", title: "The page has no top-level heading", factIds: ["f.2"] });
     expect(prepass([b, a], facts).findings[0].recommendation).toBe("Add one main heading.");
+    // A heading's name is not a figure.
+    const h1 = { ...b, title: "The page has no H1 heading" };
+    expect(prepass([h1, a], facts).findings[0].recommendation).toBe("Add one main heading.");
+  });
+
+  it("keeps the same base for three merged findings whatever order the rooms finished in", () => {
+    const h = (room: Finding["room"]) => finding({ id: `${room}.h`, room, target: "headings", action: "change", confidence: "likely", title: `${room} heading`, recommendation: `Fix ${room}.` });
+    const [a, b, c] = [h("searchability"), h("relevance"), h("content")];
+    const bases = [[a, b, c], [c, a, b], [b, c, a], [a, c, b]].map((order) => prepass(order, facts).findings[0].id);
+    expect(new Set(bases)).toEqual(new Set(["content.h"]));
+  });
+
+  it("carries a merged figure into a stronger third finding", () => {
+    const len = finding({ id: "searchability.description_quality", room: "searchability", target: "meta_description", action: "change", severity: "low", title: "The meta description is 203 characters; 120 to 160 fits search results", recommendation: "Trim it." });
+    const fit = finding({ id: "relevance.description_mismatch", room: "relevance", target: "meta_description", action: "change", severity: "medium", title: "The description does not match the page", recommendation: "Rewrite it." });
+    const third = finding({ id: "coach.description", room: "coach", target: "meta_description", action: "change", severity: "high", title: "The description does not say what you sell", recommendation: "Say what you sell." });
+    const [merged] = prepass([len, fit, third], facts).findings;
+    expect(merged.id).toBe("coach.description");
+    expect(merged.recommendation).toContain("203 characters");
   });
 });
 

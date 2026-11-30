@@ -666,7 +666,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
   return rankWithLlm(result, facts, siteType?.type ?? "other", llm);
 }
 
-const LOGIN = /\b(log(ged)? ?in|login|sign(ed)? ?in)\b/i;
+const LOGIN = /\b(log(s|ged|ging)?[ -]?in|login|sign(s|ed|ing)?[ -]?in)\b/i;
 const KIND_ORDER: Record<Finding["kind"], number> = { issue: 0, "needs-input": 1, advisory: 2, strength: 3 };
 
 // One LLM call ranks the top three issues for this kind of site and says why in plain words. The
@@ -674,7 +674,8 @@ const KIND_ORDER: Record<Finding["kind"], number> = { issue: 0, "needs-input": 1
 async function rankWithLlm(result: RoomResult, facts: Fact[], siteType: string, llm: LlmClient): Promise<RoomResult> {
   const issues = result.findings.filter((f) => f.kind === "issue" || f.kind === "needs-input");
   if (issues.length < 2) return result;
-  const schema = z.object({ top: z.array(z.object({ findingId: z.string(), plain: z.string().max(200).default(""), why: z.string().max(400) })).max(3) });
+  // No length caps on model strings: they are clipped in code below, so a long answer is not thrown away.
+  const schema = z.object({ top: z.array(z.object({ findingId: z.string(), plain: z.string().default(""), why: z.string() })) });
   const cited = new Set(issues.flatMap((f) => f.factIds));
   const r = await llm.json({
     system:
@@ -688,23 +689,30 @@ Answer with {"top":[{"findingId":"<id from the list>","plain":"<everyday words>"
   });
   if (!r.ok) return { ...result, degraded: result.degraded ?? { reason: "llm_unavailable", detail: r.detail } };
   const ids = new Set(issues.map((f) => f.id));
-  const top = r.data.top.filter((t, i, a) => ids.has(t.findingId) && a.findIndex((x) => x.findingId === t.findingId) === i);
+  const top = r.data.top.filter((t, i, a) => ids.has(t.findingId) && a.findIndex((x) => x.findingId === t.findingId) === i).slice(0, 3);
   if (!top.length) return result;
+  // Each model sentence goes in only when it adds no number, address or agent instruction, and
+  // speaks of logging in only when the finding itself does (the site type is a guess).
+  const fitsFor = (f: Finding) => (x: string) => sentenceFits(x, f, facts) && (!LOGIN.test(x) || LOGIN.test(`${f.title} ${f.recommendation}`));
   // The model's plain words reach the finding (and so the plan and the reader), not only the notes.
   const said = new Map(top.map((t) => [t.findingId, t]));
   const findings = result.findings
     .map((f) => {
       const t = said.get(f.id);
       if (!t) return f;
-      // Each model sentence goes in only when it adds no number, address or agent instruction, and
-      // speaks of logging in only when the finding itself does (the site type is a guess).
-      const fits = (x: string) => sentenceFits(x, f, facts) && (!LOGIN.test(x) || LOGIN.test(`${f.title} ${f.recommendation}`));
+      const fits = fitsFor(f);
       const plain = t.plain.trim() && fits(t.plain) ? `In plain words: ${clipSentence(t.plain, 200).replace(/[.!?]?$/, ".")} ` : "";
       const why = fits(t.why) ? `Why it matters: ${clipSentence(t.why, 240)}` : "";
       return plain || why ? { ...f, recommendation: `${f.recommendation} ${plain}${why}`.trim() } : f;
     })
     .sort(byKindAndSeverity(top.map((t) => t.findingId)));
-  const title = new Map(result.findings.map((f) => [f.id, f.title]));
-  const notes = [...top.map((t, i) => `Priority ${i + 1}: ${title.get(t.findingId)}. ${t.why.replace(/\s+/g, " ").trim().slice(0, 240)}`), ...result.notes];
+  const byId = new Map(result.findings.map((f) => [f.id, f]));
+  const notes = [
+    ...top.map((t, i) => {
+      const f = byId.get(t.findingId)!;
+      return `Priority ${i + 1}: ${f.title}.${fitsFor(f)(t.why) ? ` ${clipSentence(t.why, 240)}` : ""}`;
+    }),
+    ...result.notes,
+  ];
   return { ...result, findings, notes, usedLlm: true };
 }
