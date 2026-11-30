@@ -304,7 +304,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       action: "add",
       effort: "hours",
       impact: "low",
-      recommendation: "Add header: X-Content-Type-Options: nosniff",
+      recommendation: "Add the header X-Content-Type-Options: nosniff to every response.",
       factIds: ["hdr.x_content_type_options"],
       evidence: ev("hdr.x_content_type_options"),
       learnMoreUrl: `${MDN}MIME_types`,

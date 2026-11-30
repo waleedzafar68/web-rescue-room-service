@@ -388,8 +388,10 @@ describe("chair: round-2 review fixes", () => {
   it("names only the scripts Shield could not scan, not the whole security check", () => {
     const shield: RoomResult = { ...result("shield", 80), degraded: { reason: "low_coverage", detail: "3 of 7 scripts were scanned for exposed keys; the rest were not checked." } };
     expect(coverageLine([], [shield, down("coach", "low_coverage")])).toBe(
-      "This audit read one page, once. Not checked: the comparison with leading sites (the page's HTML gave it too little to read); 3 of 7 scripts were scanned for exposed keys; the rest were not checked.",
+      "This audit read one page, once. Not checked: the comparison with leading sites (the page's HTML gave it too little to read); exposed keys in some script files.",
     );
+    const two: RoomResult = { ...shield, degraded: { reason: "low_coverage", detail: "The HSTS preload list could not be checked. 15 of 24 scripts were scanned for exposed keys; the rest were not checked" } };
+    expect(coverageLine([], [two])).toBe("This audit read one page, once. Not checked: the HSTS preload list and exposed keys in some script files.");
   });
 
   it("keeps a reading and what must follow it out of NOW, and says what waits", async () => {
@@ -444,6 +446,16 @@ describe("chair: round-2 review fixes", () => {
     expect(plan.now[0].why).toBe("Improves page structure for screen-reader users. Also: The page has 5 main headings (H1).");
     expect(llm.calls[0].task).toContain("- conflict.1 (compromise) about access.headings and shield.csp_missing: Use a hash");
     expect(llm.calls[0].task).toMatch(/Verdict \(computed in code; use these words\): (needs work|a strong foundation|critical issues)\./);
+  });
+
+  it("reads a tag name's digit as no figure, and keeps a long why with its figure within 400 characters", async () => {
+    const merged = finding({ id: "access.headings", room: "access", target: "headings", recommendation: "Use one main heading. Also: The page has 5 main headings (H1).", mergedFrom: ["access", "searchability"] });
+    const said = fakeLlm(() => ({ now: ["access.headings"], next: [], later: [], items: [{ findingId: "access.headings", why: "The page has 5 main headings, which confuses screen readers.", checkIt: "Check the outline." }], summary: "" }));
+    expect((await chair.plan(input([merged]), said)).now[0].why).toBe("The page has 5 main headings, which confuses screen readers.");
+    const long = fakeLlm(() => ({ now: ["access.headings"], next: [], later: [], items: [{ findingId: "access.headings", why: "Screen-reader users jump by headings. ".repeat(12).trim(), checkIt: "Check the outline." }], summary: "" }));
+    const why = (await chair.plan(input([merged]), long)).now[0].why;
+    expect(why.length).toBeLessThanOrEqual(400);
+    expect(why).toMatch(/Also: The page has 5 main headings \(H1\)\.$/);
   });
 
   it("does not list 'allowed in search' as working beside a row that keeps the page out of search", async () => {

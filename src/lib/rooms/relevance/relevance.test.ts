@@ -308,6 +308,17 @@ describe("relevance: a first visit", () => {
   });
 
   it.each([
+    ["an ordinary 'For more' line", `<p>Clients book and pay online. Reminders go out by text.</p><div><a class="btn" href="/start">Get started</a></div><p>For more information, call our team today.</p>`],
+    ["a 'For over' line", `<p>Clients book and pay online. Reminders go out by text.</p><div><a class="btn" href="/start">Get started</a></div><p>For over 20 years we have served the town.</p>`],
+    ["a 'For a limited time' line", `<p>Clients book and pay online. Reminders go out by text.</p><div><a class="btn" href="/start">Get started</a></div><p>For a limited time: 20% off every order.</p>`],
+    ["a 'For ...' line that shares a word with the top", `<p>Clients book and pay online. Reminders go out by text.</p><div><a class="btn" href="/start">Get started</a></div><p>For clients who hate the phone.</p>`],
+    ["a 'For ...' banner above the headline", `<p>Clients book and pay online. Reminders go out by text.</p>`, `<p>For independent dog groomers.</p>`],
+  ])("raises no code audience finding for %s", async (_name, body, above = "") => {
+    const { result } = await go(pawbook(body).replace("<main>", `<main>${above}`), answer({ audience: { where: "nowhere", quote: "" }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } }));
+    expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
+  });
+
+  it.each([
     ["the model says the headline names them", () => go(pawbook(), answer({ ...later, audience: { where: "headline", quote: "For independent dog groomers." } }))],
     ["the quote is only in the description", () => go(pawbook(), answer({ ...later, audience: { where: "later", quote: "independent dog groomers, set up in an afternoon" } }))],
     ["the audience line sits right under the headline", () => go(pawbook("<p>For independent dog groomers.</p><p>Clients book and pay online. Reminders go out by text.</p>"), answer(later))],
@@ -342,6 +353,13 @@ describe("relevance: a first visit", () => {
     const o = result.findings.find((x) => x.id === "relevance.offer_unclear")!;
     expect(o.evidence).toEqual(["Rota templates, a set-up service and a phone app", "Coaching · App · Templates"]);
     expect(o.recommendation).toMatch(/code reading of the wording/);
+    expect(o.factIds).toContain("rel.link_labels");
+    expect(result.working!.lines[3].check).toMatch(/\(code reading of the wording\)$/);
+  });
+
+  it.each(["Our products and services", "Cakes, baking courses and gift kits", "Free training with every product"])("raises no code offer finding for the ordinary line %s", async (line) => {
+    const { result } = await go(ROTA("", `<li>${line}</li>`), offer("clear", ["Rota templates and a phone app"]), "https://shiftwell.example/");
+    expect(result.findings.some((x) => x.id === "relevance.offer_unclear")).toBe(false);
   });
 
   const PLAIN = "<li>Rota templates and a phone app</li>";

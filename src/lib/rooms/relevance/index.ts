@@ -35,7 +35,9 @@ const CTA = /\b(buy|order|book|download|demo|trial|quote|subscribe|sign up|get s
 
 // Kinds of offer, and a sentence that says which one the customer gets (first-visit offer check).
 const OFFER_KINDS = [/\b(software|apps?|platform|tools?|dashboard|plugin)\b/i, /\b(services?|consulting|consultancy|done[- ]for[- ]you|managed)\b/i, /\b(products?|equipment|hardware|devices?|kits?|machines?)\b/i, /\b(training|courses?|workshops?|coaching)\b/i];
-const OFFER_STATED = /\b(?:is|are|it[’']s|we[’']re|we are)\s+(?:an?\s+|the\s+|your\s+)?(?:[\p{L}-]+\s+){0,4}(software|apps?|platform|tools?|services?|agency|consultancy|marketplace|shop|store|studio|firm)\b/iu;
+// "For ..." openings that name no customer ("For more information", "For over 20 years").
+const NOT_AUDIENCE = /^for\s+(?:more|over|a|an|the|example|instance|details|information|sale|free|our|years)\b/i;
+const OFFER_STATED =/\b(?:is|are|it[’']s|we[’']re|we are)\s+(?:an?\s+|the\s+|your\s+)?(?:[\p{L}-]+\s+){0,4}(software|apps?|platform|tools?|services?|agency|consultancy|marketplace|shop|store|studio|firm)\b/iu;
 // Site types that sell to a customer, where "who is it for" and "what do I buy" are fair questions.
 // Not "other": it is also what a site gets when the classifier times out.
 const FIRST_VISIT_TYPES = ["saas-software", "local-services", "portfolio-agency"];
@@ -396,17 +398,25 @@ export const room: Room = {
     let offerByCode = false;
     if (gate && !partial && !confirmed) {
       const head = excerpt.split("\n").slice(0, 15).map((l) => l.trim());
-      const line = head.find((l) => /^for\s+\p{L}/iu.test(l) && wordCount(l) <= 12 && !isVerbatim(l, top));
+      // The excerpt keeps a banner above the headline, so only lines after the line under it count;
+      // with no line under the headline to place it by, code does not guess.
+      const start = subline ? head.findIndex((l) => !!l && isVerbatim(l, subline)) : -1;
+      const line = start < 0 ? undefined : head.slice(start + 1).find(
+        (l) => /^for\s+\p{L}/iu.test(l) && !NOT_AUDIENCE.test(l) && wordCount(l) <= 12 && !isVerbatim(l, top) && !sharedTerms(l, top).length && !ADDRESSES_AGENTS.test(l),
+      );
       if (!audienceQuote && val("rel.is_home_page") === true && h1 && !named && line) {
         audienceQuote = line;
         audienceByCode = true;
       }
-      const mixed = head.filter((l) => wordCount(l) <= 14 && OFFER_KINDS.filter((re) => re.test(l)).length >= 2).slice(0, 2);
+      // Software beside a service or training, the mix the advice names; "products and services" is ordinary wording.
+      const mixed = head.filter((l) => wordCount(l) <= 14 && OFFER_KINDS[0].test(l) && (OFFER_KINDS[1].test(l) || OFFER_KINDS[3].test(l))).slice(0, 2);
       if (!offerQuotes.length && !OFFER_STATED.test(visible) && mixed.length) {
         offerQuotes = mixed;
         offerByCode = true;
       }
     }
+    const byModel = confirmed || (!!audienceQuote && !audienceByCode) || (offerQuotes.length > 0 && !offerByCode);
+    const fvBy = audienceByCode || offerByCode ?(byModel ? "AI and code reading with quotes" : "code reading of the wording") : "AI reading with quotes";
     const untested = (byCode: boolean) => (byCode ? "This is a code reading of the wording, not tested with visitors." : "This is an untested model judgement of the wording.");
 
     const intentFacts = ["rel.title_intent", "rel.intent_markers", "rel.intent_delivered", "rel.page_excerpt"];
@@ -454,7 +464,7 @@ export const room: Room = {
         title: "The headline and the line under it do not say who this is for",
         severity: "medium",
         confidence: "hypothesis", // the model's reading of where the customer is first named
-        factIds: ["rel.h1", "rel.subline", "rel.page_excerpt", "rel.is_home_page"],
+        factIds: ["rel.h1", "rel.subline", "rel.page_excerpt", "rel.is_home_page", "rel.link_labels"],
         target: "headline",
         // add, not change: no add/keep pair opens a conflict with the coach's headline strengths.
         action: "add",
@@ -470,7 +480,7 @@ export const room: Room = {
         title: "The opening does not make clear what a customer would actually buy",
         severity: "medium",
         confidence: "hypothesis",
-        factIds: ["rel.page_excerpt", "rel.headings", "rel.title"],
+        factIds: ["rel.page_excerpt", "rel.headings", "rel.title", "rel.link_labels"],
         target: "page_purpose",
         action: "change",
         effort: "hours",
@@ -501,7 +511,7 @@ export const room: Room = {
       [`Page delivers what its title promises (${intentBy === "llm" ? "AI judgement with quote" : "code check"})`, intent, intentFacts],
       ["Page fits what this kind of site is for (AI judgement with quote)", purpose, ["rel.page_excerpt", "rel.title"]],
       [
-        "A first-time visitor can tell who it is for and what is on offer (AI reading with quotes)",
+        `A first-time visitor can tell who it is for and what is on offer (${fvBy})`,
         firstVisitGaps === 2 ? "no" : firstVisitGaps === 1 ? "partly" : gate && confirmed ? "yes" : null,
         ["rel.h1", "rel.subline", "rel.page_excerpt"],
       ],

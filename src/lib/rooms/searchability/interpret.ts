@@ -426,7 +426,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
         title: `Only ${words} words of text for search engines to read`,
         recommendation: "Add a few short paragraphs in plain words about what you offer, where and for whom.", factIds: ids("seo.word_count") }));
     }
-    line(`At least ${THIN_WORDS} words of readable text`, 4, shell ? null : Math.min(1, words / THIN_WORDS), ids("seo.word_count"));
+    line(`At least ${THIN_WORDS} words of readable text`, 4, shell || v("seo.partial_html") === true ? null : Math.min(1, words / THIN_WORDS), ids("seo.word_count"));
   }
 
   // 13. robots.txt and AI crawlers (claude-seo seo-geo: training and search reported separately).

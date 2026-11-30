@@ -100,9 +100,11 @@ function TextSlopView({ r, facts }: { r: RoomResult; facts: Map<string, Fact> })
   const highlights = val<{ check: string; label: string; phrase: string; quote: string }[]>(facts, "tslop.highlights", []);
   const swap = r.findings.find((f) => f.id.startsWith("text-slop.swap_test"));
   const swapLine = r.working?.lines.find((l) => l.check.startsWith("Swap test"));
+  // The swap line says which test ran: the room can use the AI elsewhere and still keep code's count.
+  const aiSwap = !!swapLine?.check.includes("would fit any");
   // With the AI swap test the flagged paragraphs are the finding's quotes; without it, code's list.
   const generic = new Set<number>(
-    r.usedLlm && swap?.evidence
+    aiSwap && swap?.evidence
       ? sample.flatMap((p, i) => (swap.evidence!.some((q) => p.includes(q.slice(0, 60))) ? [i] : []))
       : val<number[]>(facts, "tslop.paragraphs_without_specifics", []),
   );
@@ -124,7 +126,7 @@ function TextSlopView({ r, facts }: { r: RoomResult; facts: Map<string, Fact> })
           <ol className="mt-2 space-y-2">
             {sample.map((p, i) => (
               <li key={i} className={`border-l-4 bg-sheet px-3 py-2 ${generic.has(i) ? "border-red" : "border-rule"}`}>
-                {generic.has(i) && <p className="text-sm font-bold">{r.usedLlm ? "Could fit any business like this one" : "Names no number, price, place or name"}</p>}
+                {generic.has(i) && <p className="text-sm font-bold">{aiSwap ? "Could fit any business like this one" : "Names no number, price, place or name"}</p>}
                 <p>
                   {markRuns(p, phrases).map((run, k) =>
                     run.mark ? (

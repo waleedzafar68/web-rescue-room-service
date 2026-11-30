@@ -491,6 +491,11 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     const { facts, result } = await run({ html: '<!doctype html><html lang="en"><body><h1>Shop</h1></body></html>', psi });
     expect(factMap(facts)["psi.audit_lcp_discovery_insight"]?.evidence).toBe("Not met: Request is discoverable in initial document");
     expect(result.findings.find((x) => x.id === "speed.hero_image")?.title).toBe("The main content takes 2.54 s to appear on Google's test phone");
+    for (const [ms, shown] of [[2501, "2.51 s"], [4040, "4.04 s"]] as const) {
+      const at = psiWith({ audits: { "largest-contentful-paint": { numericValue: ms, displayValue: "x", score: 0.5 }, "lcp-breakdown-insight": { score: 0, items: [{ snippet: '<img src="/hero.webp" alt="x">' }] } } });
+      const title = (await run({ html: '<!doctype html><html lang="en"><body><h1>Shop</h1></body></html>', psi: at })).result.findings.find((x) => x.id === "speed.hero_image")?.title;
+      expect(title).toBe(`The main content takes ${shown} to appear on Google's test phone`);
+    }
   });
 
   it("words the render-blocking fix by what was flagged", () => {

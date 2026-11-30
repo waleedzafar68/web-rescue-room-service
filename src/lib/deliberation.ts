@@ -80,6 +80,13 @@ const REASON: Record<DegradedReason, string> = {
 // Rooms whose checks are all code: a missing AI explanation there leaves nothing unchecked.
 const CODE_ROOMS = new Set<AuditRoomId>(["searchability", "speed", "shield", "access", "design-slop", "coach", "scout"]);
 const andList = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+// Shield's untested sub-check titles (its degraded detail), as short topics for the not-checked list.
+const SHIELD_GAPS: [RegExp, string][] = [
+  [/HSTS preload list/, "the HSTS preload list"],
+  [/http:\/\/ to https:\/\/ redirect/, "the http:// to https:// redirect"],
+  [/scripts were scanned for exposed keys/, "exposed keys in some script files"],
+  [/Public DNS could not be checked/, "email and certificate records in public DNS"],
+];
 
 // The plan summary's closing line on what was not checked, written by code from the run's own results.
 // Degraded rooms are one part, grouped by reason in a fixed room order, so finish order never changes the line.
@@ -92,7 +99,7 @@ export function coverageLine(findings: Finding[], results: RoomResult[]): string
     if (!reason || (reason === "llm_unavailable" && CODE_ROOMS.has(room))) continue;
     // Shield's low coverage is a few unscanned scripts, not the whole room: its own detail says what was left.
     if (room === "shield" && reason === "low_coverage") {
-      shieldGap = degraded.detail.trim().replace(/[.\s]+$/, "");
+      shieldGap = andList(SHIELD_GAPS.filter(([re]) => re.test(degraded.detail)).map(([, topic]) => topic)) || "part of the security check";
       continue;
     }
     byReason.set(reason, [...(byReason.get(reason) ?? []), TOPIC[room]]);

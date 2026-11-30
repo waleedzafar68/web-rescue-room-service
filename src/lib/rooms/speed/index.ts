@@ -276,8 +276,12 @@ function compressionDraft(F: Record<string, Fact>, confidence: Draft["confidence
   });
 }
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
-// Just over the good mark, one decimal would print the mark itself (2542 ms as "2.5 s").
-const lcpSecs = (ms: number) => (ms > LCP_MS.good && ms - LCP_MS.good < 100 ? `${(ms / 1000).toFixed(2)} s` : secs(ms));
+// Just over either mark, one decimal would print the mark itself (2542 ms as "2.5 s", 4040 ms as "4.0 s"),
+// and two decimals would too from 2501 to 2504 ms, so those read at least 10 ms over the mark.
+const lcpSecs = (ms: number) => {
+  const mark = [LCP_MS.good, LCP_MS.poor].find((m) => ms > m && ms - m < 100);
+  return mark === undefined ? secs(ms) : `${(Math.max(ms, mark + 10) / 1000).toFixed(2)} s`;
+};
 
 const HTTP_SOME_FILES = {
   title: "Some of the page's files are still served over HTTP/1.1",

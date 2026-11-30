@@ -170,9 +170,11 @@ describe("design-slop room", () => {
     expect(result.findings.find((x) => x.id === "design-slop.generic_images")).toMatchObject({ severity: "low" });
     expect(result.score).toBe(95);
     expect(result.working?.cap).toBeUndefined(); // 95 is already under the low cap of 99
-    // The title names a file the page has.
+    // Page file names stay in the evidence, never the title the model's task text carries.
     const own = (await run({ html: page("<style>p{margin:0}</style>", `<img src="/img/image7.png" alt="x">${FILLER}`) })).result;
-    expect(own.findings.find((x) => x.id === "design-slop.generic_images")?.title).toBe("Some images still have template file names such as image7.png");
+    const g = own.findings.find((x) => x.id === "design-slop.generic_images");
+    expect(g?.title).toBe("Some images still have template file names");
+    expect(g?.evidence?.[0]).toMatch(/image7\.png$/);
   });
 
   it("caps the score by the worst measured issue", async () => {

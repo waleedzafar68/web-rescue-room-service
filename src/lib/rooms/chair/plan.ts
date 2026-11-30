@@ -77,7 +77,10 @@ function eligible(f: Finding): boolean {
 const noteOf = (lead: string, text: string) => (PROCESS_WORDS.test(text) ? `${lead}.` : `${lead}: ${text}`);
 const SEEN_BY = ["", "", "Two", "Three", "Four"];
 // A merge's "Also:" part carries a measured number; a model why that drops it drops the measurement.
-const alsoLost = (why: string, also: string) => (also.match(/\d[\d,.]*\d|\d/g) ?? []).some((n) => !why.includes(n));
+// The model's why is clipped to leave room for the figure and the doubt, so the row stays within 400 characters.
+const withTail = (why: string, tail: string) => (tail ? `${clipSentence(why, Math.max(80, 399 - tail.length))} ${tail}` : why);
+// A digit after a letter is part of a name (H1), not a measurement.
+const alsoLost = (why: string, also: string) => (also.match(/(?<!\p{L})(?:\d[\d,.]*\d|\d)/gu) ?? []).some((n) => !why.includes(n));
 
 // A strength is not "working" while a plan row asks to change the same target.
 function whatsWorking({ findings, results }: ChairInput, pool: Finding[]): string[] {
@@ -239,7 +242,7 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
     target: f.target,
     title,
     // The doubt comes before the advice, so the clip never drops it.
-    why: text?.why ? [text.why, ...(alsoLost(text.why, also) ? [also.trim()] : []), ...(s.doubt ? [s.doubt] : [])].join(" ") : clipSentence([lead, ...(s.doubt ? [s.doubt] : []), ...whatToDo, ...notes].join(" "), 400),
+    why: text?.why ? withTail(text.why, [...(alsoLost(text.why, also) ? [also.trim()] : []), ...(s.doubt ? [s.doubt] : [])].join(" ")) : clipSentence([lead, ...(s.doubt ? [s.doubt] : []), ...whatToDo, ...notes].join(" "), 400),
     checkIt: text?.checkIt || CHECK_BY_FINDING[f.id] || a.check,
     severity: SEVERITIES[s.rank],
     effort: f.effort,
