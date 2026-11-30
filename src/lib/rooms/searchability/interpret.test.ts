@@ -204,6 +204,7 @@ describe("searchability round 2: share tags, sitemaps, alt text, canonicals and 
     };
     const { result } = await run(GOOD_HTML, files);
     expect(result.findings.find((f) => f.id === "searchability.sitemap_invalid")).toMatchObject({ severity: "low", confidence: "likely", title: "The first of 2 sitemaps named in robots.txt lists no pages; the others were not read" });
+    expect(result.findings.find((f) => f.id === "searchability.sitemap_invalid")!.recommendation).toMatch(/^Open the other sitemaps named in robots\.txt/);
     expect(result.working!.lines.find((l) => l.check === "XML sitemap found and lists pages")).toMatchObject({ result: "not-measured" });
   });
 
@@ -249,6 +250,11 @@ describe("searchability round 2: share tags, sitemaps, alt text, canonicals and 
     expect(line.factIds).toContain("seo.partial_html");
     const full = await collectSearchability(fakePageContext({ url: URL_, html: GOOD_HTML, files: GOOD_FILES, psi }));
     expect(factMap(full)["seo.partial_html"].value).toBe(false);
+    // A short server text is no finding on a page scripts fill in.
+    const short = (partial: boolean) =>
+      interpretSearchability({ facts: facts.map((x) => (x.id === "seo.word_count" ? { ...x, value: 40 } : x.id === "seo.partial_html" ? { ...x, value: partial } : x)), siteType: OTHER_SITE }).findings.some((f) => f.id === "searchability.thin_text");
+    expect(short(true)).toBe(false);
+    expect(short(false)).toBe(true);
   });
 });
 

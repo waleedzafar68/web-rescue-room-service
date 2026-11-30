@@ -69,7 +69,7 @@ const TOPIC: Record<AuditRoomId, string> = {
   scout: "the site type",
 };
 const REASON: Record<DegradedReason, string> = {
-  llm_unavailable: "the AI reading did not run",
+  llm_unavailable: "the AI reading did not run or could not be used",
   psi_unavailable: "Google's test did not run",
   low_coverage: "the page's HTML gave it too little to read",
   timeout: "it ran out of time",
@@ -85,12 +85,20 @@ const andList = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, 
 // Degraded rooms are one part, grouped by reason in a fixed room order, so finish order never changes the line.
 export function coverageLine(findings: Finding[], results: RoomResult[]): string {
   const byReason = new Map<DegradedReason, string[]>();
+  let shieldGap = "";
   for (const room of Object.keys(TOPIC) as AuditRoomId[]) {
-    const reason = results.find((r) => r.room === room)?.degraded?.reason;
+    const degraded = results.find((r) => r.room === room)?.degraded;
+    const reason = degraded?.reason;
     if (!reason || (reason === "llm_unavailable" && CODE_ROOMS.has(room))) continue;
+    // Shield's low coverage is a few unscanned scripts, not the whole room: its own detail says what was left.
+    if (room === "shield" && reason === "low_coverage") {
+      shieldGap = degraded.detail.trim().replace(/[.\s]+$/, "");
+      continue;
+    }
     byReason.set(reason, [...(byReason.get(reason) ?? []), TOPIC[room]]);
   }
   const parts = byReason.size ? [[...byReason].map(([reason, topics]) => `${andList(topics)} (${REASON[reason]})`).join(", ")] : [];
+  if (shieldGap) parts.push(shieldGap);
   // Only a "Not tested here:" label lists untested areas; other coverage titles give a reason after their colon.
   const cov = findings
     .filter((f) => f.target === "audit_coverage" && f.status !== "measured")

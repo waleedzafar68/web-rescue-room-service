@@ -173,7 +173,9 @@ export async function interpretDesign(facts: Fact[], llm?: LlmClient): Promise<R
         make({
           slug: "generic_images",
           kind: "issue",
-          title: generator.length ? "Some image file names come straight from an image generator" : "Some images still have template file names such as image1.png",
+          title: generator.length
+            ? "Some image file names come straight from an image generator"
+            : `Some images still have template file names such as ${String(generic[0]).split(/[?#]/)[0].split("/").pop() || "image1.png"}`,
           severity: "low",
           confidence: "likely",
           factIds: [F("generic_image_names"), F("generator_image_names")],

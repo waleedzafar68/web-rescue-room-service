@@ -421,6 +421,9 @@ describe("content checks for letters, main image and language", () => {
     expect(empty.result.degraded?.reason).toBe("low_coverage");
     expect(empty.result.notes.join(" ")).toMatch(/reads as an empty list/);
     expect(empty.result.findings.some((x) => x.id === "content.below_word_floor")).toBe(false);
+    // The few code questions that ran are not a verdict on a page that was not judged.
+    expect(empty.result.score).toBeNull();
+    expect(empty.result.scoreLabel).toMatch(/^No verdict/);
   });
 
   it("reads only list-shaped lines as an empty list, never ordinary headings", () => {

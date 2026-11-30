@@ -77,7 +77,7 @@ function buildItem(pb: Playbook | undefined, ev: Evaluated, today: string, subty
   let them: string;
   if (pb && quotes[0]) {
     const q = quotes[0];
-    them = `${nameOf(pb, q.exemplar)} (${host(q.url)}, as of ${q.verified}): "${q.text}".`;
+    them = `${nameOf(pb, q.exemplar)} (${host(q.url)}, as of ${q.verified}): "${q.text}"${/[.!?]$/.test(q.text) ? "" : "."}`;
   } else if (pb) {
     const names = ev.check.exemplar_pass.map((id) => nameOf(pb, id)).join(", ");
     them = `${ev.check.exemplar_pass.length} of the ${ev.eligible} leading ${pb.label} sites compared do this (${names}).`;

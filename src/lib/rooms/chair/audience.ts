@@ -62,7 +62,10 @@ const OVERRIDES: Partial<Record<Target, Partial<Audience>>> = {
   analytics_tag: { who: "you, the owner", what: "knowing how visitors use the site", check: "Visit the page, then open your analytics dashboard: if the visit does not show up within a few minutes, the fix failed." },
   hero_image: { check: "Run PageSpeed Insights on the mobile page: if Largest Contentful Paint is still above 2.5 seconds, the fix failed." },
   hero_media: { check: "Run PageSpeed Insights on the mobile page: if Largest Contentful Paint is still above 2.5 seconds, the fix failed." },
-  layout_shift: { what: "reading without the page jumping", check: "Run PageSpeed Insights on the mobile page: if Cumulative Layout Shift is still above 0.1, the fix failed." },
+  layout_shift: {
+    what: "the page holding still while it loads",
+    check: "Run PageSpeed Insights on the mobile page: if it still lists images without a set width and height, or Cumulative Layout Shift is above 0.1, the fix failed.",
+  },
   server_response: { check: "Run PageSpeed Insights on the mobile page: if the server response time is still above 0.8 seconds, the fix failed." },
   http_version: { check: "Open the page, press F12, reload, and show the Protocol column in the Network tab: if it still says http/1.1, the fix failed." },
   console_errors: { who: "every visitor", what: "parts of the page working as built", check: "Open the page, press F12 and look at the Console tab: if red errors remain, the fix failed." },
@@ -98,6 +101,7 @@ export const CHECK_BY_FINDING: Record<string, string> = {
   "access.wordy_button_names": "Read the first words of each show/hide button aloud: if several still open with the same words, the fix failed.",
   "access.tabs_as_links": 'Turn on your phone\'s screen reader and move to the tabs: if it says "link" and not "tab", the fix failed.',
   "access.image_link_names": "Read the description of each picture that is a link in your site editor: if it is still a sentence and does not name the page it opens, the fix failed.",
+  "coach.gov_feedback": "Scroll to the bottom of the page: if no 'Was this page useful?' question is there, the fix failed.",
 };
 
 const TABLE: Record<Target, Audience> = (() => {

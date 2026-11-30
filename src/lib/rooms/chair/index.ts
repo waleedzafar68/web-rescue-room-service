@@ -11,7 +11,7 @@ import { SEVERITIES, type ChairInput, type ChairStage, type Ruling } from "@/lib
 import { coverageLine, NOW_LIMIT } from "@/lib/deliberation";
 import { clipSentence } from "@/lib/findings";
 import { ALL_CLEAR } from "./patterns";
-import { assemble, blocksListing, codePlanFor, PROCESS_WORDS, schedule, type Bucket, type Schedule, type Scheduled } from "./plan";
+import { assemble, blocksListing, codePlanFor, PROCESS_WORDS, schedule, VERDICT_WORDS, type Bucket, type Schedule, type Scheduled } from "./plan";
 
 const OFFERED = 15; // items shown to the model; the rest keep their code bucket and wording
 const MAX_TEXT = 400;
@@ -38,7 +38,8 @@ Do not say what was or was not checked: a line about that is added after your su
 
 function rulingLine(r: Ruling): string {
   const win = r.outcome === "compromise" ? "compromise" : `side ${r.outcome} wins`;
-  return `- ${r.conflictId} (${win}): ${r.ruling}`;
+  // Name the items a ruling covers, so its advice lands on their rows and not on the nearest one.
+  return `- ${r.conflictId} (${win}) about ${r.positions.map((p) => p.findingId).join(" and ")}: ${r.ruling}`;
 }
 
 function task(sched: Schedule, input: ChairInput): string {
@@ -46,7 +47,7 @@ function task(sched: Schedule, input: ChairInput): string {
     const deps = s.deps.length ? ` | do after: ${s.deps.join(", ")}` : "";
     return `- ${s.f.id} | ${s.f.target} | ${SEVERITIES[s.rank]} | effort ${s.f.effort} | impact ${s.f.impact}${deps} | ${s.f.title} | ${s.f.recommendation}${blocksListing(s) ? " | stops this page being listed in search" : ""}${s.reading ? " | a reading, not a measurement: NEXT at the earliest" : ""}`;
   });
-  return `Site type (the classifier's guess, not a fact): ${input.siteType.type}. Verdict (computed in code; use it): ${sched.verdict}.
+  return `Site type (the classifier's guess, not a fact): ${input.siteType.type}. Verdict (computed in code; use these words): ${VERDICT_WORDS[sched.verdict]}.
 What's working: ${sched.working.join(" / ") || "nothing recorded"}.
 Critic's rulings:
 ${input.rulings.map(rulingLine).join("\n") || "- none"}

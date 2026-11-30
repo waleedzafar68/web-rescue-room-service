@@ -212,6 +212,8 @@ export const room: Room = {
 
     // 1. Self-consistency, from code overlap.
     let consistency: Answer | null = null;
+    // The overlap verdict before a missing headline caps it: only a real overlap gap backs a purpose reading.
+    let overlap: Answer | null = null;
     let allAgree = false;
     const titleShare = val("rel.title_terms_in_body") as number | null | undefined;
     if (titleShare !== undefined && titleShare !== null) {
@@ -222,6 +224,7 @@ export const room: Room = {
       const ok = signals.filter(Boolean).length;
       // One disagreeing signal out of four still reads as consistent.
       consistency = ok / signals.length >= 0.75 ? "yes" : ok / signals.length >= 0.5 ? "partly" : "no";
+      overlap = partial ? null : consistency;
       if (!h1 && consistency === "yes") consistency = "partly"; // no headline cannot be fully consistent
       allAgree = ok === signals.length;
       if (partial) consistency = null;
@@ -328,6 +331,9 @@ export const room: Room = {
         ? "The page has too little text for a fair AI reading, so purpose fit was not judged and intent fit is a code check."
         : "No AI model was available, so purpose fit was not judged and intent fit is a code check.";
     let audienceQuote = "";
+    const top = `${h1 ?? ""} ${subline ?? ""}`.trim();
+    // The top already names someone: "for groomers", or a place ("in Leeds") the prompt counts as an audience.
+    const named = /\bfor\s+\p{L}/iu.test(top) || /\b(?:in|near|across|around)\s+\p{Lu}/u.test(top);
     let offerQuotes: string[] = [];
     let confirmed = false; // the model found both who it is for (in the headline) and the offer
 
@@ -364,12 +370,10 @@ export const room: Room = {
         purposeFix = clean(r.data.purpose.fix);
         // First visit: who the page is for and what is on offer, each held to code checks on the quotes.
         const fv = r.data.firstVisit;
-        const top = `${h1 ?? ""} ${subline ?? ""}`.trim();
-        const seen = (q: string) => !!q && isVerbatim(q, visible) && !ADDRESSES_AGENTS.test(q);
+        // The prompt shows the link labels too, so a quote copied from one is on the page.
+        const seen = (q: string) => !!q && (isVerbatim(q, visible) || labels.some((l) => isVerbatim(q, l))) && !ADDRESSES_AGENTS.test(q);
         if (fv && gate) {
           const q = (fv.audience?.quote ?? "").trim();
-          // The top already names someone: "for groomers", or a place ("in Leeds") the prompt counts as an audience.
-          const named = /\bfor\s+\p{L}/iu.test(top) || /\b(?:in|near|across|around)\s+\p{Lu}/u.test(top);
           if (val("rel.is_home_page") === true && h1 && fv.audience?.where === "later" && wordCount(q) <= 12 && seen(q) && !isVerbatim(q, top) && !sharedTerms(q, top).length && !named)
             audienceQuote = q;
           const kept = (fv.offer?.quotes ?? []).slice(0, 2).map((x) => x.trim()).filter(seen);
@@ -386,6 +390,24 @@ export const room: Room = {
               : "The AI answer quoted text that is not on the page, so it was set aside.";
       } else llmDetail = r.detail;
     }
+    // Code backstops for the first visit, on lines code can read itself: a "For ..." line soon after a
+    // headline that names no one, and a short opening line that names two kinds of offer.
+    let audienceByCode = false;
+    let offerByCode = false;
+    if (gate && !partial && !confirmed) {
+      const head = excerpt.split("\n").slice(0, 15).map((l) => l.trim());
+      const line = head.find((l) => /^for\s+\p{L}/iu.test(l) && wordCount(l) <= 12 && !isVerbatim(l, top));
+      if (!audienceQuote && val("rel.is_home_page") === true && h1 && !named && line) {
+        audienceQuote = line;
+        audienceByCode = true;
+      }
+      const mixed = head.filter((l) => wordCount(l) <= 14 && OFFER_KINDS.filter((re) => re.test(l)).length >= 2).slice(0, 2);
+      if (!offerQuotes.length && !OFFER_STATED.test(visible) && mixed.length) {
+        offerQuotes = mixed;
+        offerByCode = true;
+      }
+    }
+    const untested = (byCode: boolean) => (byCode ? "This is a code reading of the wording, not tested with visitors." : "This is an untested model judgement of the wording.");
 
     const intentFacts = ["rel.title_intent", "rel.intent_markers", "rel.intent_delivered", "rel.page_excerpt"];
     if (intent === "no" || intent === "partly") {
@@ -408,7 +430,7 @@ export const room: Room = {
     const firstVisitGaps = Number(!!audienceQuote) + Number(offerQuotes.length > 0);
     // A "partly" beside a first-visit finding would be a second row for the same charge.
     if (purpose === "no" || (purpose === "partly" && !firstVisitGaps)) {
-      const backed = consistency === "no" || consistency === "partly";
+      const backed = overlap === "no" || overlap === "partly";
       const fix = purposeFix || "Say in the headline and first paragraph what the site offers and who it is for.";
       add({
         id: "relevance.purpose_mismatch",
@@ -438,7 +460,7 @@ export const room: Room = {
         action: "add",
         effort: "hours",
         impact: "high",
-        recommendation: `Your headline reads "${h1}". The first words that name your customer, "${audienceQuote}", come after the headline and the line under it. Say who it is for in the headline or the line right under it, for example "${h1} for [who it is for]". This is an untested model judgement of the wording.`,
+        recommendation: `Your headline reads "${h1}". The first words that name your customer, "${audienceQuote}", come after the headline and the line under it. Say who it is for in the headline or the line right under it, for example "${h1} for [who it is for]". ${untested(audienceByCode)}`,
         evidence: quotes(h1 ?? "", audienceQuote),
       });
     if (offerQuotes.length)
@@ -453,7 +475,7 @@ export const room: Room = {
         action: "change",
         effort: "hours",
         impact: "high",
-        recommendation: `Near the top the page says "${offerQuotes[0]}"${offerQuotes[1] ? ` and "${offerQuotes[1]}"` : ""}, which names more than one kind of offer, and no sentence there says which one a customer gets. Add one line near the top that says what they buy: software they use themselves, a service you carry out for them, or both and how they fit together. This is an untested model judgement of the wording.`,
+        recommendation: `Near the top the page says "${offerQuotes[0]}"${offerQuotes[1] ? ` and "${offerQuotes[1]}"` : ""}, which names more than one kind of offer, and no sentence there says which one a customer gets. Add one line near the top that says what they buy: software they use themselves, a service you carry out for them, or both and how they fit together. ${untested(offerByCode)}`,
         evidence: quotes(...offerQuotes),
       });
     if (purpose === "yes" && !firstVisitGaps)

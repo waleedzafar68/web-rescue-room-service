@@ -328,6 +328,8 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
     const flagged = codeGeneric.includes(i);
     // A capital after a letter (NHS, McDonald), not one that opens a sentence.
     const specifics = p.specifics.filter((x) => x.trim().length >= 2 && isVerbatim(x, sample[i]) && (!flagged || /\p{L}\p{Lu}|\d/u.test(x.trim()))).slice(0, 3);
+    // A paragraph code found specific that carries a number is not generic on the model's word alone.
+    if (p.fitsAny === "yes" && !flagged && /\d/.test(sample[i])) continue;
     if (p.fitsAny === "no" && !specifics.length) {
       if (flagged) overruled += 1;
       continue;
@@ -587,7 +589,8 @@ export async function interpret({ facts, siteType }: InterpretInput, llm?: LlmCl
   }
 
   if (!english) notes.push("Phrase, rhythm and swap-test checks are English only and were not measured on this page.");
-  const usedLlm = useLlmD || claimVerdicts.size > 0;
+  // An overruled verdict means the model answered and code's count was kept by design: not a missing answer.
+  const usedLlm = useLlmD || claimVerdicts.size > 0 || overruled > 0;
   if (llm && answer && !usedLlm) llmDetail = "The AI answer could not be matched to the page text, so code checks were used instead.";
 
   if (!enough) {

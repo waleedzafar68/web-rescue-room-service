@@ -420,7 +420,8 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
   {
     const words = num("seo.word_count");
     const shell = v("seo.app_shell") === true;
-    if (!shell && words < THIN_WORDS) {
+    // A page scripts fill in is short in its server HTML by construction: the count says nothing there.
+    if (!shell && v("seo.partial_html") !== true && words < THIN_WORDS) {
       findings.push(finding({ slug: "thin_text", severity: "low", target: "body_copy", action: "add", effort: "half-day",
         title: `Only ${words} words of text for search engines to read`,
         recommendation: "Add a few short paragraphs in plain words about what you offer, where and for whom.", factIds: ids("seo.word_count") }));
@@ -471,7 +472,7 @@ export function interpretSearchability(input: InterpretInput): RoomResult {
     } else if (firstOfMany) {
       findings.push(finding({ slug: "sitemap_invalid", severity: "low", target: "sitemap", confidence: "likely",
         title: `The first of ${named.length} sitemaps named in robots.txt lists no pages; the others were not read`,
-        recommendation: "Regenerate the sitemap as XML with one <loc> per page.", factIds: [...fIds, ...ids("robots.sitemaps")], evidence: [str("sitemap.url")], learnMoreUrl: LEARN.sitemap }));
+        recommendation: "Open the other sitemaps named in robots.txt: if they list your pages, take the empty one out of robots.txt; if none does, regenerate the sitemap.", factIds: [...fIds, ...ids("robots.sitemaps")], evidence: [str("sitemap.url")], learnMoreUrl: LEARN.sitemap }));
     } else if (format === "invalid" || (has("sitemap.url_count") && count === 0)) {
       findings.push(finding({ slug: "sitemap_invalid", severity: "medium", target: "sitemap",
         title: format === "invalid" ? "The sitemap is not a valid XML sitemap" : "The sitemap lists no pages",
@@ -700,13 +701,15 @@ Example: {"top":["searchability.description_missing","searchability.h1_missing"]
   const known = new Set(issues.map((f) => f.id));
   const top = [...new Set(r.data.top.filter((id) => known.has(id)))];
   const pageText = `${page}`;
+  // A quote that ends its own sentence needs no second full stop after the closing quote mark.
+  const endStop = (q: string) => (/[.!?]$/.test(q) ? "" : ".");
   const patch = (f: Finding): Finding => {
     const t = r.data.title_suggestion?.trim();
     const d = r.data.description_suggestion?.trim();
     if (t && f.target === "title_tag" && f.kind === "issue" && [...t].length >= 30 && [...t].length <= 60 && grounded(t, pageText) && !isVerbatim(t, String(get("seo.title") ?? "")))
-      return { ...f, recommendation: `${f.recommendation} A starting point: "${t}".` };
+      return { ...f, recommendation: `${f.recommendation} A starting point: "${t}"${endStop(t)}` };
     if (d && f.target === "meta_description" && f.kind === "issue" && [...d].length >= 120 && [...d].length <= 160 && grounded(d, pageText))
-      return { ...f, recommendation: `${f.recommendation} A starting point: "${d}".` };
+      return { ...f, recommendation: `${f.recommendation} A starting point: "${d}"${endStop(d)}` };
     return f;
   };
   const ranked = result.findings.map(patch).sort(byKindAndSeverity(top));

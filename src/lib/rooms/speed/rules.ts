@@ -274,8 +274,9 @@ export function heroImageAdvice(failedParts: string[] | null, snippet: string | 
   // Lighthouse's checklist, when present, decides the priority clause: a preload can carry the hint.
   if (failedParts ? failedParts.includes("priorityHinted") : complete && !hinted) out.push('Add fetchpriority="high" to the main image so the browser fetches it first.');
   else if (!failedParts && snippet && !complete && !hinted) out.push('Check that the main image has fetchpriority="high".');
-  // A cut snippet may have lost the file's extension, so it cannot show the format is old.
-  if (imageAudit && (!snippet || complete) && !/\.webp|\.avif|f_webp|f_auto|fm=webp|format=webp/i.test(snippet ?? "")) out.push("Serve it as WebP or AVIF at the size it is shown.");
+  // A cut snippet may have lost the file's extension, so it cannot show the format is old; an intact src still can.
+  const srcIntact = !!snippet && /\bsrc\s*=\s*"[^"…]+\.(?:jpe?g|png|gif)"/i.test(snippet);
+  if (imageAudit && (!snippet || complete || srcIntact) && !/\.webp|\.avif|f_webp|f_auto|fm=webp|format=webp/i.test(snippet ?? "")) out.push("Serve it as WebP or AVIF at the size it is shown.");
   if (out.length) return out.join(" ");
   if (!snippet && !failedParts) return 'Check that the main image is in the HTML, is not lazy-loaded and has fetchpriority="high".';
   return "The main image is already in the HTML and marked high priority, so the wait is its size or what loads before it: see the other speed items.";

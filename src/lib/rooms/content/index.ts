@@ -433,7 +433,7 @@ export const room: Room = {
         action: "change",
         effort: "hours",
         impact: "low",
-        recommendation: `About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with a letter greeting. A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. Consider moving the letter to its own page, such as About, or folding its points into the sections above. This is an untested reading of the page's flow, not a visitor test. Keep the letter's own voice; the question is only where it sits.`,
+        recommendation: `Consider moving the letter to its own page, such as About, or folding its points into the sections above. About ${Math.round(letter.at * 100)}% of the way down, after the offer has been made, the page opens again with a letter greeting. A letter here breaks the flow: a visitor who has scrolled this far meets a second beginning. This is an untested reading of the page's flow, not a visitor test. Keep the letter's own voice; the question is only where it sits.`,
         evidence: [cut(letter.text, 200)],
       });
 
@@ -473,7 +473,8 @@ export const room: Room = {
     const { raw, lines } = scoreChecklist(judged, notAsked);
     // Readings never cap the score.
     const scored = findings.filter((f) => f.id !== "content.hard_to_read" && f.id !== "content.letter_mid_page");
-    const final = raw === null ? null : finalScore(raw, scored);
+    // A page scripts fill in was not judged: a total from the few code questions would read as a verdict.
+    const final = raw === null || partial ? null : finalScore(raw, scored);
     const advisory = (check: string, ...ids: string[]): ScoreLine => ({ check, result: "advisory", points: 0, factIds: have(...ids) });
     if (final) {
       lines.push(
@@ -489,7 +490,7 @@ export const room: Room = {
       room: "content",
       score: final?.score ?? null,
       outOf: 100,
-      scoreLabel: "Helpful-content checklist score",
+      scoreLabel: partial ? "No verdict: the page's HTML is filled in after it loads" : "Helpful-content checklist score",
       working: final ? { method: CHECKLIST_METHOD, lines, ...(final.cap ? { cap: final.cap } : {}) } : null,
       findings: findings.filter((f) => f.factIds.length),
       notes,

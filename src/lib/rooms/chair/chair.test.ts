@@ -380,9 +380,16 @@ describe("chair: round-2 review fixes", () => {
     expect(a).toBe(coverageLine([access, redirect], [...rooms].reverse()));
     // Four rooms without a model still leave room for the untested areas; code-only rooms ran their checks.
     expect(a).toBe(
-      "This audit read one page, once. Not checked: the reading of your message, the reading of your text and the check for generic wording (the AI reading did not run); keyboard order, screen-reader announcements, zoom, hover and outlines.",
+      "This audit read one page, once. Not checked: the reading of your message, the reading of your text and the check for generic wording (the AI reading did not run or could not be used); keyboard order, screen-reader announcements, zoom, hover and outlines.",
     );
     expect(coverageLine([psiDown], [down("access", "psi_unavailable")])).toBe("This audit read one page, once. Not checked: accessibility in a real browser (Google's test did not run).");
+  });
+
+  it("names only the scripts Shield could not scan, not the whole security check", () => {
+    const shield: RoomResult = { ...result("shield", 80), degraded: { reason: "low_coverage", detail: "3 of 7 scripts were scanned for exposed keys; the rest were not checked." } };
+    expect(coverageLine([], [shield, down("coach", "low_coverage")])).toBe(
+      "This audit read one page, once. Not checked: the comparison with leading sites (the page's HTML gave it too little to read); 3 of 7 scripts were scanned for exposed keys; the rest were not checked.",
+    );
   });
 
   it("keeps a reading and what must follow it out of NOW, and says what waits", async () => {
@@ -421,6 +428,29 @@ describe("chair: round-2 review fixes", () => {
     const row = [...(await chair.plan(input([merged]))).next, ...(await chair.plan(input([merged]))).later][0];
     expect(row.why).toContain("Also: The meta description is 203 characters");
     expect(row.why.length).toBeLessThanOrEqual(400);
+  });
+
+  it("ends a code-built row on the advice, not on a clipped 'Why it matters' tail", async () => {
+    const f = finding({ id: "speed.image_weight", room: "speed", target: "image_weight", severity: "low", recommendation: `Serve images at the size they are shown. Why it matters: ${"lighter images save data and loading time for visitors on phones. ".repeat(5)}`.trim() });
+    const row = [...(await chair.plan(input([f]))).next, ...(await chair.plan(input([f]))).later][0];
+    expect(row.why).toMatch(/What to do: Serve images at the size they are shown\.$/);
+  });
+
+  it("keeps a merged figure the chair's own why left out, names the items a ruling covers, and gives the verdict in words", async () => {
+    const merged = finding({ id: "access.headings", room: "access", target: "headings", recommendation: "Use one main heading. Also: The page has 5 main headings (H1).", mergedFrom: ["access", "searchability"] });
+    const other = finding({ id: "shield.csp_missing", room: "shield", target: "csp_header" });
+    const llm = fakeLlm(() => ({ now: ["access.headings"], next: [], later: [], items: [{ findingId: "access.headings", why: "Improves page structure for screen-reader users.", checkIt: "Check the outline." }], summary: "" }));
+    const plan = await chair.plan(input([merged, other], [ruling("access.headings", "shield.csp_missing", "compromise")]), llm);
+    expect(plan.now[0].why).toBe("Improves page structure for screen-reader users. Also: The page has 5 main headings (H1).");
+    expect(llm.calls[0].task).toContain("- conflict.1 (compromise) about access.headings and shield.csp_missing: Use a hash");
+    expect(llm.calls[0].task).toMatch(/Verdict \(computed in code; use these words\): (needs work|a strong foundation|critical issues)\./);
+  });
+
+  it("does not list 'allowed in search' as working beside a row that keeps the page out of search", async () => {
+    const indexable = finding({ id: "searchability.indexable", room: "searchability", target: "robots_meta", kind: "strength", severity: "info", title: "Search engines are allowed to list this page" });
+    const canonical = finding({ id: "searchability.canonical_elsewhere", room: "searchability", target: "canonical", severity: "high", confidence: "confirmed" });
+    expect((await chair.plan(input([indexable, canonical]))).working).not.toContain(indexable.title);
+    expect((await chair.plan(input([indexable]))).working).toContain(indexable.title);
   });
 
   it("writes ruling notes and merge counts in owner words, and clips a long doubt", async () => {

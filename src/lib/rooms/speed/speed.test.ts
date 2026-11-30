@@ -295,7 +295,7 @@ describe("speed: the page's own request", () => {
     const ids = (x: typeof r) => x.result.findings.map((f) => f.id);
     expect(r.result.findings.find((f) => f.id === "speed.redirects")).toMatchObject({ confidence: "confirmed" });
     expect(ids(r)).not.toContain("speed.server_response");
-    expect(factMap(r.facts)["psi.audit_document_latency_insight"].evidence).toBe("Est savings of 900 ms. Avoid 1 redirect");
+    expect(factMap(r.facts)["psi.audit_document_latency_insight"].evidence).toBe("Est savings of 900 ms. Not met: Avoid 1 redirect");
     // Only the first byte failed, even with a redirect seen by the app.
     const s = await run({ url: "https://www.shop.example/", redirects: [hop], headers: br, psi: doc(parts(true, false, true)) });
     expect(ids(s)).toContain("speed.server_response");
@@ -424,6 +424,8 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     // Lighthouse's own shortening is a cut snippet too.
     expect(heroImageAdvice(null, '<img src="/a.jpg" alt="x" class="hero" …>', false)).toMatch(/^Check that the main image has fetchpriority/);
     expect(heroImageAdvice(null, '<img src="/images/hero-ph…" alt="x">', true)).not.toMatch(/WebP/);
+    // Shortened alt text does not hide an intact file name.
+    expect(heroImageAdvice(null, '<img src="/images/banner-1024x320.jpg" alt="A long descrip…" class="">', true)).toMatch(/WebP or AVIF/);
   });
 
   it("names the largest partly unused script and its size", async () => {
@@ -447,6 +449,48 @@ describe("speed: a cause or a fix only when its own fact supports it", () => {
     expect(f.evidence![0]).toBe("Largest script Google's test found partly unused: everything.min.js, 740 KB (about 610 KB unused), script tag 10 of 10 in the HTML");
     expect(`${f.title} ${f.recommendation}`).not.toMatch(/everything/);
     expect(factMap((await run({ html, psi: samplePsi() })).facts)["speed.largest_script"]).toBeUndefined();
+  });
+
+  it("names the host of a largest script the HTML does not load, and does not tell the owner to trim it", async () => {
+    const html = `<!doctype html><html lang="en"><head><script src="/js/app.js"></script></head><body><h1>Shop</h1></body></html>`;
+    const psi = psiWith({
+      audits: {
+        "unused-javascript": {
+          score: 0,
+          displayValue: "Est savings of 600 KiB",
+          items: [
+            { url: "https://video.example/player/embed-bundle.js", totalBytes: 740_000, wastedBytes: 610_000 },
+            { url: "https://tags.example/js?id=X-1", totalBytes: 300_000, wastedBytes: 100_000 },
+          ],
+        },
+      },
+    });
+    const { facts, result } = await run({ url: "https://shop.example/", html, psi });
+    expect(factMap(facts)["speed.largest_script"].evidence).toBe("embed-bundle.js from video.example, 740 KB");
+    const f = result.findings.find((x) => x.id === "speed.javascript_weight")!;
+    expect(f.recommendation).not.toMatch(/Start with the largest script/);
+    expect(f.recommendation).toMatch(/not one of the page's own script tags/);
+    const noName = psiWith({ audits: { "unused-javascript": { score: 0, displayValue: "Est savings of 100 KiB", items: [{ url: "https://tags.example/js?id=X-1", totalBytes: 300_000, wastedBytes: 100_000 }] } } });
+    expect(factMap((await run({ url: "https://shop.example/", html, psi: noName })).facts)["speed.largest_script"].evidence).toBe("tags.example/js, 300 KB");
+  });
+
+  it("marks Lighthouse's failed checklist parts as not met, and does not round a time just over the mark onto it", async () => {
+    const psi = psiWith({
+      audits: {
+        "largest-contentful-paint": { numericValue: 2542, displayValue: "2.5 s", score: 0.8 },
+        "lcp-discovery-insight": {
+          score: 0,
+          items: [
+            { part: "requestDiscoverable", label: "Request is discoverable in initial document", passed: false },
+            { part: "eagerlyLoaded", label: "lazy load not applied", passed: true },
+          ],
+        },
+        "lcp-breakdown-insight": { score: 0, items: [{ snippet: '<img src="/hero.webp" alt="x">' }] },
+      },
+    });
+    const { facts, result } = await run({ html: '<!doctype html><html lang="en"><body><h1>Shop</h1></body></html>', psi });
+    expect(factMap(facts)["psi.audit_lcp_discovery_insight"]?.evidence).toBe("Not met: Request is discoverable in initial document");
+    expect(result.findings.find((x) => x.id === "speed.hero_image")?.title).toBe("The main content takes 2.54 s to appear on Google's test phone");
   });
 
   it("words the render-blocking fix by what was flagged", () => {

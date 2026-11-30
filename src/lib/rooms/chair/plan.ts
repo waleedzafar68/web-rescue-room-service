@@ -76,10 +76,14 @@ function eligible(f: Finding): boolean {
 // Process words the owner has never met (rooms, the critic, rulings): text that uses them falls back to code wording.
 const noteOf = (lead: string, text: string) => (PROCESS_WORDS.test(text) ? `${lead}.` : `${lead}: ${text}`);
 const SEEN_BY = ["", "", "Two", "Three", "Four"];
+// A merge's "Also:" part carries a measured number; a model why that drops it drops the measurement.
+const alsoLost = (why: string, also: string) => (also.match(/\d[\d,.]*\d|\d/g) ?? []).some((n) => !why.includes(n));
 
 // A strength is not "working" while a plan row asks to change the same target.
 function whatsWorking({ findings, results }: ChairInput, pool: Finding[]): string[] {
-  const strengths = findings.filter((f) => f.kind === "strength" && !pool.some((p) => p.target === f.target));
+  // "Allowed to be listed" is not working while a row says another tag keeps the page out of search.
+  const blocked = pool.some((p) => LISTING_BLOCKERS.has(p.id));
+  const strengths = findings.filter((f) => f.kind === "strength" && !pool.some((p) => p.target === f.target) && !(blocked && f.id === "searchability.indexable"));
   const firstPerRoom = strengths.filter((f, i) => strengths.findIndex((g) => g.room === f.room) === i);
   const lines = [...firstPerRoom, ...strengths.filter((f) => !firstPerRoom.includes(f))].map((f) => f.title);
   // A high score beside an open medium-or-worse issue from the same room is not "working", and a
@@ -223,7 +227,9 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
         : `Improves ${a.what} for ${a.who}.`;
   // A merge's "Also:" figure rides at the end of the advice: clip the advice before it, never the figure.
   const cut = rec.indexOf(" Also: ");
-  const [head, also] = cut < 0 ? [rec, ""] : [rec.slice(0, cut), rec.slice(cut)];
+  const [advice, also] = cut < 0 ? [rec, ""] : [rec.slice(0, cut), rec.slice(cut)];
+  // The row's lead already says why it matters; the room's own "Why it matters" tail would be clipped mid-sentence.
+  const head = advice.split(" Why it matters: ")[0];
   const whatToDo = f.kind !== "needs-input" && title !== rec && rec ? [`What to do: ${clipSentence(head, Math.max(80, 240 - also.length))}${also}`] : [];
   const seen = f.mergedFrom?.length ?? 0;
   const notes = [...(seen > 1 ? [`${SEEN_BY[seen] ?? "Several"} separate checks found this.`] : []), ...s.notes];
@@ -233,7 +239,7 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
     target: f.target,
     title,
     // The doubt comes before the advice, so the clip never drops it.
-    why: text?.why ? [text.why, ...(s.doubt ? [s.doubt] : [])].join(" ") : clipSentence([lead, ...(s.doubt ? [s.doubt] : []), ...whatToDo, ...notes].join(" "), 400),
+    why: text?.why ? [text.why, ...(alsoLost(text.why, also) ? [also.trim()] : []), ...(s.doubt ? [s.doubt] : [])].join(" ") : clipSentence([lead, ...(s.doubt ? [s.doubt] : []), ...whatToDo, ...notes].join(" "), 400),
     checkIt: text?.checkIt || CHECK_BY_FINDING[f.id] || a.check,
     severity: SEVERITIES[s.rank],
     effort: f.effort,
@@ -242,7 +248,7 @@ export function planItem(s: Scheduled, text?: { why?: string; checkIt?: string }
   };
 }
 
-const VERDICT_WORDS: Record<ActionPlan["verdict"], string> = {
+export const VERDICT_WORDS: Record<ActionPlan["verdict"], string> = {
   "strong-foundation": "a strong foundation",
   "needs-work": "needs work",
   "critical-issues": "critical issues",

@@ -192,7 +192,9 @@ function psiFacts(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>): Fact
     const parts = (a.items ?? []).filter((r) => typeof r.part === "string" && typeof r.passed === "boolean");
     const failedParts = parts.filter((r) => !r.passed);
     if (parts.length) value.failedParts = failedParts.map((r) => r.part as string);
-    const partLabels = failedParts.map((r) => r.label).filter((l): l is string => typeof l === "string" && !!l).join("; ");
+    // Lighthouse labels a failed part by the rule ("Request is discoverable"), which reads as a pass without the prefix.
+    const labels = failedParts.map((r) => r.label).filter((l): l is string => typeof l === "string" && !!l);
+    const partLabels = labels.length ? `Not met: ${labels.join("; ")}` : "";
     // Last resort: a named field of the first row, never an arbitrary string (a column could hold a type name).
     const row = a.items?.[0] ?? {};
     const named = [row.description, row.url, row.label, row.entity, ...Object.entries(row).filter(([k]) => k.endsWith(".nodeLabel")).map(([, v]) => v)].find(
@@ -218,12 +220,15 @@ function largestScript(psi: Extract<Awaited<PageContext["psi"]>, { ok: true }>, 
   const top = rows.reduce<(typeof rows)[number] | null>((m, r) => (!m || r.totalBytes > m.totalBytes ? r : m), null);
   if (!top || top.totalBytes < 200_000) return null;
   const at = scripts.indexOf(top.url);
+  // An address with no file name ("/js?id=...") prints its host and path; a script the HTML does not load names its host.
+  const name = fileName(top.url).includes(".") ? fileName(top.url) : top.url.replace(/^https?:\/\//, "").split(/[?#]/)[0];
+  const host = /^https?:\/\/([^/?#]+)/i.exec(top.url)?.[1];
   return {
     id: "speed.largest_script",
     value: { bytes: top.totalBytes, unusedBytes: typeof top.wastedBytes === "number" ? top.wastedBytes : null, position: at >= 0 ? at + 1 : null, of: scripts.length },
     source: "derived",
     label: "The largest script among those Google's test found partly unused",
-    evidence: `${fileName(top.url)}, ${Math.round(top.totalBytes / 1000)} KB`,
+    evidence: `${name}${at < 0 && host && !name.startsWith(host) ? ` from ${host}` : ""}, ${Math.round(top.totalBytes / 1000)} KB`,
   };
 }
 
@@ -271,6 +276,8 @@ function compressionDraft(F: Record<string, Fact>, confidence: Draft["confidence
   });
 }
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+// Just over the good mark, one decimal would print the mark itself (2542 ms as "2.5 s").
+const lcpSecs = (ms: number) => (ms > LCP_MS.good && ms - LCP_MS.good < 100 ? `${(ms / 1000).toFixed(2)} s` : secs(ms));
 
 const HTTP_SOME_FILES = {
   title: "Some of the page's files are still served over HTTP/1.1",
@@ -331,12 +338,12 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       const evidence = [F["psi.lcp_element"]?.evidence].filter((e): e is string => !!e).map((e) => clip(e, 200));
       const severity: Severity = lcp > LCP_MS.poor ? "high" : "medium";
       if (kind === "image" || kind === "video")
-        add(draft(kind === "image" ? "hero_image" : "hero_media", severity, base, { title: `The main content takes ${secs(lcp)} to appear on Google's test phone`, impact: "high", evidence }));
+        add(draft(kind === "image" ? "hero_image" : "hero_media", severity, base, { title: `The main content takes ${lcpSecs(lcp)} to appear on Google's test phone`, impact: "high", evidence }));
       else {
         // A slow text element: name a cause only when a fact supports it.
         const fcp = num(F["psi.fcp_ms"]?.value);
         const early = fcp !== null && fcp <= 1800 && lcp - fcp >= 1000;
-        const over = { title: `The main content takes ${secs(lcp)} to appear on Google's test phone${early ? `, though the first content shows at ${secs(fcp)}` : ""}`, impact: "high" as const, evidence };
+        const over = { title: `The main content takes ${lcpSecs(lcp)} to appear on Google's test phone${early ? `, though the first content shows at ${secs(fcp)}` : ""}`, impact: "high" as const, evidence };
         const ids = [...base, ...(early ? ["psi.fcp_ms"] : [])];
         const top = rbFact || head > 0 ? null : topSaving(F);
         if (rbFact || head > 0)
@@ -553,7 +560,9 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       `Largest script Google's test found partly unused: ${big.evidence}${v.unusedBytes ? ` (about ${Math.round(v.unusedBytes / 1000)} KB unused)` : ""}${v.position ? `, script tag ${v.position} of ${v.of} in the HTML` : ""}`,
       ...(js.evidence ?? []),
     ].slice(0, 3);
-    js.recommendation += " Start with the largest script (named in the evidence): remove what this page does not use, or split it so the first screen loads only its own part.";
+    js.recommendation += v.position
+      ? " Start with the largest script (named in the evidence): remove what this page does not use, or split it so the first screen loads only its own part."
+      : " The largest script (named in the evidence) is not one of the page's own script tags: find which script or embed loads it before trimming anything.";
   }
 
   const findings: Finding[] = [...byTarget.values()]

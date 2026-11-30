@@ -44,7 +44,7 @@
       "shared": null, "detect": { "kind": "regex", "scope": ["page"], "pattern": "popular on|most requested|how do i|top tasks|quick links|popular pages|popular services|most popular" },
       "applies_to": "all", "exemplar_pass": ["govuk", "usagov", "canada", "servicensw"], "level": "pattern", "owner": "coach",
       "target": "navigation", "action": "add", "effort": "half-day",
-      "template": "Visitors come for a handful of tasks. Add a 'Most requested' list near the top with your 4 to 6 most common jobs, for example 'Check your bin collection day'.",
+      "template": "Visitors come for a handful of tasks. Add a 'Most requested' list near the top with your 4 to 6 most common jobs.",
       "quote_ids": []
     },
     {

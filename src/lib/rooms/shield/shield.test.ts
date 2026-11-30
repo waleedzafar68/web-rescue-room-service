@@ -266,4 +266,13 @@ describe("shield room", () => {
     const ranked2 = await room.interpret({ facts: base.facts, siteType: OTHER_SITE }, variant);
     expect(`${ranked2.findings.find((f) => f.id === "shield.nosniff_missing")!.recommendation} ${ranked2.notes.join(" ")}`).not.toMatch(/signing in/);
   });
+
+  it("keeps login talk off the cookie finding, whose own words speak only of session cookies", async () => {
+    const base = await run({ headers: { "content-type": "text/html" }, setCookies: ["sid=x; Path=/"] });
+    const cookie = base.result.findings.find((f) => f.id === "shield.cookie_flags")!;
+    expect(`${cookie.title} ${cookie.recommendation}`).not.toMatch(/log ?in/i);
+    const llm = fakeLlm(() => ({ top: [{ findingId: "shield.cookie_flags", plain: "", why: "The login cookie can be read by code running on the page." }] }));
+    const ranked = await room.interpret({ facts: base.facts, siteType: OTHER_SITE }, llm);
+    expect(`${ranked.findings.find((f) => f.id === "shield.cookie_flags")!.recommendation} ${ranked.notes.join(" ")}`).not.toMatch(/login cookie/);
+  });
 });

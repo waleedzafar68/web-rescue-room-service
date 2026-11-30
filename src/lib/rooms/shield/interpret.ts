@@ -163,7 +163,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       effort: "hours",
       impact: "medium",
       // Fix string adapted from Agentic-SEO-Skill scripts/security_headers.py, MIT.
-      recommendation: "Add header: Strict-Transport-Security: max-age=31536000; includeSubDomains",
+      recommendation: "Add the header Strict-Transport-Security: max-age=31536000; includeSubDomains to every HTTPS response.",
       factIds: ["hdr.hsts", "hdr.https"],
       evidence: ev("hdr.hsts"),
       learnMoreUrl: `${MDN}TLS#http_strict_transport_security`,
@@ -178,7 +178,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       action: "change",
       effort: "hours",
       impact: "low",
-      recommendation: "Raise max-age to at least 31536000 (one year): Strict-Transport-Security: max-age=31536000; includeSubDomains",
+      recommendation: "Raise max-age to at least 31536000 (one year): send Strict-Transport-Security: max-age=31536000; includeSubDomains on every HTTPS response.",
       factIds: ["hdr.hsts"],
       evidence: ev("hdr.hsts"),
       learnMoreUrl: `${MDN}TLS#http_strict_transport_security`,
@@ -332,7 +332,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       slug: "cookie_flags",
       kind: "issue",
       title: sessionNoSecure
-        ? "A login or session cookie is sent without the Secure flag"
+        ? "A session cookie is sent without the Secure flag"
         : cookies.code === "cookies-session-without-httponly-flag"
           ? "A session cookie can be read by page scripts (no HttpOnly)"
           : cookies.code.includes("samesite") || cookies.code.includes("anticsrf")
@@ -343,7 +343,7 @@ export async function interpretShield({ facts, siteType }: InterpretInput, llm?:
       action: "change",
       effort: "hours",
       impact: cookies.modifier <= -30 ? "high" : "medium",
-      recommendation: "Set every cookie with Secure and SameSite=Lax (or Strict), and add HttpOnly to session and login cookies.",
+      recommendation: "Set every cookie with Secure and SameSite=Lax (or Strict), and add HttpOnly to session cookies.",
       factIds: ["cookie.cookies", "hdr.hsts"],
       evidence: cookieList
         .filter((c) => !c.secure || (c.session && !c.httpOnly) || c.sameSite === null)

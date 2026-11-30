@@ -206,6 +206,10 @@ describe("relevance: quotes, link labels and one measured check", () => {
     const alone = (await run(PLUMBER, no("Joe's Plumbing fixes burst pipes"))).result.findings.find((x) => x.id === "relevance.purpose_mismatch")!;
     expect(alone).toMatchObject({ severity: "medium", confidence: "hypothesis" });
     expect(alone.recommendation).toMatch(/untested model judgement/);
+    // A missing headline alone caps the overlap at "partly"; that does not back the model's no.
+    const noH1 = (await run(PLUMBER.replace("<h1>Emergency plumbers in Leeds</h1>", ""), no("Joe's Plumbing fixes burst pipes"))).result;
+    expect(noH1.working!.lines[0].result).toBe("partial");
+    expect(noH1.findings.find((x) => x.id === "relevance.purpose_mismatch")).toMatchObject({ confidence: "hypothesis" });
     // The title disagrees with the text as well: the code backs the model.
     const kitchen = page(
       `<title>Best Running Shoes Reviews</title>`,
@@ -295,6 +299,14 @@ describe("relevance: a first visit", () => {
     expect(result.score!).toBeLessThanOrEqual(2);
   });
 
+  it("raises the audience finding from code when the model misses a 'For ...' line below a headline that names no one", async () => {
+    const body = `<p>Clients book and pay online. Reminders go out by text.</p><div><a class="btn" href="/start">Get started</a></div><p class="small">For independent dog groomers.</p>`;
+    const { result } = await go(pawbook(body), answer({ audience: { where: "nowhere", quote: "" }, offer: { verdict: "clear", quotes: ["Clients book and pay online."] } }));
+    const a = result.findings.find((x) => x.id === "relevance.audience_below_headline");
+    expect(a?.evidence).toEqual(["Fill your week without the phone calls", "For independent dog groomers."]);
+    expect(a?.recommendation).toMatch(/code reading of the wording/);
+  });
+
   it.each([
     ["the model says the headline names them", () => go(pawbook(), answer({ ...later, audience: { where: "headline", quote: "For independent dog groomers." } }))],
     ["the quote is only in the description", () => go(pawbook(), answer({ ...later, audience: { where: "later", quote: "independent dog groomers, set up in an afternoon" } }))],
@@ -309,9 +321,10 @@ describe("relevance: a first visit", () => {
     expect(result.findings.some((x) => x.id === "relevance.audience_below_headline")).toBe(false);
   });
 
-  const ROTA = (extra = "") =>
+  const MIXED = "<li>Rota templates, a set-up service and a phone app</li><li>Coaching · App · Templates</li>";
+  const ROTA = (extra = "", list = MIXED) =>
     `<!doctype html><html lang="en"><head><title>Shiftwell – Rotas for care homes</title><meta name="description" content="Rotas for care homes."></head><body><main><h1>Fill every shift a week ahead</h1><p>Fewer gaps, fewer agency bills, calmer mornings on every floor.</p>${extra}
-   <ul><li>Rota templates, a set-up service and a phone app</li><li>Coaching · App · Templates</li></ul>
+   <ul>${list}</ul>
    <h2>Why managers switch</h2><p>${"Managers see gaps a week ahead, carers swap shifts from their phones, and the month closes without a spreadsheet. ".repeat(4)}</p></main></body></html>`;
   const offer = (verdict: string, quotes: string[]) => answer({ audience: { where: "nowhere", quote: "" }, offer: { verdict, quotes } }, { verdict: "partly", quote: "Fill every shift a week ahead" });
 
@@ -324,10 +337,18 @@ describe("relevance: a first visit", () => {
     expect(result.findings.some((x) => x.id === "relevance.purpose_mismatch")).toBe(false);
   });
 
+  it("raises the offer finding from code when an opening line names two kinds of offer, whatever the model said", async () => {
+    const { result } = await go(ROTA(), offer("clear", ["Rota templates, a set-up service and a phone app"]), "https://shiftwell.example/");
+    const o = result.findings.find((x) => x.id === "relevance.offer_unclear")!;
+    expect(o.evidence).toEqual(["Rota templates, a set-up service and a phone app", "Coaching · App · Templates"]);
+    expect(o.recommendation).toMatch(/code reading of the wording/);
+  });
+
+  const PLAIN = "<li>Rota templates and a phone app</li>";
   it.each([
-    ["the model says the offer is clear", ROTA(), offer("clear", ["Rota templates, a set-up service and a phone app"])],
-    ["the quote names one kind of offer", ROTA(), offer("unclear", ["Why managers switch"])],
-    ["the quote is invented", ROTA(), offer("unclear", ["Software, services and hardware in one bundle"])],
+    ["the model says the offer is clear", ROTA("", PLAIN), offer("clear", ["Rota templates and a phone app"])],
+    ["the quote names one kind of offer", ROTA("", PLAIN), offer("unclear", ["Why managers switch"])],
+    ["the quote is invented", ROTA("", PLAIN), offer("unclear", ["Software, services and hardware in one bundle"])],
     ["a sentence says what is sold", ROTA("<p>Shiftwell is rota software with a set-up service.</p>"), offer("unclear", ["Rota templates, a set-up service and a phone app"])],
   ])("raises no offer finding when %s", async (_name, html, llm) => {
     const { result } = await go(html, llm, "https://shiftwell.example/");

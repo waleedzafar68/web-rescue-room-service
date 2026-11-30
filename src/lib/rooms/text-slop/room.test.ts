@@ -13,6 +13,13 @@ const SPECIFIC = [
   "Our hygienist Tom Barker trained at the Leeds Dental Institute and runs a quiet room for nervous patients, with appointments of up to 40 minutes.",
   "We are open from 8am on weekdays, park free on Mill Lane after 6pm, and the number 19 bus stops at the end of the road every ten minutes.",
 ];
+// Specific by name and place, with no digit.
+const NAMED = [
+  "Dr Amira Patel opened Northgate Dental on Mill Lane in Leeds, and she still sees most new patients herself on Tuesdays and Thursdays each week.",
+  "A check-up with a scale and polish is offered at Kirkstall, and children registered with an NHS dentist in Headingley are seen without charge.",
+  "Our hygienist Tom Barker trained at the Leeds Dental Institute and runs a quiet room for nervous patients, with longer appointments on request.",
+  "We open early on weekdays, parking is free on Mill Lane in the evening, and the Otley Road bus stops at the end of the road every few minutes.",
+];
 const GENERIC = [
   "We are committed to providing exceptional care in a comfortable environment where every patient feels valued and heard from the moment they arrive.",
   "our team believes that a healthy smile is the foundation of confidence, and we work hard to make every visit as pleasant and relaxing as possible.",
@@ -350,8 +357,26 @@ describe("text-slop room, LLM path", () => {
       claims: [],
     }));
     expect(finding((await run(page(paras(SPECIFIC)), { llm: specific, siteType: GOV })).result, "specific_copy")?.recommendation).toBe("Keep writing with names, places and numbers.");
-    const flagsAll = fakeLlm(() => ({ paragraphs: SPECIFIC.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "yes", quote: p.split(" ").slice(0, 5).join(" ") })), claims: [] }));
-    expect(finding((await run(page(paras(SPECIFIC)), { llm: flagsAll })).result, "swap_test")?.confidence).toBe("hypothesis");
+    const flagsAll = (ps: string[]) => fakeLlm(() => ({ paragraphs: ps.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "yes", quote: p.split(" ").slice(0, 5).join(" ") })), claims: [] }));
+    expect(finding((await run(page(paras(NAMED)), { llm: flagsAll(NAMED) })).result, "swap_test")?.confidence).toBe("hypothesis");
+  });
+
+  it("does not take the model's 'fits any' on a paragraph that carries a number", async () => {
+    const llm = fakeLlm(() => ({ paragraphs: SPECIFIC.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "yes", quote: p.split(" ").slice(0, 5).join(" ") })), claims: [] }));
+    const { result } = await run(page(paras(SPECIFIC)), { llm });
+    expect(finding(result, "swap_test")).toBeUndefined();
+    expect(result.working!.lines.find((l) => l.check.includes("(D)"))!.check).toMatch(/0 of 4 paragraphs name nothing specific/);
+  });
+
+  it("counts the model as answered when it only set aside a verdict code overruled", async () => {
+    const five = [...SPECIFIC, GENERIC[0]];
+    const llm = fakeLlm(() => ({
+      paragraphs: five.map((p, i) => ({ id: `p${i + 1}`, fitsAny: "no", quote: p.split(" ").slice(0, 6).join(" "), specifics: [p.split(" ")[0]] })),
+      claims: [],
+    }));
+    const { result } = await run(page(paras(five)), { llm });
+    expect(result.usedLlm).toBe(true);
+    expect(result.degraded).toBeUndefined();
   });
 
   it("raises a claim the model gave no verdict on when code found no source beside it", async () => {

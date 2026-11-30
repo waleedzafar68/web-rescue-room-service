@@ -652,7 +652,8 @@ export function analyse(facts: Fact[]) {
       const v = f.value as { audit: string; group: string | null; weight?: number; nodes: number };
       // An audit with no rule of its own outside the ARIA group keeps Google's own title: its group's
       // target wording would describe a different problem.
-      const own = !LH_AUDITS[v.audit] && v.group !== "a11y-aria" ? (f.label ?? v.audit) : null;
+      // Google's title is Markdown ("`<td>` elements ..."): the owner reads it without backticks or a closing full stop.
+      const own = !LH_AUDITS[v.audit] && v.group !== "a11y-aria" ? (f.label ?? v.audit).replace(/`/g, "").replace(/[.\s]+$/, "") : null;
       const rule = LH_AUDITS[v.audit] ?? {
         target: GROUP_TARGETS[v.group ?? ""] ?? "aria_usage",
         severity: "medium" as Severity,

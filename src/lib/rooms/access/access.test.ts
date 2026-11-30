@@ -438,6 +438,12 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     p.categories.accessibility!.auditRefs.push({ id: "td-has-header", weight: 7, group: "a11y-tables-lists" });
     const { result } = await run({ html: CLEAN, psi: p });
     expect(result.findings.find((f) => f.target === "aria_usage")).toMatchObject({ title: "Cells in a large table have no header", recommendation: 'Fix the elements Google\'s test lists under "Cells in a large table have no header".' });
+    // Google's Markdown title reaches the owner without backticks or a doubled full stop.
+    const md = samplePsi() as OkPsi;
+    md.audits["td-has-header"] = { id: "td-has-header", title: "`<td>` cells in a large `<table>` have no header.", description: "", score: 0, scoreDisplayMode: "binary", items: [] };
+    md.categories.accessibility!.auditRefs.push({ id: "td-has-header", weight: 7, group: "a11y-tables-lists" });
+    const mdRow = (await run({ html: CLEAN, psi: md })).result.findings.find((f) => f.target === "aria_usage");
+    expect(mdRow).toMatchObject({ title: "<td> cells in a large <table> have no header", recommendation: 'Fix the elements Google\'s test lists under "<td> cells in a large <table> have no header".' });
   });
 
   it("names a merged audit finding the same way whatever order Google's audits come in", async () => {
