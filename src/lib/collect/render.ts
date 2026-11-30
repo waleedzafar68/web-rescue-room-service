@@ -19,6 +19,11 @@ type FetchImpl = (url: string, opts: SafeFetchOptions) => Promise<SafeResponse>;
 export const RENDERER_UNAVAILABLE = "renderer unavailable";
 const RENDER_MS = 15_000; // one render, from the browser to the rendered HTML
 const QUEUE_MS = 15_000; // longest wait for a free render slot
+// Playwright calls can outlive their own timeouts on a starved host: the caller stops waiting this
+// long after RENDER_MS, and the shared browser is closed so the stuck render frees its slot.
+const GRACE_MS = 3_000;
+const TIMED_OUT = `the page did not finish within ${RENDER_MS / 1000} seconds`;
+const BUSY = "the renderer was busy with other pages";
 const SLOTS = createLimiter(2); // renders at once per process
 const MAX_REQUESTS = 150; // per render
 const REQUEST_MAX_BYTES = 5_000_000; // one script bundle; the render as a whole stops at TOTAL_BYTES_PER_RUN
@@ -171,23 +176,30 @@ export async function renderPage(input: { url: string; html: string; signal: Abo
   if (!needsRender(input.html)) return { outcome: { status: "not-needed" } };
   if (process.env.RENDER_JS === "0") return failed(RENDERER_UNAVAILABLE, 0);
   const d: RenderDeps = { fetch: safeFetch, browser: sharedBrowser, ...deps };
-  let started = false;
   let gaveUp = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const busy = new Promise<Rendered>((resolve) => {
+  let onStart: () => void = () => undefined;
+  // Settles as busy when no slot frees up in QUEUE_MS, or as timed out when a started render overruns.
+  const fallback = new Promise<Rendered>((resolve) => {
     timer = setTimeout(() => {
-      if (started) return;
       gaveUp = true;
-      resolve(failed("the renderer was busy with other pages", QUEUE_MS));
+      resolve(failed(BUSY, QUEUE_MS));
     }, QUEUE_MS);
+    onStart = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => resolve(failed(TIMED_OUT, RENDER_MS + GRACE_MS)), RENDER_MS + GRACE_MS);
+    };
   });
   const job = SLOTS.run(async () => {
-    if (gaveUp) return failed("the renderer was busy with other pages", QUEUE_MS);
-    started = true;
-    clearTimeout(timer);
+    if (gaveUp) return failed(BUSY, QUEUE_MS);
+    onStart();
     return renderNow(input, d);
   }).catch(() => failed("the browser failed", 0));
-  return Promise.race([job, busy]);
+  try {
+    return await Promise.race([job, fallback]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function renderNow(input: { url: string; html: string; signal: AbortSignal }, d: RenderDeps): Promise<Rendered> {
@@ -201,10 +213,11 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     stopped = true;
     void context?.close().catch(() => undefined);
   };
+  let browser: Browser | undefined;
   const timer = setTimeout(stop, RENDER_MS);
+  const kill = setTimeout(() => void browser?.close().catch(() => undefined), RENDER_MS + GRACE_MS);
   input.signal.addEventListener("abort", stop, { once: true });
   try {
-    let browser: Browser;
     try {
       browser = await d.browser();
     } catch (err) {
@@ -229,6 +242,7 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
       if ((err as Error)?.name !== "TimeoutError") throw err;
     });
     await settle(page, deadline);
+    if (stopped) throw new Error("stopped");
     if (withoutHash(page.url()) !== withoutHash(input.url)) return failed("the page left its own address", elapsed());
     const html = await page.evaluate((max) => {
       const h = document.documentElement.outerHTML;
@@ -244,13 +258,14 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     return { outcome: { status: "rendered", ms: elapsed() }, html };
   } catch (err) {
     if (input.signal.aborted) return failed("the audit was cancelled", elapsed());
-    if (stopped) return failed(`the page did not finish within ${RENDER_MS / 1000} seconds`, elapsed());
+    if (stopped) return failed(TIMED_OUT, elapsed());
     console.error(`[render] ${firstLine(err)}`);
     return failed("the browser could not load the page", elapsed());
   } finally {
     clearTimeout(timer);
     input.signal.removeEventListener("abort", stop);
     await context?.close().catch(() => undefined);
+    clearTimeout(kill);
   }
 }
 

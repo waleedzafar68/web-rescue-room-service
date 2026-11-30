@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Browser } from "playwright";
 import type { SafeResponse } from "../contracts";
 import { createSafeFetch, isBlockedAddress, type SafeFetchOptions } from "../safeFetch";
 import { blockWebSocket, createRouteHandler, needsRender, renderedWording, renderPage, RENDERER_UNAVAILABLE } from "./render";
@@ -142,6 +143,19 @@ describe("renderPage", () => {
     error.mockRestore();
     expect(r.outcome).toMatchObject({ status: "failed", reason: RENDERER_UNAVAILABLE });
     expect(r.html).toBeUndefined();
+  });
+
+  it("stops waiting for a render that overruns, and closes a stuck browser so its slot frees", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("RENDER_JS", "1");
+    let fail!: (e: Error) => void;
+    const close = vi.fn(async () => fail(new Error("Browser closed")));
+    const browser = async () => ({ newContext: () => new Promise((_, reject) => (fail = reject)), close }) as unknown as Browser;
+    const pending = renderPage(input(SHELL), { browser });
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect((await pending).outcome).toEqual({ status: "failed", reason: "the page did not finish within 15 seconds", ms: 18_000 });
+    expect(close).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });
 
