@@ -163,3 +163,6 @@ Not yet verified:
 ## Licence and credits
 
 See `THIRD_PARTY_NOTICES.md` for the open-source work this project borrows from.
+
+- AgriciDaniel/claude-seo, https://github.com/AgriciDaniel/claude-seo, MIT License: source of Searchability check rules (schema placeholders, retired schema types, required schema properties, canonical and sitemap probes, meta refresh, charset, duplicate head tags, the 2 MB HTML limit, dead Google Business links, local phone and postcode checks).
+- zubair-trabzada/geo-seo-claude, https://github.com/zubair-trabzada/geo-seo-claude, MIT License: source of Searchability check rules (generic titles, the wider AI crawler list, Cloudflare's managed robots.txt section, sameAs profile links, the llms.txt format check).
