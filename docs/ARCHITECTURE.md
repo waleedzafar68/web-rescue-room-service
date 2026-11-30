@@ -188,16 +188,6 @@ New facts and findings from the gap round, by room. Each finding is code-determi
 | Relevance | `rel.subline` (the first text blocks under the headline, of any element, up to the first link or button), `rel.is_home_page`, `rel.reads_english`, `rel.main_image_in_html`, `rel.empty_state` | `relevance.audience_below_headline` (hypothesis), `relevance.offer_unclear` (model readings), and a fourth score line for them; not asked on the site type `other`, which is also the classifier-timeout fallback. An off-shape `firstVisit` part is dropped, never the purpose and intent verdicts |
 | Text slop | `tslop.pages_same_text` (addresses with the same final address, or the same title, headings, link texts and body) | none |
 
-### Ids added after round 2
-
-| Room | New facts | New findings |
-|---|---|---|
-| Access | `a11y.image_link_sentence_count`, `a11y.image_link_sentences`, `a11y.same_text_link_count`, `a11y.same_text_links` | `access.link_text_two_places` (advisory: one link label of two words or more leads to more than one address; silent when Google's own check of this failed); `access.image_link_names` becomes an issue |
-| Relevance | `rel.h1_in_dialog_only`, `rel.link_labels` | none |
-| Coach | `coach.reads_english`, `coach.partial_html`, `coach.quoted_share` | none |
-| Content | none | none; `content.letter_mid_page` becomes an issue (low, hypothesis, outside the score) |
-| Searchability | `seo.partial_html`, `seo.images_described` | none; `searchability.child_canonical_home` is folded into `canonical_elsewhere` when both would fire |
-
 Contract change: `TARGETS` in `src/lib/contracts.ts` gained one additive id, `http_version` ("The HTTP version the server speaks"), placed after `compression`. The competition copy needs the same line.
 
 ### Ids added after round 2
@@ -205,6 +195,11 @@ Contract change: `TARGETS` in `src/lib/contracts.ts` gained one additive id, `ht
 | Room | New facts | New findings |
 |---|---|---|
 | Speed | `speed.largest_script` (the largest script Google's test found partly unused, 200 KB or more: its size, unused bytes and script-tag position; the file name stays in evidence) | none. A slow text element with nothing blocking the first paint is filed under the target of Google's largest time saving (often `speed.javascript_weight`), not `speed.render_blocking` |
+| Access | `a11y.image_link_sentence_count`, `a11y.image_link_sentences`, `a11y.same_text_link_count`, `a11y.same_text_links` | `access.link_text_two_places` (advisory: one link label of two words or more leads to more than one address; silent when Google's own check of this failed); `access.image_link_names` becomes an issue |
+| Relevance | `rel.h1_in_dialog_only`, `rel.link_labels` | none |
+| Coach | `coach.reads_english`, `coach.partial_html`, `coach.quoted_share` | none |
+| Searchability | `seo.partial_html`, `seo.images_described` | none; `searchability.child_canonical_home` is folded into `canonical_elsewhere` when both would fire |
+| Content | none | none; `content.letter_mid_page` becomes an issue (low, hypothesis, outside the score) |
 | Text slop, Design slop, Shield | none | none |
 
 ## Results and scores
