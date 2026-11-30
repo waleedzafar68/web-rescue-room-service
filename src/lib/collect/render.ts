@@ -5,10 +5,12 @@
 // public addresses only, DNS checked, ports 80 and 443) or aborted. GET and HEAD only; images,
 // media, fonts, websockets, service workers, downloads, popups and every document but the page
 // itself are refused. Time, requests, bytes and concurrency are capped. Never throws.
+// Once the page settled, axe-core checks it for accessibility in the same browser.
 
 import { load, type CheerioAPI } from "cheerio";
 import type { Browser, BrowserContext, Page, Route, WebSocketRoute } from "playwright";
-import type { Fact, RenderOutcome, SafeResponse } from "../contracts";
+import { z } from "zod";
+import type { AxeSummary, AxeViolation, Fact, RenderOutcome, SafeResponse } from "../contracts";
 import { createLimiter } from "../limit";
 import { safeFetch, USER_AGENT, type SafeFetchOptions } from "../safeFetch";
 import { TOTAL_BYTES_PER_RUN } from "./fetcher";
@@ -33,6 +35,15 @@ const MAX_HTML_CHARS = 3_000_000; // the page fetch's own cap
 const STEADY_MS = 750; // body text unchanged this long counts as finished
 const THIN_WORDS = 50; // fewer words than this is not yet a page to judge (seo.app_shell's threshold)
 const SKIPPED_TYPES = new Set(["image", "media", "font"]); // not needed to read text
+const SCROLL_MS = 2_000; // down the page and back once settled, so sections shown on scroll are there
+const SCROLL_STEPS = 6;
+const SCROLL_PAUSE_MS = 250;
+const AXE_MIN_MS = 1_000; // less time than this left before the deadline: axe is skipped
+const AXE_TAGS = ["wcag2a", "wcag2aa", "best-practice"];
+const AXE_MAX_CHARS = 200_000; // the compact result as JSON; the page shares axe's window, so this is checked again here
+const AXE_MAX_RULES = 200;
+const AXE_SNIPPETS = 3;
+const AXE_SNIPPET_CHARS = 200;
 // The body handed to Chromium is already decoded and whole.
 const DROPPED_HEADERS = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"]);
 
@@ -237,6 +248,8 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
       permissions: [],
       userAgent: USER_AGENT,
       viewport: { width: 1280, height: 800 },
+      // Animation libraries that honour it show content at once instead of fading it in.
+      reducedMotion: "reduce",
     });
     if (stopped) throw new Error("stopped");
     await context.route("**/*", createRouteHandler({ ...input, fetch: d.fetch, deadline }));
@@ -244,11 +257,13 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     const page = await context.newPage();
     context.on("page", (popup) => void popup.close().catch(() => undefined));
     page.on("dialog", (dialog) => void dialog.dismiss().catch(() => undefined));
+    const navStart = Date.now();
     // A load event that never comes is not fatal: read whatever the page shows by then.
     await page.goto(input.url, { waitUntil: "load", timeout: Math.max(1, deadline - Date.now()) }).catch((err) => {
       if ((err as Error)?.name !== "TimeoutError") throw err;
     });
-    await settle(page, deadline);
+    const contentVisibleMs = await settle(page, deadline, navStart);
+    await scrollThrough(page, Math.min(SCROLL_MS, deadline - 1_000 - Date.now()));
     if (stopped) throw new Error("stopped");
     // A script may change the path or query (history.pushState); a new origin or scheme means it left.
     if (originOf(page.url()) !== originOf(input.url)) return failed("the page left its own address", elapsed());
@@ -263,7 +278,10 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
       if (err instanceof PageTooComplexError) return failed("the page's markup grew too large to read after its scripts ran", elapsed());
       throw err;
     }
-    return { outcome: { status: "rendered", ms: elapsed() }, html };
+    const ms = elapsed();
+    // Never past the deadline, when the context closes: the HTML is already read, so the render stands either way.
+    const axe = await runAxe(page, deadline - 500 - Date.now());
+    return { outcome: { status: "rendered", ms, ...(contentVisibleMs !== undefined ? { contentVisibleMs } : {}), axe }, html };
   } catch (err) {
     if (input.signal.aborted) return failed("the audit was cancelled", elapsed());
     if (stopped) return failed(TIMED_OUT, elapsed());
@@ -280,7 +298,8 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
 // After load: until the network is idle or the body text stops growing, whichever comes first,
 // once the page shows real text. A loading screen (a name or a spinner for a few seconds before
 // the content) keeps it waiting, up to a second before the deadline, which is kept to read the page.
-async function settle(page: Page, deadline: number): Promise<void> {
+// Returns the time from navStart until the page first showed real text, when it did.
+async function settle(page: Page, deadline: number, navStart: number): Promise<number | undefined> {
   const until = deadline - 1_000;
   let idle = false;
   void page.waitForLoadState("networkidle", { timeout: Math.max(1, until - Date.now()) }).then(
@@ -289,11 +308,123 @@ async function settle(page: Page, deadline: number): Promise<void> {
   );
   let last = -1;
   let since = Date.now();
+  let visible: number | undefined;
   while (Date.now() < until) {
     const words = await page.evaluate(() => (document.body?.innerText ?? "").split(/\s+/).filter(Boolean).length).catch(() => -1);
+    if (words >= THIN_WORDS) visible ??= Date.now() - navStart;
     if (words !== last) [last, since] = [words, Date.now()];
     const unchanged = Date.now() - since;
-    if (words >= THIN_WORDS && (unchanged >= STEADY_MS || (idle && unchanged > 0))) return;
+    if (words >= THIN_WORDS && (unchanged >= STEADY_MS || (idle && unchanged > 0))) return visible;
     await new Promise((r) => setTimeout(r, 250));
   }
+  return visible;
+}
+
+// Settles with p, or with null after ms or when p fails.
+async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), Math.max(0, ms))))]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Down to the bottom in steps and back to the top, so content revealed on scroll is in the page.
+// One call in the page, cut off after ms whatever the page does to its own timers.
+async function scrollThrough(page: Page, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await within(
+    page.evaluate(
+      async ({ steps, pause }) => {
+        const wait = () => new Promise((r) => setTimeout(r, pause));
+        for (let i = 1; i <= steps; i++) {
+          window.scrollTo(0, (document.documentElement.scrollHeight * i) / steps);
+          await wait();
+        }
+        window.scrollTo(0, 0);
+        await wait();
+      },
+      { steps: SCROLL_STEPS, pause: SCROLL_PAUSE_MS },
+    ),
+    ms,
+  );
+}
+
+// The server's own copy of axe-core: its source to inject, and its rule summaries by id.
+let axeLib: Promise<{ source: string; help: ReadonlyMap<string, string> }> | null = null;
+const axeLibrary = () =>
+  (axeLib ??= import("axe-core").then(({ default: axe }) => ({ source: axe.source, help: new Map(axe.getRules().map((r) => [r.ruleId, r.help])) })));
+
+// axe-core in the page, WCAG 2 A and AA plus best practice. Null when it fails, overruns ms or
+// returns anything but the compact shape.
+async function runAxe(page: Page, ms: number): Promise<AxeSummary | null> {
+  if (ms < AXE_MIN_MS) return null;
+  const started = Date.now();
+  try {
+    const lib = await axeLibrary();
+    const raw = await within(
+      (async () => {
+        await page.addScriptTag({ content: lib.source });
+        return page.evaluate(
+          async ({ tags, snippets, chars, max }) => {
+            type Rule = { id: string; impact?: string | null; nodes: { html: string }[] };
+            const axe = (window as unknown as { axe: { run: (c: Document, o: object) => Promise<{ violations: Rule[]; passes: Rule[]; incomplete: Rule[] }> } }).axe;
+            const r = await axe.run(document, { runOnly: { type: "tag", values: tags }, resultTypes: ["violations"], selectors: false, iframes: false, preload: false });
+            const s = JSON.stringify({
+              violations: r.violations.map((v) => ({ id: v.id, impact: v.impact ?? null, nodes: v.nodes.length, snippets: v.nodes.slice(0, snippets).map((n) => String(n.html).slice(0, chars)) })),
+              passes: r.passes.map((p) => p.id),
+              incomplete: r.incomplete.map((p) => p.id),
+            });
+            return s.length <= max ? s : null;
+          },
+          { tags: AXE_TAGS, snippets: AXE_SNIPPETS, chars: AXE_SNIPPET_CHARS, max: AXE_MAX_CHARS },
+        );
+      })(),
+      ms - (Date.now() - started),
+    );
+    if (raw === null) console.warn("[render] axe-core failed or did not finish in time");
+    return parseAxe(raw, lib.help);
+  } catch (err) {
+    console.warn(`[render] axe-core did not run: ${firstLine(err)}`);
+    return null;
+  }
+}
+
+const RULE_ID = z.string().regex(/^[a-z0-9-]{1,80}$/);
+const AXE_SHAPE = z.object({
+  violations: z
+    .array(
+      z.object({
+        id: RULE_ID,
+        impact: z.enum(["minor", "moderate", "serious", "critical"]).nullable(),
+        nodes: z.number().int().min(1).max(1_000_000),
+        snippets: z.array(z.string().max(AXE_SNIPPET_CHARS)).max(AXE_SNIPPETS),
+      }),
+    )
+    .max(AXE_MAX_RULES),
+  passes: z.array(RULE_ID).max(AXE_MAX_RULES),
+  incomplete: z.array(RULE_ID).max(AXE_MAX_RULES),
+});
+
+// axe-core's answer as untrusted page data: the JSON text, capped, in the compact shape, with rule
+// ids the server's copy of axe-core knows (help maps each to its summary). Null otherwise; never throws.
+export function parseAxe(raw: unknown, help: ReadonlyMap<string, string>): AxeSummary | null {
+  if (typeof raw !== "string" || raw.length > AXE_MAX_CHARS) return null;
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const r = AXE_SHAPE.safeParse(json);
+  if (!r.success) return null;
+  const violations: AxeViolation[] = [];
+  for (const v of r.data.violations) if (help.has(v.id) && !violations.some((x) => x.id === v.id)) violations.push({ ...v, help: help.get(v.id)! });
+  // A rule with one failing element is a violation, whatever its other elements did.
+  const failed = new Set(violations.map((v) => v.id));
+  const ids = (list: string[]) => [...new Set(list)].filter((id) => help.has(id) && !failed.has(id));
+  return { violations, passes: ids(r.data.passes), incomplete: ids(r.data.incomplete) };
 }

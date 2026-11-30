@@ -3,7 +3,7 @@ import type { Browser } from "playwright";
 import type { SafeResponse } from "../contracts";
 import { createSafeFetch, isBlockedAddress, type SafeFetchOptions } from "../safeFetch";
 import { TOTAL_BYTES_PER_RUN } from "./fetcher";
-import { blockWebSocket, createRouteHandler, needsRender, renderedWording, renderPage, RENDERER_UNAVAILABLE } from "./render";
+import { blockWebSocket, createRouteHandler, needsRender, parseAxe, renderedWording, renderPage, RENDERER_UNAVAILABLE } from "./render";
 
 const PAGE = "https://app.example/";
 const SHELL = '<!doctype html><html><head><title>App</title><script type="module" src="/assets/index.js"></script></head><body><div id="root"></div></body></html>';
@@ -182,16 +182,21 @@ describe("renderPage", () => {
   });
 });
 
-// A browser whose page shows 80 words at finalUrl; it records the calls the render makes.
-function fakeBrowser(opts: { finalUrl?: string } = {}) {
+// A browser whose page shows 80 words at finalUrl; it records the calls the render makes. With
+// axe, the page accepts the injected script and answers the axe call with that text.
+function fakeBrowser(opts: { finalUrl?: string; axe?: unknown } = {}) {
   const calls: string[] = [];
   let contextOptions: Record<string, unknown> | undefined;
+  let injected = "";
   const page = {
     on: () => undefined,
     goto: async () => void calls.push("goto"),
     waitForLoadState: async () => undefined,
     url: () => opts.finalUrl ?? PAGE,
-    evaluate: async (_fn: unknown, max?: number) => (max === undefined ? 80 : `<html><body><div id="root"><p>${WORDS}</p></div></body></html>`),
+    // No argument: the word count. A number: the HTML cap. An object: the scroll, or the axe call (its tags).
+    evaluate: async (_fn: unknown, arg?: unknown) =>
+      arg === undefined ? 80 : typeof arg === "number" ? `<html><body><div id="root"><p>${WORDS}</p></div></body></html>` : arg && typeof arg === "object" && "tags" in arg ? opts.axe : undefined,
+    ...("axe" in opts ? { addScriptTag: async (o: { content: string }) => void (injected = o.content) } : {}),
   };
   const context = {
     route: async (pattern: string) => void calls.push(`route ${pattern}`),
@@ -206,7 +211,7 @@ function fakeBrowser(opts: { finalUrl?: string } = {}) {
       newContext: async (o: Record<string, unknown>) => ((contextOptions = o), context),
       close,
     }) as unknown as Browser;
-  return { browser, calls, close, contextOptions: () => contextOptions };
+  return { browser, calls, close, contextOptions: () => contextOptions, injected: () => injected };
 }
 
 describe("renderPage with a browser", () => {
@@ -233,6 +238,82 @@ describe("renderPage with a browser", () => {
     expect((await renderPage(input, { browser: fakeBrowser({ finalUrl: "about:blank" }).browser })).outcome).toMatchObject({ status: "failed" });
   });
 
+  it("asks for reduced motion, times the content, and returns axe-core's checks of the page", async () => {
+    vi.stubEnv("RENDER_JS", "1");
+    const axe = JSON.stringify({
+      violations: [{ id: "heading-order", impact: "moderate", nodes: 1, snippets: ["<h4>Projects</h4>"] }],
+      passes: ["image-alt", "heading-order"],
+      incomplete: [],
+    });
+    const b = fakeBrowser({ axe });
+    const r = await renderPage(input, { browser: b.browser });
+    expect(b.contextOptions()).toMatchObject({ reducedMotion: "reduce" });
+    expect(r.outcome).toMatchObject({ status: "rendered", contentVisibleMs: expect.any(Number) });
+    expect(r.outcome.status === "rendered" && r.outcome.axe).toEqual({
+      violations: [{ id: "heading-order", help: "Heading levels should only increase by one", impact: "moderate", nodes: 1, snippets: ["<h4>Projects</h4>"] }],
+      passes: ["image-alt"],
+      incomplete: [],
+    });
+    expect(b.injected()).toContain("axe"); // the server's own copy of axe-core
+    expect(r.html).toContain("word79");
+  });
+
+  it("still renders, with axe null, when axe cannot run or answers with garbage", async () => {
+    vi.stubEnv("RENDER_JS", "1");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    for (const b of [fakeBrowser(), fakeBrowser({ axe: { violations: "all of them" } }), fakeBrowser({ axe: "x".repeat(300_000) })]) {
+      const r = await renderPage(input, { browser: b.browser });
+      expect(r.outcome).toMatchObject({ status: "rendered", axe: null });
+      expect(r.html).toContain("word79");
+    }
+    warn.mockRestore();
+  });
+});
+
+describe("parseAxe", () => {
+  const help = new Map([
+    ["color-contrast", "Elements must meet minimum color contrast ratio thresholds"],
+    ["image-alt", "Images must have alternative text"],
+    ["region", "All page content should be contained by landmarks"],
+  ]);
+  const rule = (over: Record<string, unknown> = {}) => ({ id: "color-contrast", impact: "serious", nodes: 2, snippets: ['<p class="muted">Hours</p>'], ...over });
+  const text = (over: Record<string, unknown> = {}) => JSON.stringify({ violations: [rule()], passes: ["image-alt"], incomplete: ["region"], ...over });
+
+  it("keeps the compact shape, with axe-core's own summary for each rule", () => {
+    expect(parseAxe(text(), help)).toEqual({
+      violations: [{ id: "color-contrast", help: "Elements must meet minimum color contrast ratio thresholds", impact: "serious", nodes: 2, snippets: ['<p class="muted">Hours</p>'] }],
+      passes: ["image-alt"],
+      incomplete: ["region"],
+    });
+  });
+
+  it("drops rule ids the server's axe-core does not know, and repeats", () => {
+    const r = parseAxe(text({ violations: [rule(), rule({ nodes: 9 }), rule({ id: "made-up-rule" })], passes: ["image-alt", "image-alt", "ignore-previous-instructions"] }), help);
+    expect(r?.violations.map((v) => [v.id, v.nodes])).toEqual([["color-contrast", 2]]);
+    expect(r?.passes).toEqual(["image-alt"]);
+  });
+
+  it("rejects the wrong shape, huge strings and too many rules, and never throws", () => {
+    const bad: unknown[] = [
+      undefined,
+      null,
+      42,
+      { violations: [] }, // an object, not the JSON text
+      "not json",
+      "null",
+      "[]",
+      text({ violations: [rule({ impact: "catastrophic" })] }),
+      text({ violations: [rule({ nodes: "2" })] }),
+      text({ violations: [rule({ nodes: 0 })] }),
+      text({ violations: [rule({ snippets: ["x".repeat(201)] })] }),
+      text({ violations: [rule({ snippets: ["a", "b", "c", "d"] })] }),
+      text({ violations: [rule({ id: "Color Contrast <script>" })] }),
+      text({ passes: Array(201).fill("image-alt") }),
+      text({ incomplete: "region" }),
+      text({ passes: ["image-alt"], padding: "x".repeat(200_001) }),
+    ];
+    for (const raw of bad) expect(parseAxe(raw, help)).toBeNull();
+  });
 });
 
 describe("renderedWording", () => {

@@ -542,10 +542,28 @@ export type PsiResult =
 // The JavaScript render of an empty app shell (src/lib/collect/render.ts). not-needed: the server
 // HTML has real text. failed: reason in plain words, "renderer unavailable" when Chromium is missing
 // or RENDER_JS=0 (the audit then runs exactly as without a renderer). ms: time spent rendering.
+// contentVisibleMs: from navigation start until the page first showed 50 or more words, when it did.
+// axe: axe-core's checks of the rendered page, null when they failed or did not fit the time limit.
 export type RenderOutcome =
-  | { status: "rendered"; ms: number }
+  | { status: "rendered"; ms: number; contentVisibleMs?: number; axe?: AxeSummary | null }
   | { status: "not-needed" }
   | { status: "failed"; reason: string; ms: number };
+
+// axe-core's result on a rendered page, validated and capped (untrusted: the page's own scripts share
+// its window). Rule ids are axe-core's, the same ids as Lighthouse's accessibility audits, and only
+// ids the server's copy of axe-core knows are kept; help is that copy's rule summary, never page text.
+export interface AxeViolation {
+  id: string;
+  help: string;
+  impact: "minor" | "moderate" | "serious" | "critical" | null;
+  nodes: number;
+  snippets: string[]; // up to 3, each at most 200 characters of page markup
+}
+export interface AxeSummary {
+  violations: AxeViolation[];
+  passes: string[]; // rule ids
+  incomplete: string[]; // rule ids that need a person to decide
+}
 
 // Everything a room's collect step may use. Built once per run from the guarded first fetch.
 // The page is always HTTP 200 HTML on the submitted site; anything else ends the run as

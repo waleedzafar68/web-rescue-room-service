@@ -1,7 +1,8 @@
 // Speed (PLAN step 3): Google's Lighthouse performance and best-practices results from the one
 // PSI call, plus a few cause checks on the server HTML that stand alone when PSI fails. The
 // score is Google's, unmodified. The app's own server-side timing is never used as a speed
-// measure: it is not what a visitor on a phone experiences.
+// measure: it is not what a visitor on a phone experiences. The one exception is how long an empty
+// app shell took to show its text in the renderer, an unscored issue labelled as measured that way.
 
 import { load } from "cheerio";
 import { z } from "zod";
@@ -30,6 +31,7 @@ import { ADVICE, AUDIT_RULES, CLS, DOM_ELEMENTS, LCP_MS, METRICS, SPEED_SYSTEM, 
 const SCRIPT_SIZE_AUDITS = new Set(["unused-javascript", "legacy-javascript", "legacy-javascript-insight", "duplicated-javascript", "duplicated-javascript-insight", "unminified-javascript"]);
 const SKIP_MODES = new Set(["notApplicable", "manual", "informative", "error", "unknown"]);
 const LABEL = "Google Lighthouse performance score (lab data, mobile)";
+const CONTENT_WAIT_MS = 3_000; // an empty app shell's text taking longer than this to show is an issue
 
 const snake = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 3)}...` : s);
@@ -337,6 +339,10 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   };
   const notes: string[] = [];
   const rendered = F["speed.image_count"]?.source === "rendered"; // an empty app shell, read after its JavaScript ran
+  // The audit's own browser waited this long for an empty app shell's text (visitors waiting;
+  // searchability's client_rendered is the crawler side).
+  const visibleMs = num(F["speed.content_visible_ms"]?.value);
+  const slowContent = visibleMs !== null && visibleMs > CONTENT_WAIT_MS;
 
   const rbFact = F["psi.audit_render_blocking_insight"] ?? F["psi.audit_render_blocking_resources"];
   const urlsOf = (f: Fact | undefined) => (f?.value as { urls?: string[] } | undefined)?.urls;
@@ -458,6 +464,8 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       "Interaction speed for real visitors (INP) needs field data; Total Blocking Time is the lab stand-in.",
     );
     if (Array.isArray(F["psi.run_warnings"]?.value)) notes.push("Google's test run reported warnings, so treat these numbers with care.");
+    if (F["speed.app_shell"]?.value === true && (num(F["psi.lcp_ms"]?.value) === null || num(F["psi.performance_score"]?.value) === null))
+      notes.push("Google's speed test ended while the page was still showing its loading screen, so its timings could not be measured.");
   } else {
     // Google's test did not run: say so, and report the causes visible in the server HTML.
     byTarget.set("audit_coverage", {
@@ -538,7 +546,11 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   const cssBlocks = !!rbFact && !(rbUrls?.length && rbUrls.every((u) => /\.m?js(?:$|[?#])/i.test(u)));
   if (inline >= 1024 && inline <= 50_000 && !cssBlocks)
     add(draft("inline_css", "info", ["speed.inline_css_bytes"], { kind: "strength", action: "keep", confidence: "likely" }));
-  notes.push("The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.");
+  notes.push(
+    slowContent
+      ? "Apart from the wait for this page's text, measured in the audit's own browser and labelled so, the audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees."
+      : "The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.",
+  );
 
   // Post-pass: each fix and evidence line rests on its own fact.
   const shift = byTarget.get("layout_shift");
@@ -579,8 +591,33 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       : " The largest script (named in the evidence) is not one of the page's own script tags: find which script or embed loads it before trimming anything.";
   }
 
+  // Like every other finding here, the wait leaves Google's score alone.
+  const wait: Finding[] =
+    slowContent && visibleMs !== null
+      ? [
+          {
+            id: "speed.content_wait",
+            room: "speed",
+            kind: "issue",
+            title: `Visitors wait about ${Math.round(visibleMs / 1000)} s for the content to appear`,
+            severity: "medium",
+            status: "measured",
+            confidence: "likely",
+            factIds: ["speed.content_visible_ms"],
+            target: "javascript_weight",
+            action: "change",
+            effort: "half-day",
+            impact: "medium",
+            recommendation:
+              "This was measured by this audit's own browser on a server connection, with images and fonts not loaded, so on a phone it may take longer. Let the page's text show as soon as the page opens: shorten or remove any loading screen or intro animation, and load the scripts that draw the first screen before anything else.",
+            evidence: [`This audit's browser first showed the page's text ${secs(visibleMs)} after it started loading the page`],
+          },
+        ]
+      : [];
+
   const findings: Finding[] = [...byTarget.values()]
-    .map(({ evidence, ...d }) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `speed.${d.target}`, room: "speed" as const }))
+    .map(({ evidence, ...d }): Finding => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `speed.${d.target}`, room: "speed" as const }))
+    .concat(wait)
     .sort(byKindAndSeverity());
 
   const score = psiOk ? num(F["psi.performance_score"]?.value) : null;
@@ -648,7 +685,20 @@ export const room: Room = {
   id: "speed",
 
   async collect(ctx) {
-    const facts = htmlFacts(await (ctx.rendered ?? ctx)); // Google's lab test runs meanwhile
+    const seen = await (ctx.rendered ?? ctx); // Google's lab test runs meanwhile
+    const facts = htmlFacts(seen);
+    // An empty app shell (the render was needed, whether or not it worked), and how long the
+    // audit's own browser took to show its text.
+    const render = seen.render;
+    if (render && render.status !== "not-needed")
+      facts.push({ id: "speed.app_shell", value: true, source: "html", label: "The server sent an empty app shell that scripts fill in" });
+    if (render?.status === "rendered" && typeof render.contentVisibleMs === "number")
+      facts.push({
+        id: "speed.content_visible_ms",
+        value: Math.round(render.contentVisibleMs),
+        source: "rendered",
+        label: "Time until the page first showed its text in this audit's own browser (ms)",
+      });
     const psi = await ctx.psi;
     facts.push({
       id: "psi.status",

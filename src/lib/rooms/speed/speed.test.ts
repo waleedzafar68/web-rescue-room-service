@@ -558,4 +558,64 @@ describe("speed on an empty app shell that was rendered", () => {
     expect(result.notes).toContain("Google's lab test was unavailable, so these causes come from the page HTML alone.");
     expect(result.notes.some((n) => n.startsWith("The server sent an empty app shell, so the image and third-party script checks"))).toBe(true);
   });
+
+  const rendered = async (contentVisibleMs: number | undefined, psi: PsiResult = samplePsi()) => {
+    const ctx = { ...fakePageContext({ html: shell, psi }), renderedHtml: shown, render: { status: "rendered" as const, ms: 7000, ...(contentVisibleMs === undefined ? {} : { contentVisibleMs }) } };
+    const facts = await room.collect(ctx);
+    return { facts, result: await room.interpret({ facts, siteType: OTHER_SITE }, undefined) };
+  };
+  const WAIT_NOTE = "Google's speed test ended while the page was still showing its loading screen, so its timings could not be measured.";
+
+  it("raises one issue when the content took over 3 seconds to appear, and none at 3 seconds or under", async () => {
+    const slow = await rendered(6240);
+    expect(factMap(slow.facts)["speed.content_visible_ms"]).toMatchObject({ value: 6240, source: "rendered" });
+    const wait = slow.result.findings.find((f) => f.id === "speed.content_wait")!;
+    expect(wait).toMatchObject({
+      kind: "issue",
+      title: "Visitors wait about 6 s for the content to appear",
+      severity: "medium",
+      confidence: "likely",
+      factIds: ["speed.content_visible_ms"],
+      evidence: ["This audit's browser first showed the page's text 6.2 s after it started loading the page"],
+    });
+    expect(wait.recommendation).toMatch(/own browser on a server connection, with images and fonts not loaded, so on a phone it may take longer/);
+    expect(slow.result.score).toBe(48); // Google's score, unchanged by the finding
+    expect(slow.result.notes.join(" ")).toMatch(/Apart from the wait for this page's text, measured in the audit's own browser and labelled so/);
+    for (const ms of [3000, 1200]) {
+      const quick = await rendered(ms);
+      expect(factMap(quick.facts)["speed.content_visible_ms"].value).toBe(ms);
+      expect(quick.result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
+      expect(quick.result.notes).toContain("The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.");
+      expect(quick.result.findings.map(({ id, title }) => ({ id, title }))).toEqual(slow.result.findings.filter((f) => f.id !== "speed.content_wait").map(({ id, title }) => ({ id, title })));
+    }
+    expect((await rendered(undefined)).result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
+  });
+
+  it("says why Google's test has no timings when it measured no LCP on an app shell", async () => {
+    const noLcp = psiWith({ audits: { "largest-contentful-paint": { score: null, scoreDisplayMode: "error", numericValue: undefined, displayValue: undefined } }, perf: null });
+    const shellRun = await rendered(6240, noLcp);
+    expect(shellRun.result.score).toBeNull();
+    expect(shellRun.result.notes).toContain(WAIT_NOTE);
+    expect(shellRun.result.working).toBeNull(); // a note, not a scored line
+    // The renderer could not run, but the server HTML was still an app shell.
+    const failed = { ...fakePageContext({ html: shell, psi: noLcp }), render: { status: "failed" as const, reason: "renderer unavailable", ms: 0 } };
+    const failedFacts = await room.collect(failed);
+    expect(factMap(failedFacts)["speed.content_visible_ms"]).toBeUndefined();
+    expect((await room.interpret({ facts: failedFacts, siteType: OTHER_SITE }, undefined)).notes).toContain(WAIT_NOTE);
+    // A page with real server text: no note.
+    expect((await run({ psi: noLcp })).result.notes).not.toContain(WAIT_NOTE);
+    expect((await rendered(6240)).result.notes).not.toContain(WAIT_NOTE);
+  });
+});
+
+describe("speed on a server-rendered page", () => {
+  it("gives the same facts and result whether or not the render outcome is passed", async () => {
+    for (const psi of [samplePsi(), undefined]) {
+      const plain = await run({ html: HEAVY_HTML, psi });
+      const ctx = { ...fakePageContext({ html: HEAVY_HTML, psi }), render: { status: "not-needed" as const } };
+      const facts = await room.collect({ ...fakePageContext({ html: HEAVY_HTML, psi }), rendered: Promise.resolve(ctx) });
+      expect(facts).toEqual(plain.facts);
+      expect(await room.interpret({ facts, siteType: OTHER_SITE }, undefined)).toEqual(plain.result);
+    }
+  });
 });

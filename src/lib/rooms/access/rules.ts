@@ -249,6 +249,7 @@ export function notTested(F: Record<string, { value: unknown }>): { title: strin
   const links = num("a11y.link_count");
   const fields = num("a11y.form_field_count");
   const linkCheckIdle = list("a11y.lh_not_applicable").includes("link-in-text-block");
+  const tester = F["a11y.axe_weight"] ? "The automated checks measure" : "Google's test measures"; // axe-core on a rendered app shell
   const joined = widgets.length > 1 ? `${widgets.slice(0, -1).join(", ")} and ${widgets.at(-1)}` : widgets[0];
   return {
     title: "Not tested here: keyboard order, screen-reader announcements, zoom, hover and outlines",
@@ -259,9 +260,9 @@ export function notTested(F: Record<string, { value: unknown }>): { title: strin
         : "Screen reader: what menus, tabs and sliders announce when used was not tested.",
       "Zoom: at 200% text size and 400% zoom nothing should be cut off, hidden or need sideways scrolling.",
       "Hover: anything that appears under the mouse should also appear on keyboard focus and close with Esc.",
-      `Colour: Google's test measures text contrast only. Whether ${links === 1 ? "the one link is" : links ? `the ${links} links are` : "links are"} underlined or told apart by colour alone${linkCheckIdle ? " (its link check did not apply to this page)" : ""}${fields ? `, whether the outline${fields === 1 ? " of the one form field stands" : `s of the ${fields} form fields stand`} out (3:1)` : ""}, and whether the page still reads in greyscale or a high-contrast mode were not tested.`,
+      `Colour: ${tester} text contrast only. Whether ${links === 1 ? "the one link is" : links ? `the ${links} links are` : "links are"} underlined or told apart by colour alone${linkCheckIdle ? " (its link check did not apply to this page)" : ""}${fields ? `, whether the outline${fields === 1 ? " of the one form field stands" : `s of the ${fields} form fields stand`} out (3:1)` : ""}, and whether the page still reads in greyscale or a high-contrast mode were not tested.`,
     ].join(" "),
-    factIds: ["a11y.psi_status", "a11y.lh_checks_passed", "a11y.widgets", "a11y.link_count", "a11y.form_field_count", ...(linkCheckIdle ? ["a11y.lh_not_applicable"] : [])].filter((id) => F[id]),
+    factIds: ["a11y.psi_status", "a11y.lh_checks_passed", "a11y.axe_checks_passed", "a11y.widgets", "a11y.link_count", "a11y.form_field_count", ...(linkCheckIdle ? ["a11y.lh_not_applicable"] : [])].filter((id) => F[id]),
   };
 }
 export const THIN_HTML = {

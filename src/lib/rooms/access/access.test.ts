@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { PsiResult } from "@/lib/contracts";
+import type { AxeSummary, PsiResult } from "@/lib/contracts";
 import { factMap, fakeLlm, fakePageContext, OTHER_SITE, samplePsi } from "@/lib/testing";
 import { htmlFacts as seoFacts } from "../searchability/collect";
+import { promptFacts } from "../speed";
 import { htmlFacts, room } from "./index";
 import { fallbackScore, grade } from "./rules";
 
@@ -496,5 +497,117 @@ describe("access checks for images, buttons, tabs and coverage", () => {
     expect(factMap(htmlFacts(html))["a11y.widgets"].value).toEqual(["1 carousel", "1 drop-down menu"]);
     const f = (await run({ html, psi: samplePsi() })).result.findings.find((x) => x.target === "audit_coverage")!;
     expect(f.recommendation).toMatch(/the outline of the one form field stands out/);
+  });
+});
+
+describe("access on an empty app shell checked by axe-core", () => {
+  const SHELL = '<!doctype html><html lang="en"><head><script type="module" src="/app.js"></script></head><body><div id="root"></div></body></html>';
+  const AXE: AxeSummary = {
+    violations: [
+      { id: "color-contrast", help: "Elements must meet minimum color contrast ratio thresholds", impact: "serious", nodes: 2, snippets: ['<p class="muted">Open late on Thursdays</p>', '<span class="tag">New</span>'] },
+      { id: "heading-order", help: "Heading levels should only increase by one", impact: "moderate", nodes: 1, snippets: ["<h4>Projects</h4>"] },
+      { id: "region", help: "All page content should be contained by landmarks", impact: "moderate", nodes: 3, snippets: ['<div class="splash">'] },
+    ],
+    passes: ["image-alt", "html-has-lang"],
+    incomplete: ["aria-hidden-focus"],
+  };
+  // Google's test ended on the loading screen: it found no headings or video to check, so it reports
+  // their weights as 0. Region is not one of Lighthouse's checks.
+  const psi = () => {
+    const p = samplePsi() as OkPsi;
+    p.categories.accessibility!.auditRefs.push(
+      { id: "heading-order", weight: 0, group: "a11y-navigation" },
+      { id: "html-has-lang", weight: 7, group: "a11y-language" },
+      { id: "video-caption", weight: 0, group: "a11y-audio-video" },
+    );
+    p.categories.accessibility!.score = 100; // Google's test ended on the loading screen
+    return p;
+  };
+  const shellRun = async (axe: AxeSummary | null | undefined, p: PsiResult = psi()) => {
+    const ctx = { ...fakePageContext({ html: SHELL, psi: p }), renderedHtml: CLEAN, render: { status: "rendered" as const, ms: 7000, contentVisibleMs: 6200, axe } };
+    const facts = await room.collect(ctx);
+    return { facts, result: await room.interpret({ facts, siteType: OTHER_SITE }, undefined) };
+  };
+
+  it("turns axe violations into the room's findings, weighted the way Lighthouse weighs them", async () => {
+    const { facts, result } = await shellRun(AXE);
+    const F = factMap(facts);
+    // 27 weight ran (contrast 7, alt 10, heading order 3 from Lighthouse's table, lang 7); alt and lang passed: 17 of 27.
+    expect(result.score).toBe(63);
+    expect(F["a11y.lighthouse_score"].value).toBe(100); // Google's own number is kept as a fact, not used
+    expect(F["a11y.axe_weight"].value).toEqual({ total: 27, passed: 17 });
+    expect(F["a11y.axe_color_contrast"]).toMatchObject({ source: "rendered", value: { audit: "color-contrast", group: "a11y-color-contrast", weight: 7, nodes: 2 }, evidence: '<p class="muted">Open late on Thursdays</p>' });
+    expect(F["a11y.axe_heading_order"].value).toEqual({ audit: "heading-order", group: "a11y-navigation", weight: 3, nodes: 1 });
+    expect(F["a11y.axe_region"]).toBeUndefined(); // not one of Lighthouse's checks
+    expect(F["a11y.lh_color_contrast"]).toBeUndefined();
+    const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));
+    expect(byId["access.colour_contrast"]).toMatchObject({ severity: "critical", confidence: "confirmed", factIds: ["a11y.axe_color_contrast"], evidence: ['<p class="muted">Open late on Thursdays</p>'] });
+    expect(byId["access.headings"]).toMatchObject({ severity: "medium", title: "Headings skip levels", factIds: ["a11y.axe_heading_order"], evidence: ["<h4>Projects</h4>"] });
+    expect(result.findings.filter((f) => f.kind === "issue").map((f) => f.id).sort()).toEqual(["access.colour_contrast", "access.headings"]);
+    expect(result.scoreLabel).toBe("Automated accessibility checks in this audit's own browser, weighted as Google Lighthouse weights them");
+    expect(result.degraded).toBeUndefined();
+    expect(result.working!.method).toMatch(/with Lighthouse's own weights/);
+    expect(result.working!.lines[0]).toMatchObject({ check: "2 automated checks passed", result: "pass", points: 63, factIds: ["a11y.axe_checks_passed", "a11y.axe_weight"] });
+    expect(result.working!.lines.slice(1).map((l) => [l.check, l.outOf])).toEqual([
+      ["Elements must meet minimum color contrast ratio thresholds", 25.9],
+      ["Heading levels should only increase by one", 11.1],
+    ]);
+    expect(result.notes.join(" ")).toMatch(/ran in this audit's own browser after the page's content appeared, not in Google's test, which can end while such a page still shows its loading screen/);
+    expect(result.findings.find((f) => f.target === "audit_coverage")!.recommendation).toMatch(/Colour: The automated checks measure text contrast only/);
+    for (const f of result.findings) {
+      expect(f.factIds.every((id) => F[id])).toBe(true);
+      expect(`${f.title} ${f.recommendation}`).not.toMatch(/Google's test lists|Lighthouse lists/);
+    }
+    // Facts that quote the page stay out of the model's facts block.
+    const ids = promptFacts(facts).map((f) => f.id);
+    expect(ids).toEqual(expect.arrayContaining(["a11y.axe_score", "a11y.axe_checks_passed"]));
+    expect(ids).not.toContain("a11y.axe_color_contrast");
+    expect(ids).not.toContain("a11y.axe_needs_review");
+  });
+
+  it("takes Lighthouse's weights and groups from its own table when Google's result is missing", async () => {
+    const { facts, result } = await shellRun(AXE, { ok: false, reason: "quota", detail: "Google's daily PageSpeed allowance is used up, so lab data is unavailable." });
+    const F = factMap(facts);
+    expect(result.score).toBe(63);
+    expect(F["a11y.axe_weight"].value).toEqual({ total: 27, passed: 17 });
+    expect(F["a11y.axe_color_contrast"].value).toEqual({ audit: "color-contrast", group: "a11y-color-contrast", weight: 7, nodes: 2 });
+    expect(F["a11y.lighthouse_score"]).toBeUndefined();
+    expect(result.scoreLabel).toBe("Automated accessibility checks in this audit's own browser, weighted as Google Lighthouse weights them");
+    expect(result.degraded).toBeUndefined();
+    expect(result.findings.filter((f) => f.kind === "issue").map((f) => f.id).sort()).toEqual(["access.colour_contrast", "access.headings"]);
+  });
+
+  it("names an unlisted check by axe-core's own summary, and never says Lighthouse listed it", async () => {
+    const axe: AxeSummary = { violations: [{ id: "aria-roles", help: "ARIA roles used must conform to valid values", impact: "critical", nodes: 1, snippets: ['<div role="buton">'] }, { id: "list", help: "<ul> and <ol> must only directly contain <li>, <script> or <template> elements", impact: "serious", nodes: 1, snippets: ["<ul><div>x</div></ul>"] }], passes: [], incomplete: [] };
+    const { result } = await shellRun(axe);
+    // Both fall under aria_usage (the list check by its Lighthouse group), so they merge into one finding.
+    expect(result.findings.find((f) => f.factIds.includes("a11y.axe_aria_roles"))).toMatchObject({
+      id: "access.aria_usage",
+      factIds: ["a11y.axe_aria_roles", "a11y.axe_list"],
+      title: "ARIA attributes on the page are used incorrectly",
+      recommendation:
+        'Fix or remove the ARIA attributes the automated checks list; native HTML elements need none. Also fix the elements the automated checks list under "<ul> and <ol> must only directly contain <li>, <script> or <template> elements".',
+    });
+    expect(result.score).toBe(0);
+  });
+
+  it("keeps Google's test when axe did not run", async () => {
+    for (const axe of [null, undefined]) {
+      const { facts, result } = await shellRun(axe);
+      expect(result.score).toBe(100);
+      expect(result.scoreLabel).toBe("Google Lighthouse accessibility score");
+      expect(facts.some((f) => f.id.startsWith("a11y.axe_"))).toBe(false);
+    }
+  });
+});
+
+describe("access on a server-rendered page", () => {
+  it("gives the same facts and result whether or not the render outcome is passed", async () => {
+    for (const [html, p] of [[BROKEN, samplePsi()], [CLEAN, samplePsi()], [BROKEN, undefined]] as const) {
+      const plain = await run({ html, psi: p });
+      const facts = await room.collect({ ...fakePageContext({ html, psi: p }), render: { status: "not-needed" } });
+      expect(facts).toEqual(plain.facts);
+      expect(await room.interpret({ facts, siteType: OTHER_SITE }, undefined)).toEqual(plain.result);
+    }
   });
 });

@@ -6,9 +6,10 @@
 
 import { load, type CheerioAPI } from "cheerio";
 import { z } from "zod";
-import type { Confidence, Fact, FactValue, Finding, PageContext, PsiAudit, Room, RoomResult, ScoreLine, Severity, Target } from "@/lib/contracts";
+import type { AxeSummary, Confidence, Fact, FactValue, Finding, PageContext, PsiAudit, Room, RoomResult, ScoreLine, Severity, Target } from "@/lib/contracts";
 import { byKindAndSeverity, clipSentence, sentenceFits } from "@/lib/findings";
 import { blankAlt } from "@/lib/collect/alt";
+import { LIGHTHOUSE_A11Y } from "@/lib/collect/psi";
 import { isVerbatim } from "@/lib/llm";
 import { finalScore, severityRank } from "@/lib/score";
 import { jsShellSignals } from "../content/signals";
@@ -34,6 +35,9 @@ import {
 
 const LH_LABEL = "Google Lighthouse accessibility score";
 const FALLBACK_LABEL = "Static accessibility checks of the page HTML (Google's test was unavailable)";
+const AXE_LABEL = "Automated accessibility checks in this audit's own browser, weighted as Google Lighthouse weights them";
+const AXE_NOTE =
+  "This page is drawn by its scripts, so the automated checks ran in this audit's own browser after the page's content appeared, not in Google's test, which can end while such a page still shows its loading screen.";
 const MAX_LIST = 25;
 // Under this many words of body text, with a sign the page builds itself with scripts (Content's
 // js_shell signals), the server HTML is an empty shell, so checks that rest on something being
@@ -328,6 +332,45 @@ function lhFacts(cat: { score: number | null; auditRefs: { id: string; weight: n
   return facts;
 }
 
+// axe-core's checks of the rendered page (the engine inside Lighthouse, same rule ids), in the shapes
+// lhFacts gives, for Lighthouse's own checks only, scored the Lighthouse way: the passed share of check
+// weight. Weight and group come from Google's result, or from LIGHTHOUSE_A11Y where Google's test found
+// nothing to check and reported weight 0. A check axe could not decide counts neither way.
+function axeFacts(axe: AxeSummary, cat: { auditRefs: { id: string; weight: number; group?: string }[] } | undefined): Fact[] {
+  const failed = new Map(axe.violations.map((v) => [v.id, v]));
+  const ran = new Set([...failed.keys(), ...axe.passes]);
+  const refs = new Map((cat?.auditRefs ?? []).map((r) => [r.id, r]));
+  const facts: Fact[] = [];
+  let total = 0;
+  let passedWeight = 0;
+  let passed = 0;
+  for (const id of new Set([...refs.keys(), ...Object.keys(LIGHTHOUSE_A11Y)])) {
+    if (!ran.has(id)) continue;
+    const weight = refs.get(id)?.weight || (LIGHTHOUSE_A11Y[id]?.[0] ?? 0);
+    total += weight;
+    const v = failed.get(id);
+    if (!v) {
+      passed++;
+      passedWeight += weight;
+      continue;
+    }
+    facts.push({
+      id: `a11y.axe_${snake(id)}`,
+      value: { audit: id, group: refs.get(id)?.group ?? LIGHTHOUSE_A11Y[id]?.[1] ?? null, weight, nodes: v.nodes },
+      source: "rendered",
+      label: v.help,
+      ...(v.snippets[0] ? { evidence: clip(v.snippets[0], 300) } : {}),
+    });
+  }
+  facts.push(
+    { id: "a11y.axe_score", value: total ? Math.round((passedWeight / total) * 100) : null, source: "derived", label: "Accessibility score from the automated checks in this audit's browser" },
+    { id: "a11y.axe_checks_passed", value: passed, source: "derived", label: "Automated accessibility checks passed in this audit's browser" },
+    { id: "a11y.axe_weight", value: { total, passed: passedWeight }, source: "derived", label: "Lighthouse's weights of the automated checks that ran (all, passed)" },
+    { id: "a11y.axe_needs_review", value: axe.incomplete.slice(0, MAX_LIST), source: "rendered", label: "Automated checks that could not decide and need a person to look" },
+  );
+  return facts;
+}
+
 interface Fail {
   severity: Severity;
   confidence: Confidence;
@@ -578,7 +621,7 @@ export const STATIC_CHECKS: StaticCheck[] = [
     advisory: true,
     extra: true,
     run: (F) => {
-      if (F["a11y.lh_identical_links_same_purpose"]) return null; // Google's own check of this failed: its finding stands
+      if (F["a11y.lh_identical_links_same_purpose"] || F["a11y.axe_identical_links_same_purpose"]) return null; // the browser check of this failed: its finding stands
       const k = n(F, "a11y.same_text_link_count");
       return k
         ? {
@@ -621,6 +664,10 @@ function draft(target: Target, fail: Fail, factIds: string[], over: Partial<Draf
 export function analyse(facts: Fact[]) {
   const F = Object.fromEntries(facts.map((f) => [f.id, f]));
   const psiOk = F["a11y.psi_status"]?.value === "ok";
+  // axe-core checked the rendered page of an empty app shell: its checks stand in for Lighthouse's.
+  const axe = !!F["a11y.axe_weight"];
+  const auto = psiOk || axe; // a browser ran the automated checks, so they win over the same static ones
+  const lists = axe ? "the automated checks list" : "Google's test lists";
   // Keyed on the finding's slug (its target unless a check names its own).
   const byTarget = new Map<string, Draft>();
   const googleTitled = new Set<Draft>(); // drafts named by Google's own audit title
@@ -639,16 +686,16 @@ export function analyse(facts: Fact[]) {
       // Fact order must not name the finding: a ruled title beats Google's own, and the other audit is named in the advice.
       const dWins = !googleTitled.has(d) || (googleTitled.has(prev) && d.title.localeCompare(prev.title) < 0);
       const [keep, other] = dWins ? [d, prev] : [prev, d];
-      Object.assign(prev, { title: keep.title, recommendation: `${keep.recommendation} Also fix the elements Google's test lists under "${other.title}".`, impact: keep.impact });
+      Object.assign(prev, { title: keep.title, recommendation: `${keep.recommendation} Also fix the elements ${lists} under "${other.title}".`, impact: keep.impact });
       if (googleTitled.has(keep)) googleTitled.add(prev);
       else googleTitled.delete(prev);
     }
   };
   const thin = F["a11y.js_shell"]?.value === true;
 
-  if (psiOk) {
+  if (auto) {
     for (const f of facts) {
-      if (!f.id.startsWith("a11y.lh_") || typeof f.value !== "object" || !f.value || Array.isArray(f.value) || !("audit" in f.value)) continue;
+      if (!/^a11y\.(lh|axe)_/.test(f.id) || typeof f.value !== "object" || !f.value || Array.isArray(f.value) || !("audit" in f.value)) continue;
       const v = f.value as { audit: string; group: string | null; weight?: number; nodes: number };
       // An audit with no rule of its own outside the ARIA group keeps Google's own title: its group's
       // target wording would describe a different problem.
@@ -657,7 +704,7 @@ export function analyse(facts: Fact[]) {
       const rule = LH_AUDITS[v.audit] ?? {
         target: GROUP_TARGETS[v.group ?? ""] ?? "aria_usage",
         severity: "medium" as Severity,
-        ...(own ? { title: clipSentence(own, 90), recommendation: `Fix the elements Google's test lists under "${own}".` } : {}),
+        ...(own ? { title: clipSentence(own, 90), recommendation: `Fix the elements ${lists} under "${own}".` } : {}),
       };
       const base = ADVICE[rule.target];
       // An audit Google gives no weight does not move its own score, so it is never above low here.
@@ -679,7 +726,7 @@ export function analyse(facts: Fact[]) {
   const advised: StaticCheck[] = []; // extra checks that failed as an advisory
   let passed = 0;
   for (const check of STATIC_CHECKS) {
-    if (psiOk && check.inLighthouse) continue;
+    if (auto && check.inLighthouse) continue;
     if (thin && check.absence) continue;
     if (!check.factIds.some((id) => F[id])) continue; // facts missing: the check did not run
     const fail = check.run(F);
@@ -695,7 +742,7 @@ export function analyse(facts: Fact[]) {
 
   // Always one coverage advisory: what did not run on this page, then what no scan can test.
   if (F["a11y.psi_status"]) {
-    const untested = psiOk ? notTested(F) : null;
+    const untested = auto ? notTested(F) : null;
     byTarget.set("audit_coverage", {
       kind: "advisory",
       title: untested ? untested.title : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
@@ -708,31 +755,39 @@ export function analyse(facts: Fact[]) {
       effort: "hours",
       impact: "low",
       recommendation: [
-        ...(thin ? [psiOk ? THIN_HTML.psiOk : THIN_HTML.psiDown] : []),
+        ...(thin ? [auto ? THIN_HTML.psiOk : THIN_HTML.psiDown] : []),
         untested ? untested.recommendation : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
       ].join(" "),
     });
   }
 
   const findings: Finding[] = [...byTarget.entries()]
-    .map(([key, { evidence, ...d }]) => ({ ...d, ...(evidence?.length ? { evidence } : {}), id: `access.${key}`, room: "access" as const }))
+    .map(([key, { evidence, ...d }]) => ({
+      ...d,
+      ...(axe ? { recommendation: d.recommendation.replace(/Lighthouse lists/g, "the automated checks list") } : {}), // ADVICE.aria_usage names Lighthouse
+      ...(evidence?.length ? { evidence } : {}),
+      id: `access.${key}`,
+      room: "access" as const,
+    }))
     .sort(byKindAndSeverity());
 
   let score: number | null = null;
   let working: RoomResult["working"] = null;
   let gradeLetter: string | undefined;
-  if (psiOk) {
-    score = typeof F["a11y.lighthouse_score"]?.value === "number" ? (F["a11y.lighthouse_score"].value as number) : null;
-    const w = (F["a11y.lh_weight"]?.value ?? {}) as { total?: number; passed?: number };
+  if (auto) {
+    const p = axe ? "a11y.axe_" : "a11y.lh_";
+    const s = F[axe ? "a11y.axe_score" : "a11y.lighthouse_score"]?.value;
+    score = typeof s === "number" ? s : null;
+    const w = (F[`${p}weight`]?.value ?? {}) as { total?: number; passed?: number };
     if (score !== null && w.total) {
-      const lhFails = facts.filter((f) => f.id.startsWith("a11y.lh_") && f.value && typeof f.value === "object" && "audit" in (f.value as object));
+      const lhFails = facts.filter((f) => f.id.startsWith(p) && f.value && typeof f.value === "object" && "audit" in (f.value as object));
       const lines: ScoreLine[] = [
         {
-          check: `${n(F, "a11y.lh_checks_passed")} automated checks passed`,
+          check: `${n(F, `${p}checks_passed`)} automated checks passed`,
           result: "pass",
           points: round1(((w.passed ?? 0) / w.total) * 100),
           outOf: round1(((w.passed ?? 0) / w.total) * 100),
-          factIds: ["a11y.lh_checks_passed", "a11y.lh_weight"],
+          factIds: [`${p}checks_passed`, `${p}weight`],
         },
         ...lhFails.map((f) => ({
           check: f.label ?? f.id,
@@ -744,14 +799,17 @@ export function analyse(facts: Fact[]) {
         // The app's own checks Google does not run: listed so a failure shows beside the score,
         // which stays Google's own (PLAN: Lighthouse scores are shown unmodified).
         ...failed.map(({ check }) => ({
-          check: `${check.check} (the app's own check, not part of Google's score)`,
+          check: `${check.check} (the app's own check, not part of ${axe ? "this" : "Google's"} score)`,
           result: "fail" as const,
           points: 0,
           factIds: check.factIds.filter((id) => F[id]),
         })),
       ];
+      const method = axe
+        ? "axe-core, the engine behind Google's accessibility test, ran Lighthouse's checks in this audit's own browser after the page's content appeared, scored the way Lighthouse scores them: the share of check weight the page passes, with Lighthouse's own weights. A check axe-core could not decide is not counted."
+        : "Google's Lighthouse accessibility score, shown unmodified: the weighted share of its automated checks the page passes.";
       working = {
-        method: `Google's Lighthouse accessibility score, shown unmodified: the weighted share of its automated checks the page passes.${failed.length ? " The app's own HTML checks listed after it failed but do not change Google's score." : ""}`,
+        method: `${method}${failed.length ? ` The app's own HTML checks listed after it failed but do not change ${axe ? "this" : "Google's"} score.` : ""}`,
         lines,
       };
     }
@@ -792,11 +850,12 @@ export function analyse(facts: Fact[]) {
   const notes = [
     `Found: ${count("critical")} critical, ${count("high")} high, ${count("medium")} medium, ${count("low")} low. By principle: ${pour.join(", ")}.`,
     COVERAGE_NOTE,
-    psiOk ? CONTRAST_NOTE : "Google's test was unavailable, so this fallback reads the page HTML only, before any script runs, and cannot check colour contrast.",
+    auto ? CONTRAST_NOTE : "Google's test was unavailable, so this fallback reads the page HTML only, before any script runs, and cannot check colour contrast.",
     CONFORMANCE_NOTE,
+    ...(axe ? [AXE_NOTE] : []),
   ];
   const psiDetail = F["a11y.psi_status"]?.evidence ?? "Google's accessibility test was unavailable.";
-  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin, ownFailed: failed.length };
+  return { findings, score, working, grade: gradeLetter, notes, psiOk, psiDetail, thin, ownFailed: failed.length, axe };
 }
 
 // No length limits here: one over-long item would void the whole answer. Code clips and slices.
@@ -819,7 +878,13 @@ export const room: Room = {
       label: "Google accessibility test status",
       ...(psi.ok ? (cat ? {} : { evidence: "Google's result had no accessibility category." }) : { evidence: psi.detail }),
     });
-    if (psi.ok && cat) facts.push(...lhFacts(cat, psi.audits));
+    // An empty app shell that rendered: axe-core's checks of the page after its content appeared
+    // replace Google's, whose test can end on the loading screen. Google's own score stays as a fact.
+    const axe = ctx.render?.status === "rendered" ? ctx.render.axe : undefined;
+    if (axe) {
+      if (cat) facts.push({ id: "a11y.lighthouse_score", value: cat.score, source: "psi", label: LH_LABEL });
+      facts.push(...axeFacts(axe, cat));
+    } else if (psi.ok && cat) facts.push(...lhFacts(cat, psi.audits));
     return facts;
   },
 
@@ -889,18 +954,18 @@ Answer with {"top":[{"findingId":"<id from the list>","why":"..."}],"review":[{"
       score: a.score,
       outOf: 100,
       ...(a.grade ? { grade: a.grade } : {}),
-      // The number stays Google's; the label says when the app's own checks found more.
-      scoreLabel: !a.psiOk
+      // The number stays Google's (or axe-core's on a rendered app shell); the label says when the app's own checks found more.
+      scoreLabel: !a.psiOk && !a.axe
         ? FALLBACK_LABEL
-        : a.ownFailed > 0
-          ? `${LH_LABEL} (${a.ownFailed} more issue${a.ownFailed > 1 ? "s" : ""} found by this audit's own checks ${a.ownFailed > 1 ? "are" : "is"} not counted in it)`
-          : LH_LABEL,
+        : `${a.axe ? AXE_LABEL : LH_LABEL}${
+            a.ownFailed > 0 ? ` (${a.ownFailed} more issue${a.ownFailed > 1 ? "s" : ""} found by this audit's own checks ${a.ownFailed > 1 ? "are" : "is"} not counted in it)` : ""
+          }`,
       working: a.working,
       findings,
       notes: a.notes,
-      ...(!a.psiOk && a.thin
+      ...(!a.psiOk && !a.axe && a.thin
         ? { degraded: { reason: "low_coverage" as const, detail: `${a.psiDetail} The page's HTML is almost empty until its scripts run, so no score is shown.` } }
-        : !a.psiOk
+        : !a.psiOk && !a.axe
         ? { degraded: { reason: "psi_unavailable" as const, detail: a.psiDetail } }
         : llmFailure
           ? { degraded: { reason: "llm_unavailable" as const, detail: llmFailure } }

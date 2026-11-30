@@ -76,7 +76,7 @@ interface InterpretInput { facts: Fact[]; siteType: SiteTypeGuess | null } // nu
 | `setCookies` | Raw `Set-Cookie` lines of the final response |
 | `redirects` | Each earlier hop: `url`, `status`, `headers`, `setCookies` (HTTP to HTTPS, apex to www) |
 | `html`, `htmlTruncated` | Raw server HTML (no JavaScript ran), cut at 3 MB |
-| `renderedHtml`, `render` | The page after its JavaScript ran, and how that went (`rendered` with `ms`, `not-needed`, or `failed` with a plain `reason`). Only for Scout, Access, Relevance, Content, Text slop, Design slop and the coach, and only when the server HTML is an empty app shell. Read `ctx.renderedHtml ?? ctx.html` |
+| `renderedHtml`, `render` | The page after its JavaScript ran, and how that went (`rendered` with `ms`, `contentVisibleMs` when the page showed 50 or more words, and `axe`, axe-core's checks of the page or null; `not-needed`; or `failed` with a plain `reason`). Speed reads `render` through `ctx.rendered`. Only for Scout, Access, Relevance, Content, Text slop, Design slop and the coach, and only when the server HTML is an empty app shell. Read `ctx.renderedHtml ?? ctx.html` |
 | `tls` | The one ordinary handshake of the page fetch: protocol, cipher, issuer, subject, validity, up to 20 names. Null on http |
 | `fetchedAt` | ISO time |
 | `resources` | Absolute URLs the HTML references: `stylesheets`, `scripts`, `images` (src, srcset, poster), `icons`, `links` (`a[href]`) |
@@ -123,11 +123,13 @@ A page built in the browser (React, Vue or Angular with an empty root element) s
 | Methods | GET and HEAD; anything else, and any non-http(s) scheme, is aborted |
 | Refused outright | Images, media and fonts (not needed to read text); WebSockets (closed before they connect); service workers (blocked); downloads; popups (closed); permission prompts (none granted); dialogs (dismissed) |
 | Documents | The page itself once, from the server HTML; any other navigation, frame or popup document gets 204 No Content, so the page stays where it is |
-| Time | 15 s per render: load, then until the page shows at least 50 words and either the network is idle or the text stops growing for 0.75 s (a loading screen keeps it waiting); at most 15 s more waiting for a free slot |
+| Time | 15 s per render: load, then until the page shows at least 50 words and either the network is idle or the text stops growing for 0.75 s (a loading screen keeps it waiting), then a scroll to the bottom and back (at most 2 s), then axe-core in what is left before the deadline (skipped under 1 s); at most 15 s more waiting for a free slot |
 | Requests | 150 per render, 6 at once, 10 s and 5 MB each |
 | Bytes | 30 MB per render (the fetcher's per-run total) |
 | Rendered HTML | 3 MB and the page fetch's element and depth caps; past them the render fails |
 | Concurrency | 2 renders at once per process; one shared browser, launched on first use and again after a crash; a fresh context per render, always closed |
+
+- **Accessibility checks.** The context asks for reduced motion, so animation libraries that honour it show content at once. Once the HTML is read, the server's own copy of axe-core (a pinned dependency) is injected into the page and run with the WCAG 2 A and AA and best-practice tags. The page's scripts share axe's window, so the answer is untrusted: it comes back as capped JSON, is checked with zod (shape, counts, 200-character snippets, rule ids the server's axe-core knows) and a failure or overrun gives `axe: null`, never a failed render. Access then scores Lighthouse's own checks from it with Lighthouse's weights (from Google's result, or `LIGHTHOUSE_A11Y` in `src/lib/collect/psi.ts` where Google's test found nothing to check and reported 0); pages that needed no render keep Google's Lighthouse result exactly as before.
 
 Rooms never import Playwright or call the renderer (ESLint forbids both inside `src/lib/rooms/`). The production image (`Dockerfile`, built by Railway via `railway.json`) is based on the official Playwright image whose version matches the pinned `playwright` package, so the browser is always the one that package expects.
 
@@ -224,6 +226,13 @@ Contract change: `TARGETS` in `src/lib/contracts.ts` gained one additive id, `ht
 | Searchability | `seo.partial_html`, `seo.images_described` | none; `searchability.child_canonical_home` is folded into `canonical_elsewhere` when both would fire |
 | Content | none | none; `content.letter_mid_page` becomes an issue (low, hypothesis, outside the score) |
 | Text slop, Design slop, Shield | none | none |
+
+### Ids added for pages drawn by JavaScript
+
+| Room | New facts | New findings |
+|---|---|---|
+| Access | On a rendered app shell with axe results, in place of the `a11y.lh_*` audit facts: `a11y.axe_<rule>` (a failed Lighthouse check, same value shape, source `rendered`), `a11y.axe_score`, `a11y.axe_checks_passed`, `a11y.axe_weight`, `a11y.axe_needs_review`; `a11y.lighthouse_score` stays as a fact | none: the same `access.<target>` findings, from axe-core's results |
+| Speed | `speed.app_shell` (the page needed a render), `speed.content_visible_ms` | `speed.content_wait` (medium, likely, target `javascript_weight`) when the page took over 3 s to show its text in the audit's own browser; a note, not a scored line, when Google's test measured no LCP or no performance score on an app shell |
 
 ### Ids added in the SEO round (Searchability)
 

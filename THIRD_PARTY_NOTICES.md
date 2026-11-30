@@ -122,13 +122,17 @@ Repository: https://github.com/GoogleChrome/lighthouse, Apache License 2.0 (http
 
 The header, cookie, CORS, redirection, referrer, HSTS, subresource-integrity, X-Content-Type-Options, X-Frame-Options and CORP modifiers in `src/lib/rooms/shield/observatory.ts` were re-typed from MDN's published tests and scoring documentation and its recommendation matrix (https://developer.mozilla.org/en-US/observatory/docs/tests_and_scoring). No source file of https://github.com/mdn/mdn-http-observatory (MPL-2.0) is copied.
 
+### Lighthouse accessibility audit weights (Access)
+
+Repository: https://github.com/GoogleChrome/lighthouse, Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0), Copyright 2018 Google LLC. No NOTICE file ships in the npm package (checked 2026-12-01). The accessibility audit ids, weights and groups in `core/config/default-config.js` of Lighthouse 13.6.0 are listed in `src/lib/collect/psi.ts` (`LIGHTHOUSE_A11Y`), so Access weighs axe-core's checks as Lighthouse does when Google's result reports a check's weight as 0.
+
 ### Fonts
 
 Archivo (Omnibus-Type) and Atkinson Hyperlegible Next (Braille Institute of America) are served from the app itself through `next/font/google`. Both are licensed under the SIL Open Font License 1.1 (https://openfontlicense.org).
 
 ### Runtime libraries
 
-Installed from npm under their own licences and not modified: cheerio, robots-parser, defuddle, nspell, exifr, quantize, culori, flesch, gunning-fog, syllable, zod, postcss, @clerk/nextjs and server-only (MIT); linkedom and jsonrepair (ISC); jpeg-js (BSD-3-Clause); dictionary-en (MIT and BSD); postgres (Unlicense). The tests and local development also use @electric-sql/pglite (Apache-2.0).
+Installed from npm under their own licences and not modified: cheerio, robots-parser, defuddle, nspell, exifr, quantize, culori, flesch, gunning-fog, syllable, zod, postcss, @clerk/nextjs and server-only (MIT); linkedom and jsonrepair (ISC); jpeg-js (BSD-3-Clause); dictionary-en (MIT and BSD); postgres (Unlicense); axe-core (MPL-2.0, its unmodified source is injected into the rendered page). The tests and local development also use @electric-sql/pglite (Apache-2.0).
 
 ### Cited, not copied
 

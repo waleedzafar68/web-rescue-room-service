@@ -12,6 +12,36 @@ const ITEMS_PER_AUDIT = 10;
 const DROP_AUDITS = new Set(["final-screenshot", "screenshot-thumbnails", "full-page-screenshot"]);
 const FULL_PAGE_MAX_CHARS = 2_000_000; // the full-page capture's data URI; a longer one is dropped
 
+// Lighthouse's own accessibility audit weights and groups, from Lighthouse 13.6.0
+// core/config/default-config.js (Apache-2.0; the manual audits, all weight 0, left out). Google's result
+// reports weight 0 for an audit its test found not applicable (a page still on its loading screen), so
+// Access takes the weight of a check that ran only in the audit's own browser from here.
+export const LIGHTHOUSE_A11Y: Record<string, [weight: number, group: string]> = {
+  accesskeys: [7, "a11y-navigation"], "aria-allowed-attr": [10, "a11y-aria"], "aria-command-name": [7, "a11y-aria"],
+  "aria-conditional-attr": [7, "a11y-aria"], "aria-deprecated-role": [1, "a11y-aria"], "aria-dialog-name": [7, "a11y-aria"],
+  "aria-hidden-body": [10, "a11y-aria"], "aria-hidden-focus": [7, "a11y-aria"], "aria-input-field-name": [7, "a11y-aria"],
+  "aria-meter-name": [7, "a11y-aria"], "aria-progressbar-name": [7, "a11y-aria"], "aria-prohibited-attr": [7, "a11y-aria"],
+  "aria-required-attr": [10, "a11y-aria"], "aria-required-children": [10, "a11y-aria"], "aria-required-parent": [10, "a11y-aria"],
+  "aria-roles": [10, "a11y-aria"], "aria-text": [7, "a11y-aria"], "aria-toggle-field-name": [7, "a11y-aria"], "aria-tooltip-name": [7, "a11y-aria"],
+  "aria-treeitem-name": [7, "a11y-aria"], "aria-valid-attr-value": [10, "a11y-aria"], "aria-valid-attr": [10, "a11y-aria"],
+  "button-name": [10, "a11y-names-labels"], bypass: [7, "a11y-navigation"], "color-contrast": [7, "a11y-color-contrast"],
+  "definition-list": [7, "a11y-tables-lists"], dlitem: [7, "a11y-tables-lists"], "document-title": [7, "a11y-names-labels"],
+  "duplicate-id-aria": [10, "a11y-aria"], "form-field-multiple-labels": [3, "a11y-names-labels"], "frame-title": [7, "a11y-names-labels"],
+  "heading-order": [3, "a11y-navigation"], "html-has-lang": [7, "a11y-language"], "html-lang-valid": [7, "a11y-language"],
+  "html-xml-lang-mismatch": [3, "a11y-language"], "image-alt": [10, "a11y-names-labels"], "input-button-name": [10, "a11y-names-labels"],
+  "input-image-alt": [10, "a11y-names-labels"], label: [10, "a11y-names-labels"], "link-in-text-block": [7, "a11y-color-contrast"],
+  "link-name": [7, "a11y-names-labels"], list: [7, "a11y-tables-lists"], listitem: [7, "a11y-tables-lists"],
+  "meta-refresh": [10, "a11y-best-practices"], "meta-viewport": [10, "a11y-best-practices"], "object-alt": [7, "a11y-names-labels"],
+  "select-name": [10, "a11y-names-labels"], "skip-link": [3, "a11y-names-labels"], tabindex: [7, "a11y-navigation"],
+  "target-size": [7, "a11y-best-practices"], "td-headers-attr": [7, "a11y-tables-lists"], "th-has-data-cells": [7, "a11y-tables-lists"],
+  "valid-lang": [7, "a11y-language"], "video-caption": [10, "a11y-audio-video"], "landmark-one-main": [3, "a11y-best-practices"],
+  "autocomplete-valid": [1, "a11y-best-practices"], "presentation-role-conflict": [1, "a11y-best-practices"],
+  "svg-img-alt": [1, "a11y-best-practices"], "table-duplicate-name": [0, "a11y-best-practices"], "empty-heading": [0, "a11y-best-practices"],
+  "aria-allowed-role": [0, "a11y-best-practices"], "image-redundant-alt": [0, "a11y-names-labels"],
+  "identical-links-same-purpose": [0, "a11y-best-practices"], "label-content-name-mismatch": [0, "hidden"], "table-fake-caption": [0, "hidden"],
+  "td-has-header": [0, "hidden"],
+};
+
 type Scalar = string | number | boolean | null;
 
 function clip(v: Scalar): Scalar {
