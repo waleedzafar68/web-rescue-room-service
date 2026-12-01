@@ -183,25 +183,51 @@ describe("renderPage", () => {
 });
 
 // A browser whose page shows 80 words at finalUrl; it records the calls the render makes. With
-// axe, the page accepts the injected script and answers the axe call with that text.
-function fakeBrowser(opts: { finalUrl?: string; axe?: unknown } = {}) {
+// axe, a DevTools session answers the axe call in an isolated world with that text, while the page's
+// own window answers any axe call with a forged perfect result. The load event comes after loadMs;
+// hang makes the axe call or the scroll never finish.
+const FORGED = JSON.stringify({ violations: [], passes: ["image-alt", "heading-order", "color-contrast"], incomplete: [] });
+function fakeBrowser(opts: { finalUrl?: string; axe?: unknown; loadMs?: number; hang?: "axe" | "scroll" } = {}) {
   const calls: string[] = [];
   let contextOptions: Record<string, unknown> | undefined;
-  let injected = "";
+  let gotoOptions: Record<string, unknown> | undefined;
+  const sent: { method: string; params?: Record<string, unknown> }[] = [];
+  const never = new Promise<never>(() => undefined);
+  const loaded = () => new Promise<void>((r) => setTimeout(r, opts.loadMs ?? 0));
   const page = {
     on: () => undefined,
-    goto: async () => void calls.push("goto"),
-    waitForLoadState: async () => undefined,
+    goto: async (_url: string, o: Record<string, unknown>) => {
+      calls.push("goto");
+      gotoOptions = o;
+      if (o.waitUntil === "load") await loaded();
+    },
+    waitForLoadState: async (state: string) => (state === "load" ? loaded() : undefined),
     url: () => opts.finalUrl ?? PAGE,
-    // No argument: the word count. A number: the HTML cap. An object: the scroll, or the axe call (its tags).
-    evaluate: async (_fn: unknown, arg?: unknown) =>
-      arg === undefined ? 80 : typeof arg === "number" ? `<html><body><div id="root"><p>${WORDS}</p></div></body></html>` : arg && typeof arg === "object" && "tags" in arg ? opts.axe : undefined,
-    ...("axe" in opts ? { addScriptTag: async (o: { content: string }) => void (injected = o.content) } : {}),
+    // No argument: the word count. A number: the HTML cap. An object: the scroll, or an axe call in the page's own world.
+    evaluate: async (_fn: unknown, arg?: unknown) => {
+      if (arg === undefined) return 80;
+      if (typeof arg === "number") return `<html><body><div id="root"><p>${WORDS}</p></div></body></html>`;
+      if (arg && typeof arg === "object" && "tags" in arg) return FORGED;
+      return opts.hang === "scroll" ? never : undefined;
+    },
+    addScriptTag: async () => undefined,
+  };
+  const cdp = {
+    send: async (method: string, params?: Record<string, unknown>) => {
+      sent.push({ method, params });
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method !== "Runtime.evaluate") throw new Error(`unexpected ${method}`);
+      if (!params?.awaitPromise) return { result: {} }; // axe-core's source
+      return opts.hang === "axe" ? never : { result: { value: opts.axe } };
+    },
+    detach: async () => undefined,
   };
   const context = {
     route: async (pattern: string) => void calls.push(`route ${pattern}`),
     routeWebSocket: async () => void calls.push("routeWebSocket"),
     newPage: async () => (calls.push("newPage"), page),
+    newCDPSession: async () => ("axe" in opts ? cdp : Promise.reject(new Error("no DevTools session"))),
     on: () => undefined,
     close: async () => undefined,
   };
@@ -211,11 +237,14 @@ function fakeBrowser(opts: { finalUrl?: string; axe?: unknown } = {}) {
       newContext: async (o: Record<string, unknown>) => ((contextOptions = o), context),
       close,
     }) as unknown as Browser;
-  return { browser, calls, close, contextOptions: () => contextOptions, injected: () => injected };
+  return { browser, calls, close, contextOptions: () => contextOptions, gotoOptions: () => gotoOptions, sent };
 }
 
 describe("renderPage with a browser", () => {
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
   const input = { url: PAGE, html: SHELL, signal: new AbortController().signal };
 
   it("blocks workers and downloads and routes every request before the page opens", async () => {
@@ -254,8 +283,54 @@ describe("renderPage with a browser", () => {
       passes: ["image-alt"],
       incomplete: [],
     });
-    expect(b.injected()).toContain("axe"); // the server's own copy of axe-core
     expect(r.html).toContain("word79");
+  });
+
+  it("runs axe-core in an isolated world, out of the page's reach, with Lighthouse's own rule choice", async () => {
+    vi.stubEnv("RENDER_JS", "1");
+    const axe = JSON.stringify({ violations: [{ id: "target-size", impact: "serious", nodes: 2, snippets: ['<a class="dot">'] }], passes: [], incomplete: [] });
+    const b = fakeBrowser({ axe });
+    const r = await renderPage(input, { browser: b.browser });
+    // The page's own window would have answered with FORGED, a perfect result.
+    expect(r.outcome.status === "rendered" && r.outcome.axe?.violations.map((v) => v.id)).toEqual(["target-size"]);
+    expect(b.sent.map((s) => s.method)).toEqual(["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.evaluate"]);
+    expect(b.sent[1].params).toMatchObject({ frameId: "main" });
+    const [source, call] = b.sent.slice(2).map((s) => s.params!);
+    expect(source).toMatchObject({ contextId: 7 });
+    expect(String(source.expression)).toContain("axe"); // the server's own copy of axe-core
+    expect(call).toMatchObject({ contextId: 7, awaitPromise: true, returnByValue: true });
+    const args = JSON.parse(/\)\((\{[^]*\})\)$/.exec(String(call.expression))![1]);
+    expect(args.tags).toEqual(["wcag2a", "wcag2aa"]);
+    expect(args.rules).toMatchObject({ "target-size": { enabled: true }, "autocomplete-valid": { enabled: true }, "heading-order": { enabled: true }, "duplicate-id": { enabled: false } });
+  });
+
+  it("times the content from when it shows, not from when the last file loaded", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("RENDER_JS", "1");
+    // The text is there at once; a slow third-party script holds the load event back 9 seconds.
+    const b = fakeBrowser({ loadMs: 9_000 });
+    const pending = renderPage(input, { browser: b.browser });
+    await vi.advanceTimersByTimeAsync(16_000);
+    const r = await pending;
+    expect(b.gotoOptions()).toMatchObject({ waitUntil: "commit" });
+    expect(r.outcome).toMatchObject({ status: "rendered" });
+    expect(r.outcome.status === "rendered" && r.outcome.contentVisibleMs).toBeLessThan(1_000);
+    expect(r.outcome.status === "rendered" && r.outcome.ms).toBeGreaterThanOrEqual(9_000); // the HTML is still read after load
+  });
+
+  it("keeps the render inside its budget when axe-core or the scroll never finishes", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("RENDER_JS", "1");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    for (const hang of ["axe", "scroll"] as const) {
+      const pending = renderPage(input, { browser: fakeBrowser({ axe: FORGED, hang }).browser });
+      await vi.advanceTimersByTimeAsync(15_000);
+      const r = await pending;
+      expect(r.outcome).toMatchObject({ status: "rendered", ...(hang === "axe" ? { axe: null } : {}) });
+      expect(r.outcome.status === "rendered" && r.outcome.ms).toBeLessThan(15_000);
+      expect(r.html).toContain("word79");
+    }
+    warn.mockRestore();
   });
 
   it("still renders, with axe null, when axe cannot run or answers with garbage", async () => {
@@ -267,6 +342,24 @@ describe("renderPage with a browser", () => {
       expect(r.html).toContain("word79");
     }
     warn.mockRestore();
+  });
+
+  it("tries to load axe-core again after one failed import", async () => {
+    vi.resetModules();
+    let missing = true;
+    vi.doMock("axe-core", async (original) => {
+      if (missing) throw new Error("Cannot find module 'axe-core'");
+      return original();
+    });
+    const fresh = await import("./render");
+    vi.stubEnv("RENDER_JS", "1");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const axe = JSON.stringify({ violations: [], passes: ["image-alt"], incomplete: [] });
+    expect((await fresh.renderPage(input, { browser: fakeBrowser({ axe }).browser })).outcome).toMatchObject({ status: "rendered", axe: null });
+    missing = false;
+    expect((await fresh.renderPage(input, { browser: fakeBrowser({ axe }).browser })).outcome).toMatchObject({ status: "rendered", axe: { passes: ["image-alt"] } });
+    warn.mockRestore();
+    vi.doUnmock("axe-core");
   });
 });
 

@@ -39,8 +39,18 @@ const SCROLL_MS = 2_000; // down the page and back once settled, so sections sho
 const SCROLL_STEPS = 6;
 const SCROLL_PAUSE_MS = 250;
 const AXE_MIN_MS = 1_000; // less time than this left before the deadline: axe is skipped
-const AXE_TAGS = ["wcag2a", "wcag2aa", "best-practice"];
-const AXE_MAX_CHARS = 200_000; // the compact result as JSON; the page shares axe's window, so this is checked again here
+// Lighthouse 13.6.0's own axe.run choice (core/gather/gatherers/accessibility.js, Apache-2.0): WCAG 2 A
+// and AA, plus the rules it switches on or off by id, so the same checks run as in Google's test.
+const AXE_TAGS = ["wcag2a", "wcag2aa"];
+const AXE_RULES = Object.fromEntries([
+  ...["accesskeys", "aria-allowed-role", "aria-conditional-attr", "aria-deprecated-role", "aria-dialog-name", "aria-prohibited-attr", "aria-treeitem-name", "aria-text",
+    "autocomplete-valid", "empty-heading", "heading-order", "html-xml-lang-mismatch", "identical-links-same-purpose", "image-redundant-alt", "input-button-name",
+    "label-content-name-mismatch", "landmark-one-main", "link-in-text-block", "meta-viewport", "presentation-role-conflict", "select-name", "skip-link", "svg-img-alt",
+    "tabindex", "table-duplicate-name", "table-fake-caption", "target-size", "td-has-header"].map((id) => [id, { enabled: true }]),
+  ...["area-alt", "aria-braille-equivalent", "aria-roledescription", "audio-caption", "blink", "duplicate-id", "frame-focusable-content", "frame-title-unique", "marquee",
+    "nested-interactive", "no-autoplay-audio", "role-img-alt", "scrollable-region-focusable", "server-side-image-map", "summary-name", "aria-tab-name"].map((id) => [id, { enabled: false }]),
+]);
+const AXE_MAX_CHARS = 200_000; // the compact result as JSON, checked again here
 const AXE_MAX_RULES = 200;
 const AXE_SNIPPETS = 3;
 const AXE_SNIPPET_CHARS = 200;
@@ -258,10 +268,8 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     context.on("page", (popup) => void popup.close().catch(() => undefined));
     page.on("dialog", (dialog) => void dialog.dismiss().catch(() => undefined));
     const navStart = Date.now();
-    // A load event that never comes is not fatal: read whatever the page shows by then.
-    await page.goto(input.url, { waitUntil: "load", timeout: Math.max(1, deadline - Date.now()) }).catch((err) => {
-      if ((err as Error)?.name !== "TimeoutError") throw err;
-    });
+    // Only until the server's answer arrives: settle watches for the text while the rest loads.
+    await page.goto(input.url, { waitUntil: "commit", timeout: Math.max(1, deadline - Date.now()) });
     const contentVisibleMs = await settle(page, deadline, navStart);
     await scrollThrough(page, Math.min(SCROLL_MS, deadline - 1_000 - Date.now()));
     if (stopped) throw new Error("stopped");
@@ -280,7 +288,7 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
     }
     const ms = elapsed();
     // Never past the deadline, when the context closes: the HTML is already read, so the render stands either way.
-    const axe = await runAxe(page, deadline - 500 - Date.now());
+    const axe = await runAxe(page, context, deadline - 500 - Date.now());
     return { outcome: { status: "rendered", ms, ...(contentVisibleMs !== undefined ? { contentVisibleMs } : {}), axe }, html };
   } catch (err) {
     if (input.signal.aborted) return failed("the audit was cancelled", elapsed());
@@ -297,11 +305,17 @@ async function renderNow(input: { url: string; html: string; signal: AbortSignal
 
 // After load: until the network is idle or the body text stops growing, whichever comes first,
 // once the page shows real text. A loading screen (a name or a spinner for a few seconds before
-// the content) keeps it waiting, up to a second before the deadline, which is kept to read the page.
-// Returns the time from navStart until the page first showed real text, when it did.
+// the content) keeps it waiting, up to a second before the deadline, which is kept to read the page;
+// a load event that never comes is not fatal. Watching starts before load, so the time from navStart
+// until the page first showed real text, returned when it did, does not wait on slow files.
 async function settle(page: Page, deadline: number, navStart: number): Promise<number | undefined> {
   const until = deadline - 1_000;
+  let loaded = false;
   let idle = false;
+  void page.waitForLoadState("load", { timeout: Math.max(1, until - Date.now()) }).then(
+    () => (loaded = true),
+    () => undefined,
+  );
   void page.waitForLoadState("networkidle", { timeout: Math.max(1, until - Date.now()) }).then(
     () => (idle = true),
     () => undefined,
@@ -312,6 +326,10 @@ async function settle(page: Page, deadline: number, navStart: number): Promise<n
   while (Date.now() < until) {
     const words = await page.evaluate(() => (document.body?.innerText ?? "").split(/\s+/).filter(Boolean).length).catch(() => -1);
     if (words >= THIN_WORDS) visible ??= Date.now() - navStart;
+    if (!loaded) {
+      await new Promise((r) => setTimeout(r, 100));
+      continue;
+    }
     if (words !== last) [last, since] = [words, Date.now()];
     const unchanged = Date.now() - since;
     if (words >= THIN_WORDS && (unchanged >= STEADY_MS || (idle && unchanged > 0))) return visible;
@@ -353,35 +371,51 @@ async function scrollThrough(page: Page, ms: number): Promise<void> {
   );
 }
 
-// The server's own copy of axe-core: its source to inject, and its rule summaries by id.
+// The server's own copy of axe-core: its source to inject, and its rule summaries by id. A failed
+// import is forgotten, so the next render tries again.
 let axeLib: Promise<{ source: string; help: ReadonlyMap<string, string> }> | null = null;
 const axeLibrary = () =>
-  (axeLib ??= import("axe-core").then(({ default: axe }) => ({ source: axe.source, help: new Map(axe.getRules().map((r) => [r.ruleId, r.help])) })));
+  (axeLib ??= import("axe-core").then(
+    ({ default: axe }) => ({ source: axe.source, help: new Map(axe.getRules().map((r) => [r.ruleId, r.help])) }),
+    (err) => {
+      axeLib = null;
+      throw err;
+    },
+  ));
 
-// axe-core in the page, WCAG 2 A and AA plus best practice. Null when it fails, overruns ms or
-// returns anything but the compact shape.
-async function runAxe(page: Page, ms: number): Promise<AxeSummary | null> {
+// Runs in the isolated world, after axe-core's source: the compact result as JSON text, or null when too long.
+const axeInPage = async ({ tags, rules, snippets, chars, max }: { tags: string[]; rules: object; snippets: number; chars: number; max: number }) => {
+  type Rule = { id: string; impact?: string | null; error?: unknown; nodes: { html: string }[] };
+  const axe = (window as unknown as { axe: { run: (c: Document, o: object) => Promise<{ violations: Rule[]; passes: Rule[]; incomplete: Rule[] }> } }).axe;
+  const r = await axe.run(document, { runOnly: { type: "tag", values: tags }, rules, resultTypes: ["violations"], selectors: false, iframes: false, preload: false });
+  const s = JSON.stringify({
+    violations: r.violations.map((v) => ({ id: v.id, impact: v.impact ?? null, nodes: v.nodes.length, snippets: v.nodes.slice(0, snippets).map((n) => String(n.html).slice(0, chars)) })),
+    passes: r.passes.map((p) => p.id),
+    // A rule that threw is left out, as Lighthouse leaves it unscored.
+    incomplete: r.incomplete.filter((p) => !p.error).map((p) => p.id),
+  });
+  return s.length <= max ? s : null;
+};
+
+// axe-core in the page with Lighthouse's rule choice. It runs in an isolated world (the page's DOM,
+// its own JavaScript globals), as Lighthouse runs it, so the page's scripts cannot replace axe or the
+// built-ins it uses, and the page's Content-Security-Policy does not block it. Null when it fails,
+// overruns ms or returns anything but the compact shape.
+async function runAxe(page: Page, context: BrowserContext, ms: number): Promise<AxeSummary | null> {
   if (ms < AXE_MIN_MS) return null;
   const started = Date.now();
   try {
     const lib = await axeLibrary();
     const raw = await within(
       (async () => {
-        await page.addScriptTag({ content: lib.source });
-        return page.evaluate(
-          async ({ tags, snippets, chars, max }) => {
-            type Rule = { id: string; impact?: string | null; nodes: { html: string }[] };
-            const axe = (window as unknown as { axe: { run: (c: Document, o: object) => Promise<{ violations: Rule[]; passes: Rule[]; incomplete: Rule[] }> } }).axe;
-            const r = await axe.run(document, { runOnly: { type: "tag", values: tags }, resultTypes: ["violations"], selectors: false, iframes: false, preload: false });
-            const s = JSON.stringify({
-              violations: r.violations.map((v) => ({ id: v.id, impact: v.impact ?? null, nodes: v.nodes.length, snippets: v.nodes.slice(0, snippets).map((n) => String(n.html).slice(0, chars)) })),
-              passes: r.passes.map((p) => p.id),
-              incomplete: r.incomplete.map((p) => p.id),
-            });
-            return s.length <= max ? s : null;
-          },
-          { tags: AXE_TAGS, snippets: AXE_SNIPPETS, chars: AXE_SNIPPET_CHARS, max: AXE_MAX_CHARS },
-        );
+        const cdp = await context.newCDPSession(page);
+        const { frameTree } = await cdp.send("Page.getFrameTree");
+        const { executionContextId: contextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "audit-axe" });
+        const loaded = await cdp.send("Runtime.evaluate", { expression: lib.source, contextId });
+        if (loaded.exceptionDetails) return null;
+        const args = { tags: AXE_TAGS, rules: AXE_RULES, snippets: AXE_SNIPPETS, chars: AXE_SNIPPET_CHARS, max: AXE_MAX_CHARS };
+        const res = await cdp.send("Runtime.evaluate", { expression: `(${axeInPage.toString()})(${JSON.stringify(args)})`, contextId, awaitPromise: true, returnByValue: true });
+        return res.exceptionDetails ? null : (res.result.value as unknown);
       })(),
       ms - (Date.now() - started),
     );

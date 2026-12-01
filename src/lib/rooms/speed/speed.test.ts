@@ -566,44 +566,60 @@ describe("speed on an empty app shell that was rendered", () => {
   };
   const WAIT_NOTE = "Google's speed test ended while the page was still showing its loading screen, so its timings could not be measured.";
 
-  it("raises one issue when the content took over 3 seconds to appear, and none at 3 seconds or under", async () => {
-    const slow = await rendered(6240);
+  const noLcp = () => psiWith({ audits: { "largest-contentful-paint": { score: null, scoreDisplayMode: "error", numericValue: undefined, displayValue: undefined } }, perf: null });
+
+  it("raises one issue when Google measured no LCP and the content took over 3 seconds to appear, and none at 3 seconds or under", async () => {
+    const slow = await rendered(6240, noLcp());
     expect(factMap(slow.facts)["speed.content_visible_ms"]).toMatchObject({ value: 6240, source: "rendered" });
     const wait = slow.result.findings.find((f) => f.id === "speed.content_wait")!;
     expect(wait).toMatchObject({
       kind: "issue",
-      title: "Visitors wait about 6 s for the content to appear",
+      title: "Visitors wait about 6.2 s for the content to appear",
       severity: "medium",
       confidence: "likely",
       factIds: ["speed.content_visible_ms"],
       evidence: ["This audit's browser first showed the page's text 6.2 s after it started loading the page"],
     });
-    expect(wait.recommendation).toMatch(/own browser on a server connection, with images and fonts not loaded, so on a phone it may take longer/);
-    expect(slow.result.score).toBe(48); // Google's score, unchanged by the finding
+    expect(wait.recommendation).toMatch(/own browser on a server connection, with images and fonts not loaded, and the time includes the audit's own safety checks on each file the page fetched/);
     expect(slow.result.notes.join(" ")).toMatch(/Apart from the wait for this page's text, measured in the audit's own browser and labelled so/);
+    // Just over the threshold reads as over it, not as "about 3 s".
+    expect((await rendered(3400, noLcp())).result.findings.find((f) => f.id === "speed.content_wait")!.title).toBe("Visitors wait about 3.4 s for the content to appear");
     for (const ms of [3000, 1200]) {
-      const quick = await rendered(ms);
+      const quick = await rendered(ms, noLcp());
       expect(factMap(quick.facts)["speed.content_visible_ms"].value).toBe(ms);
       expect(quick.result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
       expect(quick.result.notes).toContain("The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.");
       expect(quick.result.findings.map(({ id, title }) => ({ id, title }))).toEqual(slow.result.findings.filter((f) => f.id !== "speed.content_wait").map(({ id, title }) => ({ id, title })));
     }
-    expect((await rendered(undefined)).result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
+    expect((await rendered(undefined, noLcp())).result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
+  });
+
+  it("adds the wait to Google's LCP finding instead of raising a second issue when Google timed the main content", async () => {
+    const slow = await rendered(6240); // Google's LCP: 4.2 s
+    expect(slow.result.findings.find((f) => f.id === "speed.content_wait")).toBeUndefined();
+    const lcp = slow.result.findings.find((f) => f.factIds.includes("psi.lcp_ms"))!;
+    expect(lcp.title).toMatch(/takes 4.2 s to appear on Google's test phone/);
+    expect(lcp.factIds).toContain("speed.content_visible_ms");
+    expect(lcp.evidence).toContain("This audit's browser first showed the page's text 6.2 s after it started loading the page (in its own browser, not Google's test phone)");
+    expect(slow.result.score).toBe(48); // Google's score, unchanged by the wait
+    expect(slow.result.notes.join(" ")).toMatch(/Apart from the wait for this page's text/);
+    const quick = await rendered(1200);
+    expect(quick.result.findings.map(({ id, title }) => ({ id, title }))).toEqual(slow.result.findings.map(({ id, title }) => ({ id, title })));
+    expect(quick.result.findings.find((f) => f.factIds.includes("psi.lcp_ms"))!.factIds).not.toContain("speed.content_visible_ms");
   });
 
   it("says why Google's test has no timings when it measured no LCP on an app shell", async () => {
-    const noLcp = psiWith({ audits: { "largest-contentful-paint": { score: null, scoreDisplayMode: "error", numericValue: undefined, displayValue: undefined } }, perf: null });
-    const shellRun = await rendered(6240, noLcp);
+    const shellRun = await rendered(6240, noLcp());
     expect(shellRun.result.score).toBeNull();
     expect(shellRun.result.notes).toContain(WAIT_NOTE);
     expect(shellRun.result.working).toBeNull(); // a note, not a scored line
     // The renderer could not run, but the server HTML was still an app shell.
-    const failed = { ...fakePageContext({ html: shell, psi: noLcp }), render: { status: "failed" as const, reason: "renderer unavailable", ms: 0 } };
+    const failed = { ...fakePageContext({ html: shell, psi: noLcp() }), render: { status: "failed" as const, reason: "renderer unavailable", ms: 0 } };
     const failedFacts = await room.collect(failed);
     expect(factMap(failedFacts)["speed.content_visible_ms"]).toBeUndefined();
     expect((await room.interpret({ facts: failedFacts, siteType: OTHER_SITE }, undefined)).notes).toContain(WAIT_NOTE);
     // A page with real server text: no note.
-    expect((await run({ psi: noLcp })).result.notes).not.toContain(WAIT_NOTE);
+    expect((await run({ psi: noLcp() })).result.notes).not.toContain(WAIT_NOTE);
     expect((await rendered(6240)).result.notes).not.toContain(WAIT_NOTE);
   });
 });

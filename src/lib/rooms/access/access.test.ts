@@ -532,10 +532,11 @@ describe("access on an empty app shell checked by axe-core", () => {
   it("turns axe violations into the room's findings, weighted the way Lighthouse weighs them", async () => {
     const { facts, result } = await shellRun(AXE);
     const F = factMap(facts);
-    // 27 weight ran (contrast 7, alt 10, heading order 3 from Lighthouse's table, lang 7); alt and lang passed: 17 of 27.
-    expect(result.score).toBe(63);
+    // 34 weight ran (contrast 7, alt 10, heading order 3 from Lighthouse's table, lang 7, aria-hidden-focus 7). Alt, lang and
+    // the undecided aria-hidden-focus pass, as Lighthouse scores them: 24 of 34, 70.6, which Lighthouse rounds to 71.
+    expect(result.score).toBe(71);
     expect(F["a11y.lighthouse_score"].value).toBe(100); // Google's own number is kept as a fact, not used
-    expect(F["a11y.axe_weight"].value).toEqual({ total: 27, passed: 17 });
+    expect(F["a11y.axe_weight"].value).toEqual({ total: 34, passed: 24 });
     expect(F["a11y.axe_color_contrast"]).toMatchObject({ source: "rendered", value: { audit: "color-contrast", group: "a11y-color-contrast", weight: 7, nodes: 2 }, evidence: '<p class="muted">Open late on Thursdays</p>' });
     expect(F["a11y.axe_heading_order"].value).toEqual({ audit: "heading-order", group: "a11y-navigation", weight: 3, nodes: 1 });
     expect(F["a11y.axe_region"]).toBeUndefined(); // not one of Lighthouse's checks
@@ -547,10 +548,10 @@ describe("access on an empty app shell checked by axe-core", () => {
     expect(result.scoreLabel).toBe("Automated accessibility checks in this audit's own browser, weighted as Google Lighthouse weights them");
     expect(result.degraded).toBeUndefined();
     expect(result.working!.method).toMatch(/with Lighthouse's own weights/);
-    expect(result.working!.lines[0]).toMatchObject({ check: "2 automated checks passed", result: "pass", points: 63, factIds: ["a11y.axe_checks_passed", "a11y.axe_weight"] });
+    expect(result.working!.lines[0]).toMatchObject({ check: "3 automated checks passed", result: "pass", points: 70.6, factIds: ["a11y.axe_checks_passed", "a11y.axe_weight"] });
     expect(result.working!.lines.slice(1).map((l) => [l.check, l.outOf])).toEqual([
-      ["Elements must meet minimum color contrast ratio thresholds", 25.9],
-      ["Heading levels should only increase by one", 11.1],
+      ["Elements must meet minimum color contrast ratio thresholds", 20.6],
+      ["Heading levels should only increase by one", 8.8],
     ]);
     expect(result.notes.join(" ")).toMatch(/ran in this audit's own browser after the page's content appeared, not in Google's test, which can end while such a page still shows its loading screen/);
     expect(result.findings.find((f) => f.target === "audit_coverage")!.recommendation).toMatch(/Colour: The automated checks measure text contrast only/);
@@ -568,8 +569,8 @@ describe("access on an empty app shell checked by axe-core", () => {
   it("takes Lighthouse's weights and groups from its own table when Google's result is missing", async () => {
     const { facts, result } = await shellRun(AXE, { ok: false, reason: "quota", detail: "Google's daily PageSpeed allowance is used up, so lab data is unavailable." });
     const F = factMap(facts);
-    expect(result.score).toBe(63);
-    expect(F["a11y.axe_weight"].value).toEqual({ total: 27, passed: 17 });
+    expect(result.score).toBe(71);
+    expect(F["a11y.axe_weight"].value).toEqual({ total: 34, passed: 24 });
     expect(F["a11y.axe_color_contrast"].value).toEqual({ audit: "color-contrast", group: "a11y-color-contrast", weight: 7, nodes: 2 });
     expect(F["a11y.lighthouse_score"]).toBeUndefined();
     expect(result.scoreLabel).toBe("Automated accessibility checks in this audit's own browser, weighted as Google Lighthouse weights them");

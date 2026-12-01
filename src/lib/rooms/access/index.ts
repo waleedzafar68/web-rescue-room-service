@@ -335,10 +335,11 @@ function lhFacts(cat: { score: number | null; auditRefs: { id: string; weight: n
 // axe-core's checks of the rendered page (the engine inside Lighthouse, same rule ids), in the shapes
 // lhFacts gives, for Lighthouse's own checks only, scored the Lighthouse way: the passed share of check
 // weight. Weight and group come from Google's result, or from LIGHTHOUSE_A11Y where Google's test found
-// nothing to check and reported weight 0. A check axe could not decide counts neither way.
+// nothing to check and reported weight 0. A check axe could not decide counts as passed, as Lighthouse
+// scores it (it fails only on a violation); a rule that threw never reaches here.
 function axeFacts(axe: AxeSummary, cat: { auditRefs: { id: string; weight: number; group?: string }[] } | undefined): Fact[] {
   const failed = new Map(axe.violations.map((v) => [v.id, v]));
-  const ran = new Set([...failed.keys(), ...axe.passes]);
+  const ran = new Set([...failed.keys(), ...axe.passes, ...axe.incomplete]);
   const refs = new Map((cat?.auditRefs ?? []).map((r) => [r.id, r]));
   const facts: Fact[] = [];
   let total = 0;
@@ -806,7 +807,7 @@ export function analyse(facts: Fact[]) {
         })),
       ];
       const method = axe
-        ? "axe-core, the engine behind Google's accessibility test, ran Lighthouse's checks in this audit's own browser after the page's content appeared, scored the way Lighthouse scores them: the share of check weight the page passes, with Lighthouse's own weights. A check axe-core could not decide is not counted."
+        ? "axe-core, the engine behind Google's accessibility test, ran Lighthouse's checks in this audit's own browser after the page's content appeared, scored the way Lighthouse scores them: the share of check weight the page passes, with Lighthouse's own weights. As in Lighthouse, a check axe-core could not decide counts as passed and is listed for a person to look at."
         : "Google's Lighthouse accessibility score, shown unmodified: the weighted share of its automated checks the page passes.";
       working = {
         method: `${method}${failed.length ? ` The app's own HTML checks listed after it failed but do not change ${axe ? "this" : "Google's"} score.` : ""}`,

@@ -546,8 +546,11 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
   const cssBlocks = !!rbFact && !(rbUrls?.length && rbUrls.every((u) => /\.m?js(?:$|[?#])/i.test(u)));
   if (inline >= 1024 && inline <= 50_000 && !cssBlocks)
     add(draft("inline_css", "info", ["speed.inline_css_bytes"], { kind: "strength", action: "keep", confidence: "likely" }));
+  // Where Google's test timed the main content, the wait is evidence on that finding, not a second issue.
+  const lcpDraft = [...byTarget.values()].find((d) => d.factIds.includes("psi.lcp_ms"));
+  const ownWait = slowContent && !(psiOk && num(F["psi.lcp_ms"]?.value) !== null);
   notes.push(
-    slowContent
+    ownWait || (slowContent && lcpDraft)
       ? "Apart from the wait for this page's text, measured in the audit's own browser and labelled so, the audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees."
       : "The audit never uses its own server's timing as a speed measure: it is not what a visitor on a phone sees.",
   );
@@ -591,15 +594,20 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
       : " The largest script (named in the evidence) is not one of the page's own script tags: find which script or embed loads it before trimming anything.";
   }
 
+  const waitEvidence = visibleMs !== null ? `This audit's browser first showed the page's text ${secs(visibleMs)} after it started loading the page` : "";
+  if (slowContent && lcpDraft) {
+    lcpDraft.factIds = [...new Set([...lcpDraft.factIds, "speed.content_visible_ms"])];
+    lcpDraft.evidence = [...(lcpDraft.evidence ?? []).slice(0, 2), `${waitEvidence} (in its own browser, not Google's test phone)`];
+  }
   // Like every other finding here, the wait leaves Google's score alone.
   const wait: Finding[] =
-    slowContent && visibleMs !== null
+    ownWait && visibleMs !== null
       ? [
           {
             id: "speed.content_wait",
             room: "speed",
             kind: "issue",
-            title: `Visitors wait about ${Math.round(visibleMs / 1000)} s for the content to appear`,
+            title: `Visitors wait about ${secs(visibleMs)} for the content to appear`,
             severity: "medium",
             status: "measured",
             confidence: "likely",
@@ -609,8 +617,8 @@ export function analyse(facts: Fact[]): { findings: Finding[]; score: number | n
             effort: "half-day",
             impact: "medium",
             recommendation:
-              "This was measured by this audit's own browser on a server connection, with images and fonts not loaded, so on a phone it may take longer. Let the page's text show as soon as the page opens: shorten or remove any loading screen or intro animation, and load the scripts that draw the first screen before anything else.",
-            evidence: [`This audit's browser first showed the page's text ${secs(visibleMs)} after it started loading the page`],
+              "This was measured by this audit's own browser on a server connection, with images and fonts not loaded, and the time includes the audit's own safety checks on each file the page fetched, so treat it as a rough guide; a phone on a slow network may take longer. Let the page's text show as soon as the page opens: shorten or remove any loading screen or intro animation, and load the scripts that draw the first screen before anything else.",
+            evidence: [waitEvidence],
           },
         ]
       : [];
