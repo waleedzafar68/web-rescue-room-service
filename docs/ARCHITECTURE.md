@@ -476,12 +476,14 @@ The old `SERVICE_AUDITS_PER_USER_PER_DAY`, `SERVICE_USER_DAILY_USD`, `SERVICE_DA
 |---|---|
 | `groups` | `id uuid`, `name` (unique, 1 to 60 chars), `description`, `is_default`, `created_at`. A partial unique index allows one default group; the seed creates it (Free) and nothing clears the flag or deletes that group. |
 | `users` | `id` (Clerk user id), `email` (stored at first sight), `created_at` (first seen), `last_seen_at`, `group_id`, `status` (`active` or `suspended`), `status_reason`. |
-| `limits` | `scope` (`global` or `group`), `group_id` (null for global), `model_id` (null: all models), knobs `enabled`, `audits_per_user_day`, `usd_per_user_day`, `usd_per_user_month`, `usd_total_day` (null: inherit), `updated_at`, `updated_by`. Unique `NULLS NOT DISTINCT (scope, group_id, model_id)`. A group's rows are deleted with it. A row for a model no longer in `MODEL_IDS` is ignored. |
+| `limits` | `scope` (`global` or `group`), `group_id` (null for global), `model_id` (null: all models), knobs `enabled`, `audits_per_user_day`, `usd_per_user_day`, `usd_per_user_month`, `usd_total_day` (null: inherit), plus `deep_audits_per_user_day` (migration 0005, read only on a level's all-models row, outside the matrix's knobs; see "Deep audits"), `updated_at`, `updated_by`. Unique `NULLS NOT DISTINCT (scope, group_id, model_id)`. A group's rows are deleted with it. A row for a model no longer in `MODEL_IDS` is ignored. |
 | `settings` | `key`, `value jsonb`, `updated_at`, `updated_by`. Keys: `ai_enabled` (boolean, the kill switch), `compare_max_models` (entries per comparison, 1 to 6), `new_user_group_id` (group id or null for the default group). |
-| `runs` | One row per live-audit or comparison request, refused ones included (up to `MAX_REFUSED_ROWS_PER_DAY`, 50, refused rows per user per UTC day; past it a refusal writes no row): `id`, `user_id`, `group_id` (the user's group when it started), `kind` (`audit`, `compare`), `url`, `models`, `mode` (`live`, `code-only`), `units` (audits it counts: 1, or N for a comparison of N entries), `status` (`running`, `done`, `failed`, `refused`), `reserved_usd`, `cost_usd` (null until settled), `calls`, `started_at`, `finished_at`, `error_code` (the refusal reason, the reason a live audit went code-only, or why it failed: `aborted`, `unreachable`, `internal`, `abandoned`; a comparison fails when every entry ended fatally, with the first entry's code). A run that ended `unreachable` with no spend is settled with `units` 0, so a mistyped address does not use up an audit, up to `MAX_UNCOUNTED_RUNS_PER_DAY` (20) such runs per user in 24 hours. |
+| `runs` | One row per live-audit or comparison request, refused ones included (up to `MAX_REFUSED_ROWS_PER_DAY`, 50, refused rows per user per UTC day; past it a refusal writes no row): `id`, `user_id`, `group_id` (the user's group when it started), `kind` (`audit`, `compare`, `deep`; migration 0005), `url`, `models`, `mode` (`live`, `code-only`), `units` (audits it counts: 1, or N for a comparison of N entries), `status` (`running`, `done`, `failed`, `refused`), `reserved_usd`, `cost_usd` (null until settled), `calls`, `started_at`, `finished_at`, `error_code` (the refusal reason, the reason a live audit went code-only, or why it failed: `aborted`, `unreachable`, `internal`, `abandoned`; a comparison fails when every entry ended fatally, with the first entry's code). A run that ended `unreachable` with no spend is settled with `units` 0, so a mistyped address does not use up an audit, up to `MAX_UNCOUNTED_RUNS_PER_DAY` (20) such runs per user in 24 hours. |
 | `run_model_costs` | Per run and model: `reserved_usd`, `cost_usd`, `calls`, `input_tokens`, `output_tokens`, `units` (audits it counts for that model: 1, or the entries using it in a comparison; migration 0003). Added beside the brief's columns: `reserved_usd`, so per-model caps count runs still in flight. |
 | `audit_log` | `id bigserial`, `at`, `actor_type` (`admin`, `user`, `system`), `actor_id`, `action`, `target_type`, `target_id`, `before`, `after`, `request_id`, `ip_hash`. A trigger rejects UPDATE, DELETE and TRUNCATE. `ip_hash` is an HMAC of the client IP keyed with `CLERK_SECRET_KEY`, never the IP; the IP is `X-Real-IP` (set by Railway's edge), else the last `X-Forwarded-For` hop, since earlier hops are whatever the client sent; when that address is in Cloudflare's published ranges (the proxied custom domain) it is `CF-Connecting-IP` instead, which a client reaching Railway directly cannot make the app believe. `request_id` is `X-Railway-Request-Id`, else a fresh UUID; a client-sent `X-Request-Id` is ignored. No email address is written to it, since it cannot be edited later. |
 | `result_cache` | `key` (sha256 of URL and profile), `run jsonb`, `bytes`, `created_at`, `expires_at`. |
+| `deep_audits` | One deep audit job (migration 0005): `id` (the report's address), `user_id`, `run_id` (its `runs` row of kind `deep`, which holds the whole reservation), `url`, `site`, `mode`, `ai`, `rooms_model`, `judge_model`, `max_pages`, `status`, the crawl's results (`pages_found`, `pages_total`, `skipped`, `crawl_delay_ms`, `crawl_note`, `bytes`), `report` (the `SiteReport`), the site chair's spend (`site_cost`, `site_plan_started`, `site_plan_lost`), `error_code`, `message`, `cancel_requested`, the lease (`lease_owner`, `lease_until`, `attempts`, `stalls`, `finished_at_claim`) and times. A partial unique index allows one active deep audit per user. |
+| `deep_audit_pages` | One row per crawled page (migration 0005): `idx`, `url`, `title` (untrusted page text), `depth`, `source`, `key_rank` (null: not a key page; 0: home), `status`, `ai`, `psi`, `health`, `issues`, `scores`, `site_type`, `findings` and `plan` (what the PDF reads), `psi_findings`, `events` (the page's stream after `storedEvents`, what the report page draws), `cost` (added over attempts), `attempts`, `error` (a skip code or plain words), times. Deleted with its job. |
 | `schema_migrations` | `name`, `applied_at`. |
 
 Spend in every sum is `coalesce(cost_usd, reserved_usd)` over runs that are not refused: a running run counts its reservation, a settled one what it was settled at. A run whose instance died before settling keeps counting its reservation, which over-counts and never under-counts; it is closed as `abandoned` at that amount (see "Abandoned runs"). Days and months are UTC, by `started_at`. Money is `numeric(14,6)` in SQL, read back as text and handled as integer micro-dollars in TypeScript; the library API shows it as `UsdString` decimals with six places and accepts a decimal string or a number with up to six places. JSON is bound as text and cast (`${JSON.stringify(x)}::text::jsonb`): postgres.js 4 would store a bound string as a JSON string.
@@ -571,3 +573,106 @@ Audit actions: `user.first_seen`, `user.group`, `user.status`, `group.create`, `
 
   On Postgres 16 this role ran the reservation, settlement, admin and audit-log flows, and got "permission denied" for UPDATE, DELETE and TRUNCATE on `audit_log` and "must be owner" for disabling or dropping its trigger. Migrations as this role fail ("permission denied for schema public"), hence `MIGRATE_DATABASE_URL`. The `alter default privileges` lines apply to tables the owner creates later, so a new table needs no new grant; a later migration that adds an append-only table must revoke from `wrr_app` itself. Superuser credentials can still do anything: keep them out of the app's environment once `MIGRATE_DATABASE_URL` is set, or copy the log to an external sink.
 - The kill switch (`ai_enabled = false`) and a lowered cap stop new reservations only: a run that already reserved keeps going until it finishes (at most `maxDuration`, 300 s) and stays within its reservation.
+- A deep audit outlives that 300 s, so it re-reads the switches (the kill switch, the user's suspension, each model's `enabled`, a used-up provider balance) before every AI page and before the site plan. Turning AI off stops a deep audit's spending within one page, at most 5 minutes (`PAGE_HARD_MS`); the rest of its pages run code-only. A suspension cancels it.
+
+## Deep audits
+
+A deep audit crawls one site, runs every page it found through the same pipeline as a single audit (`runAudit`, unchanged, with injected dependencies), and folds the pages into one site report with a site-wide plan. It runs on the server as a job: the user can close the page and come back.
+
+### Files
+
+| File | What it holds |
+|---|---|
+| `src/lib/deep/contracts.ts` | The frozen types and tables: modes, page choices, statuses, skip reasons and their plain words, `DeepStartRequest`, `DeepAuditView`, `SiteReport`, `SiteIssue`, `DeepPageDetail`, `DeepPagePdf`, `DeepAccess`. Client-safe. |
+| `src/lib/deep/estimate.ts` | The worst case of one deep audit (`deepEstimate`, `deepEstimateByModel`), shown by the form and reserved by the route. Client-safe. |
+| `src/lib/deep/url-rules.ts`, `crawl.ts`, `key-pages.ts` | Address rules (normalising, traps, file types, query limits), the crawl, and the choice of up to 8 key pages. |
+| `src/lib/deep/site-fetch.ts` | The one fetch every request of a deep audit goes through: robots.txt, trap rules, a site-wide memo, polite pacing, back-off and a byte cap. |
+| `src/lib/deep/page-audit.ts`, `aggregate.ts` | One page through `runAudit`; the site report from the done pages. |
+| `src/lib/deep/runner.ts`, `store.ts` | The in-process job runner and its queries (claim, heartbeat, fenced page writes, finalise, sweep), and the reads the screens use. |
+| `src/lib/deep/api.ts` | The API's logic (start, cancel, the PDF download), so tests call it with a test database. |
+| `src/lib/deep/report-html.ts`, `pdf.ts` | The report as escaped HTML, and its printing to PDF. |
+| `src/app/deep/`, `src/app/_ui/deep-room.tsx`, `deep-report.tsx`, `deep-view.ts` | The start form and list (`/deep`), and the progress and report page (`/deep/[id]`). |
+| `src/app/admin/deep/[id]/` | The same report for an admin, read only, with its page and PDF routes. |
+
+### Modes and what runs where
+
+| | Standard | Full |
+|---|---|---|
+| Code checks (every room's collect and code interpret, code critic, code plan) | every page | every page |
+| AI pipeline (rooms, rebuttals, critic, chair) | key pages only (at most 8), one at a time | every page, one at a time |
+| Site-wide chair (one call and its retry) | yes | yes |
+| Google PageSpeed | key pages only | every page |
+| Code checks only (no AI anywhere, nothing spent) | allowed | not allowed |
+
+Pages: 10, 25, 50 or 100, the user's choice. Key pages are the home page first, then pages scored by being in the home page's navigation, sitemap priority, key paths (about, contact, pricing and similar) and inbound links, never legal or tag pages, at most two under one first path segment.
+
+PageSpeed runs on key pages only in Standard because each call makes Google load the page fully, outside our pacing; Standard is the light choice and its other pages get no AI that would read the screenshot. Full pays for AI on every page, so every page gets the test that AI reads, 2 at a time per job. On Standard's other pages Speed, the Lighthouse part of Access and Design slop's screenshot checks show as not measured; room averages use only pages scored on one scale, and site-wide issues that rest on the test count only the pages it ran on.
+
+### The crawl and politeness
+
+- robots.txt is honoured for the `WebRescueRoom` token, one parser per origin (scheme, host and port), fail closed: an unreadable robots.txt (5xx, timeout, network or TLS failure) stops the crawl of that origin. A site whose certificate has expired therefore reports that robots.txt could not be read.
+- Pages come only from the start address, the site root, the sitemaps robots.txt names (else `/sitemap.xml`) and links written in fetched pages' HTML. Same site only (the www and apex twins count as one). No guessed paths. Links that exist only after JavaScript runs are not followed; an app-shell site with fewer than 3 pages found gets a note saying so.
+- Refused addresses: log out, cart, checkout, account, search, admin and similar paths and parameters, files, addresses with more than one query parameter, more than five clicks deep. Each refusal is listed in the report with its reason.
+- HTML documents start at most one per second per site (or the robots crawl delay, at most 60 s), doubled on each 429 or 503 with `Retry-After` honoured up to 120 s; after five in a row the audit stops reading the site. Other requests (scripts, stylesheets, images, renders) are memoised for the whole audit and limited to 4 at once per site and 6 in all. The rooms' own requests (link samples, probes) go through the same rules.
+- A byte cap of 250 MB per deep audit and a time limit (10 minutes plus 20 s a page in Standard, 90 s a page in Full) cut the report short, and the report says so.
+
+### Cost
+
+Worst case = AI pages x one audit's reservation (`runEstimateUsd`) + the site chair's two worst-case judge calls. It is shown before the start and reserved up front with `reserveRun` (run kind `deep`); the form sends the amount it showed (`acceptUsd`), and a server whose estimate is higher answers 409 `estimate_changed` with the new amount. The user is charged what the pages really cost.
+
+| Profile | Per AI page | Site chair | Standard (8 AI pages) | Full 10 | Full 25 | Full 100 |
+|---|---|---|---|---|---|---|
+| Service default (Flash rooms, Sonnet judge) | $0.4124 | $0.7560 | $4.06 | $4.88 | $11.07 | $42.00 |
+| `deepseek` | $0.1516 | $0.1282 | $1.34 | $1.64 | $3.92 | $15.28 |
+| `competition` | $0.4044 | $0.7560 | $3.99 | $4.80 | $10.87 | $41.20 |
+| `deepseek-opus` | $0.6164 | $0.9720 | $5.90 | $7.14 | $16.38 | $62.61 |
+| `opus-sonnet` | $1.4710 | $0.9720 | $12.74 | $15.68 | $37.75 | $148.07 |
+| `all-opus` | $2.0790 | $0.9720 | $17.60 | $21.76 | $52.95 | $208.87 |
+| `fable-opus` | $2.3170 | $0.8640 | $19.40 | $24.03 | $58.79 | $232.56 |
+
+**The deep share.** One deep audit may reserve at most half of what is left of each shared pool it draws on: the service's daily AI budget (total and per model) and a group's own daily budget when the group sets one. A deep audit that does not fit is refused (429, naming the cap); there is no silent downgrade, and the user can pick fewer pages, a cheaper model or code checks only. With the seeded $10.00 service day the first default Standard deep audit fits and a second the same day does not, so single-page audits keep at least $5.94.
+
+Inside the reservation, each AI page gets one audit's spend ceiling, and the runner runs a page live only while its worst case still fits beside what was spent, what is in flight and the site chair's share; otherwise the page runs code-only with a notice. AI pages run one at a time, so a deep audit makes at most 3 model calls at once, like one single audit.
+
+### Access
+
+- `limits.deep_audits_per_user_day` on a level's all-models row: the user's group row if set, else the global row, else 0. 0 means deep audits are off. Seeded 0 globally and 2 for Trusted. Set on `/admin/limits` (global) and on a group's page (the "Deep audits" form), saved with `setDeepAuditsLimit` and an `audit_log` row.
+- Allow-listed admins skip the count, not the spend caps, the deep share, the kill switch or suspension. One active deep audit per user; 10 active service-wide (503 `deep_busy` past it).
+- A deep audit cancelled before it started, or one that found no page, settles at zero and does not count.
+
+### Job lifecycle (crash-only)
+
+States: `queued -> crawling -> auditing -> summarising -> done`, or `failed`, or `cancelled`. Each page row: `pending`, `running`, `done`, `failed`, `skipped`.
+
+- The runner lives in the server process (`startDeepRunner` after the first successful migration), one job per instance at a time, FIFO. It claims a job with a database lease (60 s, renewed every 15 s by a heartbeat that also writes progress and reads `cancel_requested`), and every page and progress write is fenced by the lease.
+- Shutdown is crash-only: `next start` exits on SIGTERM without waiting for background work, so a deploy and a crash look the same to the job. The next instance claims it when the lease lapses (within about 90 s), charges the pages caught mid-run their worst case, and resumes; pages already done are kept. A job is failed (`abandoned`) only after 3 claims in a row with no page finished; a page started 3 times is `failed`; a job still queued after 24 hours is failed (`queue_expired`) and settled at zero.
+- A sweep on every poll also settles a `runs` row left running after its job is final, so a crash between finishing and settling is repaired. `settleRun` is idempotent.
+- Cancel (owner only): a queued job is cancelled at once and settled at zero; a running one stops the pages in hand (within one heartbeat on another instance, at once on this one), marks them and the rest `cancelled`, and writes a report of the pages done, charged for what they spent.
+
+### API
+
+Every JSON answer carries `cache-control: no-store` and `x-content-type-options: nosniff`; errors are `DeepErrorBody` (`error`, plain `message`).
+
+| Method and path | Who | Answer |
+|---|---|---|
+| `POST /api/deep` | signed in, same origin | `201 DeepStartResponse`; 400, 401, 403 (`forbidden`, `deep_not_allowed`), 409 (`deep_active`, `model_unavailable`, `estimate_changed`), 413, 429 `quota_exceeded`, 503 (`store`, `deep_busy`) |
+| `GET /api/deep` | signed in | `{ audits: DeepAuditListItem[] }`, newest first |
+| `GET /api/deep/[id]` | owner | `DeepAuditView` (polled by the report page every 5 s while active); 404 for a missing id, a malformed one or another user's |
+| `POST /api/deep/[id]/cancel` | owner, same origin | `202 { status: "cancelled" \| "cancelling" }`; 404, 409 `not_cancellable` |
+| `GET /api/deep/[id]/pages/[idx]` | owner | `DeepPageDetail`: one page's summary and stored events, drawn with `deriveView` |
+| `GET /api/deep/[id]/pdf` | owner | `application/pdf`, `attachment; filename="deep-audit-<site>-<yyyy-mm-dd>.pdf"`; 409 `not_ready`, 429 `pdf_busy` (one PDF at a time per person), 503 `pdf_unavailable` |
+| `GET /admin/deep/[id]/pages/[idx]`, `GET /admin/deep/[id]/pdf` | `requireAdmin` | as the owner routes, for any user's deep audit |
+
+### The report
+
+The report page shows, in order: the header (mode, AI, pages audited, cost against the reservation, the PDF link, why the report is partial when it is); the site summary (counts, each room's average with its scale and lowest pages, the five pages in the worst health, what was and was not checked, what was left out and why); the site plan as a triage tag, each row with its pages line; the site-wide issues grouped by severity (one entry per finding id across pages, with every affected page, "Probably in a shared template: fix it once" when it is on at least 3 pages and at least half of those checked); and the pages table. Opening a page loads its own plan and board in the single-page look; one page section is open at a time.
+
+Everything from the audited site (addresses, titles, quotes, finding text) is React text, and audited addresses are never links. Page URLs and titles never reach a model: the site chair gets finding titles, recommendations and one quote per item, as the single-page chair does.
+
+### The PDF
+
+`report-html.ts` builds one HTML document in which every value goes through `esc` and nothing is loaded: a `default-src 'none'` CSP first in the head, no script, image, stylesheet link, font or link target. `pdf.ts` prints it in the renderer's shared Chromium inside one of the renderer's own two slots (waiting at most 15 s for one, 45 s overall), with JavaScript off, offline, service workers blocked and every request aborted and counted (`[pdf] blocked N request(s)` is logged when any was). The page is filled with `setContent` and never navigated to a URL. Checked on Playwright 1.65.1: `setContent` works with `javaScriptEnabled: false`, an inline script does not run, and an external image and stylesheet both reach the route handler and are aborted. With `RENDER_JS=0` the download answers 503 and the report page has the same content.
+
+### Tests
+
+`src/lib/deep/*.test.ts` cover the address rules, the site fetch, the crawl (every fetched address is one the crawl is allowed to fetch), key pages, the estimate, one page, the aggregation, the runner (resume, lease fence, stalls, cancel, time limit, budget guard, switches) and the API, all against fakes and a PGlite database with no network and no model. `report-html.test.ts` feeds page text holding markup and checks the document has no tag or attribute of its own; `deep-view.test.ts` covers the screens' words and numbers and scans their sources for em dashes; the PDF route test covers 401, 404, 409, 503 with the renderer off and 429 for a second download.

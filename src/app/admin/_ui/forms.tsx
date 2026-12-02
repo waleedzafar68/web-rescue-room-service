@@ -4,7 +4,7 @@
 // the server) and shows the action's message and per-field errors inline.
 
 import { useActionState } from "react";
-import type { EffectiveView, GroupView, LimitsMatrixRow } from "@/lib/admin";
+import type { DeepLimitView, EffectiveView, GroupView, LimitsMatrixRow } from "@/lib/admin";
 import type { Knob, LimitSource } from "@/lib/limits";
 import {
   changeUserGroup,
@@ -12,6 +12,7 @@ import {
   createGroupAction,
   deleteGroupAction,
   renameGroupAction,
+  saveDeepAudits,
   saveLimits,
   setAiEnabled,
   setCompareMax,
@@ -217,6 +218,49 @@ export function LimitsRow({ scope, groupId, row, level, totalLabel }: { scope: "
         </form>
       </td>
     </tr>
+  );
+}
+
+// The deep audits per user per day knob of one level, outside the matrix (its own column).
+export function DeepAuditsForm({ scope, groupId, view }: { scope: "global" | "group"; groupId: string | null; view: DeepLimitView }) {
+  const [state, action, pending] = useActionState(saveDeepAudits, INITIAL);
+  const src = view.effective.source;
+  const set = scope === "global" ? src === "global" : src === "group";
+  return (
+    <form action={action} className="mt-3 flex flex-wrap items-end gap-3">
+      <input type="hidden" name="scope" value={scope} />
+      <input type="hidden" name="groupId" value={groupId ?? ""} />
+      <div>
+        <label htmlFor="deep-audits" className={label}>
+          Deep audits per user per day
+        </label>
+        <input
+          id="deep-audits"
+          name="value"
+          type="text"
+          inputMode="numeric"
+          autoComplete="off"
+          placeholder="inherit"
+          defaultValue={v(state, "value", view.stored === null ? "" : String(view.stored))}
+          className={`${input} mt-1 w-32`}
+          aria-invalid={!!err(state, "value")}
+          aria-describedby={described(state, "value", "deep-audits", "deep-audits-hint deep-audits-eff")}
+        />
+        <FieldError id="deep-audits-err" msg={err(state, "value")} />
+      </div>
+      <Submit pending={pending}>Save</Submit>
+      <p id="deep-audits-eff" className="basis-full text-sm">
+        <span className={`sev ${view.effective.value > 0 ? "sev-low" : "sev-critical"} font-bold`}>Now {view.effective.value}</span>,{" "}
+        {set ? "set here" : `from ${SOURCE_TEXT[src]}`}
+      </p>
+      <p id="deep-audits-hint" className="basis-full max-w-3xl text-sm text-ink-soft">
+        0 turns deep audits off. Admins on the allow-list are not limited by this number. One deep audit may reserve at most half of what is left of the service&apos;s daily AI
+        budget, and of the group&apos;s own when it sets one, so raise those to allow more deep audits a day.
+      </p>
+      <div className="basis-full">
+        <Message state={state} />
+      </div>
+    </form>
   );
 }
 

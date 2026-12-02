@@ -8,7 +8,20 @@
 import { refresh } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { createGroup, deleteGroup, getLimitsMatrix, InputError, renameGroup, setUserGroup, setUserStatus, updateSettings, upsertLimits, type LimitsView } from "@/lib/admin";
+import {
+  createGroup,
+  deleteGroup,
+  getDeepAuditsLimit,
+  getLimitsMatrix,
+  InputError,
+  renameGroup,
+  setDeepAuditsLimit,
+  setUserGroup,
+  setUserStatus,
+  updateSettings,
+  upsertLimits,
+  type LimitsView,
+} from "@/lib/admin";
 import type { Actor } from "@/lib/audit-log";
 import { getDb, type Db } from "@/lib/db";
 import { KNOBS } from "@/lib/limits";
@@ -130,6 +143,26 @@ export async function saveLimits(_: ActionState, form: FormData): Promise<Action
     );
     if (!Object.keys(changed).length) return "No changes to save.";
     await upsertLimits(db, actor, { scope: v.scope, groupId, modelId: v.modelId || null, values: changed });
+    return "Saved.";
+  });
+}
+
+// The deep audits per user per day knob of one level (outside the matrix: its own column).
+const DeepAuditsForm = z.object({
+  scope: z.enum(["global", "group"]),
+  groupId: z.union([z.literal(""), zUuid]),
+  value: z
+    .string()
+    .trim()
+    .refine((v) => v === "" || (/^\d{1,4}$/.test(v) && Number(v) <= 1_000), `Enter a whole number from 0 to 1000.${inherit}`),
+});
+
+export async function saveDeepAudits(_: ActionState, form: FormData): Promise<ActionState> {
+  return guarded("saveDeepAudits", DeepAuditsForm, form, async (db, actor, v) => {
+    const groupId = v.scope === "group" ? v.groupId || null : null;
+    const value = v.value === "" ? null : Number(v.value);
+    if ((await getDeepAuditsLimit(db, v.scope, groupId)).stored === value) return "No changes to save.";
+    await setDeepAuditsLimit(db, actor, { scope: v.scope, groupId, value });
     return "Saved.";
   });
 }

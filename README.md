@@ -113,6 +113,27 @@ curl -sN -X POST http://localhost:3000/api/compare -H 'content-type: application
 
 Every event carries `entry`, the config id it belongs to, and each run ends with a `usage` event (cost, calls, tokens) and `done`. The older body `{"url": "...", "models": ["deepseek-flash", "deepseek-v4-pro"]}` still works: each model runs both roles and its entry id is the model id. Its events are keyed by `entry` too (no longer `model`), so a reader that split the stream by `model` must switch.
 
+### Deep audits
+
+A deep audit examines a whole site instead of one page. It crawls the site the way a polite visitor would (robots.txt honoured, the site's own links and sitemap, at most one page a second, no log-out, cart or search addresses), runs every page it finds through the same specialists, and hands back one report: a site summary, the issues found across pages with every page they are on (and whether they probably sit in a shared template, so one fix covers them all), one repair plan for the site, and each page's own plan and evidence. The report can be downloaded as a PDF.
+
+Start one at `/deep` (signed in). Choose Standard (code checks on every page, AI and Google's lab test on up to 8 key pages) or Full (AI on every page), 10 to 100 pages, and a model, or code checks only, which costs nothing. The form shows the most the audit can cost before it starts, and that amount is reserved; you pay what it really costs. The job runs on the server: close the page and come back, and the report page picks up where it is. Deep audits are off unless an admin allows them: the "Deep audits" number on `/admin/limits` or a group's page (seeded at 2 a day for Trusted, 0 elsewhere).
+
+Worst case per deep audit (what is reserved):
+
+| Profile | Standard (8 AI pages) | Full 10 | Full 25 | Full 100 |
+|---|---|---|---|---|
+| Service default (Flash rooms, Sonnet judge) | $4.06 | $4.88 | $11.07 | $42.00 |
+| `deepseek` | $1.34 | $1.64 | $3.92 | $15.28 |
+| `competition` | $3.99 | $4.80 | $10.87 | $41.20 |
+| `deepseek-opus` | $5.90 | $7.14 | $16.38 | $62.61 |
+| `opus-sonnet` | $12.74 | $15.68 | $37.75 | $148.07 |
+| `all-opus` | $17.60 | $21.76 | $52.95 | $208.87 |
+| `fable-opus` | $19.40 | $24.03 | $58.79 | $232.56 |
+| Code checks only | $0 | | | |
+
+One deep audit may reserve at most half of what is left of the service's daily AI budget, so with the seeded $10.00 day one default Standard deep audit fits a day. `docs/ARCHITECTURE.md`, "Deep audits", has the crawl rules, the job lifecycle and the API.
+
 ### Benchmark
 
 ```sh
@@ -145,7 +166,7 @@ Run the app with `DEV_AUTH_USER` and `DATABASE_URL` set (`pglite:memory` is enou
 ## Documents
 
 - `docs/PLAN.md`: the implementation plan, including what was borrowed from prior work and why
-- `docs/ARCHITECTURE.md`: the contracts every room codes against, and the service's models, cost and comparison stream, and the accounts, limits and audit log contracts the admin dashboard and account page build on
+- `docs/ARCHITECTURE.md`: the contracts every room codes against, and the service's models, cost and comparison stream, and the accounts, limits and audit log contracts the admin dashboard and account page build on, and the deep audit's crawl, job and report
 - `docs/research/`: the research behind the plan, with sources
 - `docs/exemplars/`: the ten category playbooks used by the benchmark coach
 
@@ -160,8 +181,18 @@ Verified on 28 November 2026, with no AI key and no PageSpeed key (code-only):
 - PageSpeed Insights unavailability degrades cleanly: Speed shows Google's data as unavailable and Access uses its static checks.
 - Refused and unreachable addresses (a private address, an IP literal, a 404 page) end with a plain message and nothing scored.
 
+Deep audits, verified on 2 December 2026 on a local server with no AI key and no PageSpeed key (code checks only, nothing spent):
+
+- Type checks, lint, the test suite and the production build pass.
+- Standard deep audits of http://info.cern.ch (10 pages) and https://www.smashingmagazine.com (25 pages, 5,051 more addresses found and not visited) finished with a full report; the larger one took 106 s, about 3 s a page.
+- A deep audit started from the form showed its progress while crawling and auditing, kept it across a page reload, and turned into the report when it finished.
+- A server stopped mid-run resumed the job on restart with the pages already done kept; a cancel ended it with a partial report covering the pages done.
+- The PDF of both reports downloaded (27 and 21 pages) with nothing blocked; in the PDF's browser context JavaScript stays off and an external image and stylesheet are aborted.
+- The report page has no sideways scroll at 390 px wide.
+
 Not yet verified:
 
+- A deep audit with AI (Standard key pages or Full) against real models, its run time on slower models, and its peak memory on Railway.
 - Any run with a real DeepSeek or Anthropic key, or a PageSpeed key. The AI paths are covered by tests with a stubbed DeepSeek API and a fake Claude client only, and the PageSpeed path only by a sample response.
 - Sign-in with a real Clerk application, a real Cloudflare Access token for admins, and the ledger on a real Postgres server. Both are covered by tests with a fake Clerk directory and an in-process PGlite database only. The ledger's locks, its lock timeout and the restricted database role were checked once by hand on a local Postgres 16 server (docs/ARCHITECTURE.md, "Tests"), not on Railway's.
 - A deployment on Railway, including the five-minute streamed response, the third-party lookups (DNS over HTTPS, hstspreload.org) from Railway's network, which headers Railway's edge sets behind the proxied Cloudflare domain (`X-Real-IP`, and whether a client-sent `X-Railway-Request-Id` is replaced), and that runs aborted on SIGTERM settle within the deploy's drain window (`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`).

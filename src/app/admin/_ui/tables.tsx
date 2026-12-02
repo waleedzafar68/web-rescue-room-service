@@ -9,6 +9,7 @@ import { diffLines, durationText, timeText, usdText } from "../_lib/format";
 import { StatusMark, TableRegion, td, th } from "./frame";
 
 const modelName = (m: string) => (isModelId(m) ? MODELS[m].displayName : m);
+const KIND_TEXT: Record<RunView["kind"], string> = { audit: "Audit", compare: "Comparison", deep: "Deep audit" };
 
 const userLink = (id: string) => (
   <Link href={`/admin/users/${encodeURIComponent(id)}`} className="break-all">
@@ -61,7 +62,12 @@ export function RunsTable({ runs, caption, id, showUser = true }: { runs: RunVie
             <td className={`${td} min-w-[14rem] max-w-[22rem] break-all`}>
               {r.url}
               <span className="block text-xs text-ink-soft">
-                {r.kind === "compare" ? "Comparison" : "Audit"}, {r.mode}
+                {r.kind === "deep" && r.deepId ? (
+                  <Link href={`/admin/deep/${r.deepId}`}>Deep audit</Link>
+                ) : (
+                  KIND_TEXT[r.kind]
+                )}
+                , {r.mode}
                 {r.units > 1 ? `, counts ${r.units} audits` : ""}
               </span>
             </td>

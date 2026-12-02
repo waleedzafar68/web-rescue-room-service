@@ -131,7 +131,7 @@ export async function LogsBody({ searchParams }: { searchParams: SearchParams })
         ) : (
           <>
             <Select name="status" label="Status" value={p("status")} options={(["running", "done", "failed", "refused"] as const).map((x) => [x, x])} />
-            <Select name="kind" label="Kind" value={p("kind")} options={[["audit", "Audit"], ["compare", "Comparison"]]} />
+            <Select name="kind" label="Kind" value={p("kind")} options={[["audit", "Audit"], ["compare", "Comparison"], ["deep", "Deep audit"]]} />
             <Select name="model" label="Model" value={p("model")} options={MODEL_IDS.map((m) => [m, MODELS[m].displayName])} />
             <Text name="user" label="User id" value={p("user")} />
             <Select name="group" label="Group" value={p("group")} options={groups.map((g) => [g.id, g.name])} />

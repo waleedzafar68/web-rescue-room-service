@@ -1,12 +1,12 @@
 // Runs before every matched request. With Clerk configured it is Clerk's middleware, which auth()
 // in route handlers and server components needs. Its only check of its own is a convenience: a
-// signed-out visitor to /account or /admin is sent to /sign-in. It is not the security boundary:
+// signed-out visitor to /account, /admin or /deep is sent to /sign-in. It is not the security boundary:
 // every page and route under them calls getUser() or requireAdmin() itself.
 
 import { clerkMiddleware } from "@clerk/nextjs/server";
 import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
 
-const PRIVATE = /^\/(account|admin)(\/|$)/;
+const PRIVATE = /^\/(account|admin|deep)(\/|$)/;
 
 function toSignIn(req: NextRequest): NextResponse {
   const url = new URL("/sign-in", req.url);

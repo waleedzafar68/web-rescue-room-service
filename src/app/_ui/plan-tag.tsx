@@ -27,13 +27,14 @@ function BandHead({ kind, count }: { kind: BandKind; count?: number }) {
   );
 }
 
-function ItemMeta({ item, titleOf }: { item: PlanItem; titleOf: (id: string) => string | undefined }) {
+function ItemMeta({ item, titleOf, note }: { item: PlanItem; titleOf: (id: string) => string | undefined; note?: string | null }) {
   const after = item.dependsOn.map(titleOf).filter(Boolean);
   return (
     <p className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-ink-soft">
       <Sev s={item.severity} />
       <span>{ROOM_TITLES[item.room]}</span>
       <span>{EFFORT_LABELS[item.effort]}</span>
+      {note && <span>{note}</span>}
       {after.length > 0 && <span>Do after: {after.join("; ")}</span>}
     </p>
   );
@@ -53,11 +54,15 @@ export function PlanTag({
   host,
   progress,
   knownFindings,
+  headingId = "plan-h",
+  itemNote,
 }: {
   plan: ActionPlan | null;
   host: string;
   progress: string;
   knownFindings: Set<string>;
+  headingId?: string; // a page showing two tags gives each its own
+  itemNote?: (findingId: string) => string | null; // an extra line per item (a deep audit's pages line)
 }) {
   const [allLater, setAllLater] = useState(false);
   const all = plan ? [...plan.now, ...plan.next, ...plan.later] : [];
@@ -65,11 +70,11 @@ export function PlanTag({
   const later = plan ? (allLater ? plan.later : plan.later.slice(0, 5)) : [];
 
   return (
-    <section aria-labelledby="plan-h" className="tag">
+    <section aria-labelledby={headingId} className="tag">
       <span className="tag-hole" aria-hidden="true" />
       <div className="px-5 pb-5">
         <p className="text-sm font-bold break-words">Repair plan for {host}</p>
-        <h2 id="plan-h" className="sign mt-1 text-5xl">
+        <h2 id={headingId} className="sign mt-1 text-5xl">
           {plan ? VERDICT_NAMES[plan.verdict] : "Being examined"}
         </h2>
         {plan ? (
@@ -98,7 +103,7 @@ export function PlanTag({
             <li key={item.findingId}>
               <p className="text-xl leading-snug font-bold">{item.title}</p>
               <p className="mt-1">{item.why}</p>
-              <ItemMeta item={item} titleOf={titleOf} />
+              <ItemMeta item={item} titleOf={titleOf} note={itemNote?.(item.findingId)} />
               <details className="mt-1.5 text-sm">
                 <summary className="font-bold">
                   <span className="disclose" />
@@ -134,7 +139,7 @@ export function PlanTag({
                 </div>
               </details>
               <div className="pl-[1.1em]">
-                <ItemMeta item={item} titleOf={titleOf} />
+                <ItemMeta item={item} titleOf={titleOf} note={itemNote?.(item.findingId)} />
               </div>
             </li>
           ))}
@@ -150,7 +155,9 @@ export function PlanTag({
           {later.map((item) => (
             <li key={item.findingId} className="leading-snug">
               <span className="font-bold">{item.title}</span>{" "}
-              <span className="text-sm text-ink-soft">({ROOM_TITLES[item.room]})</span>
+              <span className="text-sm text-ink-soft">
+                ({[ROOM_TITLES[item.room], itemNote?.(item.findingId)].filter(Boolean).join("; ")})
+              </span>
             </li>
           ))}
         </ul>

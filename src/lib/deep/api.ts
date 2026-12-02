@@ -6,7 +6,7 @@ import "server-only";
 import { z } from "zod";
 import type { Actor } from "@/lib/audit-log";
 import { isAllowListedAdmin, type User } from "@/lib/auth";
-import type { Db } from "@/lib/db";
+import type { Db, Q } from "@/lib/db";
 import { budgetExhausted, normalizeUrl, recordedOnly } from "@/lib/guard";
 import { reserveRun, settleRun } from "@/lib/ledger";
 import { refusalText, type Refusal } from "@/lib/limits";
@@ -15,8 +15,10 @@ import { defaultProfile, MODEL_IDS, MODELS, modelsOf, type ModelId } from "@/lib
 import { formatUsd, isUsd, microsUp, parseUsd } from "@/lib/money";
 import { DEEP_MODES, DEEP_PAGE_CHOICES, type DeepErrorBody, type DeepErrorCode, type DeepStartResponse } from "./contracts";
 import { deepEstimate, deepEstimateByModel } from "./estimate";
+import { htmlToPdf } from "./pdf";
+import { deepReportHtml, pdfFooterHtml, pdfHeaderHtml } from "./report-html";
 import { cancelLocal, DEEP_MAX_ACTIVE, kickDeepRunner } from "./runner";
-import { isDeepId } from "./store";
+import { getDeepPdfData, isDeepId, type DeepAccessor } from "./store";
 
 export const JSON_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
 export const MAX_BODY_BYTES = 4_096;
@@ -152,4 +154,32 @@ export async function cancelDeepAudit(db: Db, userId: string, id: string): Promi
   }
   const [exists] = await db`select 1 from deep_audits where id = ${id}::uuid and user_id = ${userId}`;
   return exists ? deepError(409, "not_cancellable", "This deep audit has already finished.") : deepError(404, "not_found", "There is no such deep audit.");
+}
+
+// One PDF at a time per person ("user:<id>" or "admin:<id>"), on globalThis because the owner and admin
+// routes are separate bundles.
+const gPdf = globalThis as { __wrrPdfUsers?: Set<string> };
+const pdfUsers = (gPdf.__wrrPdfUsers ??= new Set<string>());
+
+// GET /api/deep/[id]/pdf and GET /admin/deep/[id]/pdf after the route's own auth check. key: whose
+// download this is, for the one-at-a-time rule.
+export async function deepPdf(db: Q, id: string, who: DeepAccessor, key: string): Promise<Response> {
+  if (pdfUsers.has(key)) return respond(deepError(429, "pdf_busy", "A PDF is already being made for you. Try again when it has downloaded."));
+  pdfUsers.add(key);
+  try {
+    const data = await getDeepPdfData(db, id, who);
+    if (!data) return respond(deepError(404, "not_found", "There is no such deep audit."));
+    const r = data.view.report;
+    if (!r) return respond(deepError(409, "not_ready", "This deep audit has no report yet."));
+    const out = await htmlToPdf(deepReportHtml(data), { headerHtml: pdfHeaderHtml(r.site), footerHtml: pdfFooterHtml() });
+    if (!out) return respond(deepError(503, "pdf_unavailable", "The PDF cannot be made on this server right now. The report page has the same content."));
+    if (out.blocked > 0) console.warn(`[pdf] blocked ${out.blocked} request(s)`);
+    const name = `deep-audit-${r.site.toLowerCase().replace(/[^a-z0-9.-]/g, "")}-${r.generatedAt.slice(0, 10)}.pdf`;
+    return new Response(new Uint8Array(out.pdf), {
+      status: 200,
+      headers: { ...JSON_HEADERS, "content-type": "application/pdf", "content-disposition": `attachment; filename="${name}"` },
+    });
+  } finally {
+    pdfUsers.delete(key);
+  }
 }

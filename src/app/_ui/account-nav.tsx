@@ -56,6 +56,11 @@ export function AccountNav({ state }: { state: MeState }) {
     );
   return (
     <>
+      {state.me.usage?.deep.allowed && (
+        <Link href="/deep" prefetch={false} className="underline">
+          Deep audit
+        </Link>
+      )}
       <Link href="/account" prefetch={false} className="underline">
         Your account
       </Link>

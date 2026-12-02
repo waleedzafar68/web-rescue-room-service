@@ -1,10 +1,10 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getLimitsMatrix, InputError, listGroups } from "@/lib/admin";
+import { getDeepAuditsLimit, getLimitsMatrix, InputError, listGroups } from "@/lib/admin";
 import { getDb } from "@/lib/db";
 import { timeText } from "../_lib/format";
 import { adminPage } from "../_lib/gate";
-import { CreateGroupForm, DeleteGroupForm, RenameGroupForm } from "../_ui/forms";
+import { CreateGroupForm, DeepAuditsForm, DeleteGroupForm, RenameGroupForm } from "../_ui/forms";
 import { AdminFrame, NoDatabase, Notice, TableRegion, td, th } from "../_ui/frame";
 import { LimitsTable } from "../_ui/matrix";
 import type { SearchParams } from "./users";
@@ -100,6 +100,7 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
   const group = groups.find((g) => g.id === id);
   if (!group) notFound();
   const def = groups.find((g) => g.isDefault)!;
+  const deep = await getDeepAuditsLimit(db, "group", id);
 
   return (
     <AdminFrame section="groups" who={who} title={group.name}>
@@ -117,6 +118,14 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
           This group&apos;s own levels. A model turned off at the global level stays off unless this group turns it on for that model. The $ total per day is the group&apos;s shared pool.
         </p>
         <LimitsTable matrix={matrix} />
+      </section>
+
+      <section aria-labelledby="deep-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+        <h2 id="deep-h" className="sign text-2xl">
+          Deep audits
+        </h2>
+        <p className="mt-1 max-w-3xl text-sm text-ink-soft">How many deep audits (a crawl of a whole site) one member may start a day. Empty inherits the global number.</p>
+        <DeepAuditsForm scope="group" groupId={group.id} view={deep} />
       </section>
 
       <section aria-labelledby="rename-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">

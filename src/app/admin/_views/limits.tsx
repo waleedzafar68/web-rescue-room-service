@@ -1,7 +1,7 @@
-import { getLimitsMatrix, getSettings, listGroups } from "@/lib/admin";
+import { getDeepAuditsLimit, getLimitsMatrix, getSettings, listGroups } from "@/lib/admin";
 import { getDb } from "@/lib/db";
 import { adminPage } from "../_lib/gate";
-import { NewUserGroupForm } from "../_ui/forms";
+import { DeepAuditsForm, NewUserGroupForm } from "../_ui/forms";
 import { AdminFrame, NoDatabase } from "../_ui/frame";
 import { LimitsTable } from "../_ui/matrix";
 
@@ -15,7 +15,7 @@ export async function LimitsBody() {
         <NoDatabase />
       </AdminFrame>
     );
-  const [matrix, settings, groups] = await Promise.all([getLimitsMatrix(db, "global"), getSettings(db), listGroups(db)]);
+  const [matrix, settings, groups, deep] = await Promise.all([getLimitsMatrix(db, "global"), getSettings(db), listGroups(db), getDeepAuditsLimit(db, "global")]);
 
   return (
     <AdminFrame section="limits" who={who} title="Limits">
@@ -24,6 +24,14 @@ export async function LimitsBody() {
         the per-user and group caps say.
       </p>
       <LimitsTable matrix={matrix} />
+
+      <section aria-labelledby="deep-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+        <h2 id="deep-h" className="sign text-2xl">
+          Deep audits
+        </h2>
+        <p className="mt-1 max-w-3xl text-sm text-ink-soft">How many deep audits (a crawl of a whole site) one user may start a day, unless their group sets its own number.</p>
+        <DeepAuditsForm scope="global" groupId={null} view={deep} />
+      </section>
 
       <section aria-labelledby="newuser-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
         <h2 id="newuser-h" className="sign text-2xl">

@@ -58,6 +58,11 @@ describe("withRemaining", () => {
     expect(withRemaining(usage({ today: { usd: "1.200000", audits: 9, limitUsd: "1.000000", limitAudits: 5 } })).remaining).toMatchObject({ todayUsd: "0.000000", todayAudits: 0 });
     expect(u).not.toHaveProperty("recentRuns");
   });
+
+  it("passes the deep audit access through", () => {
+    const deep = { allowed: true, perDay: 2, usedToday: 1, activeId: "6f1c2f0e-1d2b-4c3a-9e8f-0a1b2c3d4e5f" };
+    expect(withRemaining(usage({ deep })).deep).toEqual(deep);
+  });
 });
 
 describe("resetText", () => {

@@ -9,7 +9,7 @@ import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense, type ReactNode } from "react";
 import { getMyUsage, type MyUsage, type RunView as RunRecord } from "@/lib/admin";
-import { getUser } from "@/lib/auth";
+import { getUser, isAllowListedAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { MODELS, isModelId } from "@/lib/models";
 import { accountBlock, resetText, withRemaining, withReset, type MeModel } from "../_ui/account";
@@ -44,7 +44,13 @@ const WHY: Record<string, string> = {
   store: "usage limits could not be checked",
   aborted: "the page was closed before it finished",
   unreachable: "the site could not be reached",
-  internal: "something went wrong on our side",
+  internal: "the server could not finish it",
+  deep_audits: "the daily deep audit limit was reached",
+  deep_share: "a deep audit may use at most half of what is left of the daily AI budget",
+  deep_active: "another deep audit was already running",
+  cancelled: "it was cancelled",
+  abandoned: "the server stopped before it finished",
+  queue_expired: "it waited too long to start",
 };
 
 function Cell({ k, v, sub }: { k: string; v: string; sub?: string }) {
@@ -120,7 +126,16 @@ function RunItem({ r }: { r: RunRecord }) {
         <span className="text-sm text-ink-soft">{when(r.startedAt)}</span>
       </p>
       <p className="mt-0.5 text-sm">
-        {r.kind === "compare" ? "Comparison" : "Audit"}, {r.mode === "live" ? "live" : "code only"}: {r.models.map(name).join(", ") || "no AI"}
+        {r.kind === "deep" && r.deepId ? (
+          <Link href={`/deep/${r.deepId}`} prefetch={false} className="font-bold">
+            Deep audit
+          </Link>
+        ) : r.kind === "compare" ? (
+          "Comparison"
+        ) : (
+          "Audit"
+        )}
+        , {r.mode === "live" ? "live" : "code only"}: {r.models.map(name).join(", ") || "no AI"}
       </p>
       <p className="mt-0.5 text-sm">
         <span className="font-bold">{STATUS[r.status]}</span>
@@ -175,6 +190,20 @@ async function AccountBody() {
           <li>Daily limits: {resetText("audits", now)}</li>
           <li>Monthly limit: {resetText("user_month", now)}</li>
           <li>Days and months are counted in UTC. A run in progress counts at the most it can cost until it finishes.</li>
+          <li>
+            Deep audits:{" "}
+            {u.deep.allowed || isAllowListedAdmin(user) ? (
+              <>
+                {u.deep.perDay > 0 ? `${u.deep.perDay} a day, ${u.deep.usedToday} used today. ` : `${u.deep.usedToday} used today. `}
+                <Link href="/deep" prefetch={false}>
+                  Start or open one
+                </Link>
+                .
+              </>
+            ) : (
+              "Not available for your account."
+            )}
+          </li>
         </ul>
       </section>
 
