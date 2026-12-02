@@ -7,6 +7,7 @@
 
 import "server-only";
 import { z } from "zod";
+import { ANON_USER_ID } from "./anonymous";
 import { writeAudit, type Actor } from "./audit-log";
 import type { UserDirectory, DirectoryUser } from "./clerk";
 import type { Db, Q } from "./db";
@@ -92,6 +93,7 @@ export interface GroupView {
   description: string;
   isDefault: boolean;
   isNewUserGroup: boolean; // where first-time users go (the default group unless a setting says otherwise)
+  isAnonymous: boolean; // the built-in group of audits without an account (migration 0007): no real user joins it
   createdAt: string;
   members: number;
 }
@@ -177,6 +179,10 @@ function isUniqueViolation(err: unknown): boolean {
 
 async function groupExists(q: Q, id: string): Promise<boolean> {
   return (await q`select 1 from groups where id = ${id}::uuid`).length > 0;
+}
+
+async function isAnonymousGroup(q: Q, id: string): Promise<boolean> {
+  return (await q`select 1 from groups where id = ${id}::uuid and anonymous`).length > 0;
 }
 
 const USER_COLUMNS = (q: Q) => q`
@@ -322,6 +328,8 @@ export async function setUserGroup(db: Db, actor: Actor, input: { userId: string
   return db.begin(async (tx) => {
     const existed = await readUser(tx, v.userId);
     if (!(await groupExists(tx, v.groupId))) throw new InputError("That group does not exist.", 404);
+    if (await isAnonymousGroup(tx, v.groupId)) throw new InputError("Only visitors without an account are in the Anonymous group.", 409);
+    if (v.userId === ANON_USER_ID) throw new InputError("This is the system user for audits without an account; it stays in the Anonymous group.", 409);
     const before = await lockUser(tx, v.userId);
     await tx`update users set group_id = ${v.groupId}::uuid where id = ${v.userId}`;
     const after = (await readUser(tx, v.userId))!;
@@ -349,9 +357,18 @@ export async function setUserStatus(db: Db, actor: Actor, input: { userId: strin
 export async function listGroups(db: Q): Promise<GroupView[]> {
   const newUser = await newUserGroupId(db);
   const rows = await db`
-    select g.id::text as id, g.name, g.description, g.is_default, g.created_at, (select count(*) from users u where u.group_id = g.id)::int as members
+    select g.id::text as id, g.name, g.description, g.is_default, g.anonymous, g.created_at, (select count(*) from users u where u.group_id = g.id)::int as members
     from groups g order by g.is_default desc, g.name`;
-  return rows.map((r) => ({ id: r.id, name: r.name, description: r.description, isDefault: r.is_default, isNewUserGroup: r.id === newUser, createdAt: iso(r.created_at)!, members: r.members }));
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    isDefault: r.is_default,
+    isNewUserGroup: r.id === newUser,
+    isAnonymous: r.anonymous,
+    createdAt: iso(r.created_at)!,
+    members: r.members,
+  }));
 }
 
 async function readGroup(q: Q, id: string): Promise<GroupView> {
@@ -403,6 +420,7 @@ export async function deleteGroup(db: Db, actor: Actor, input: { groupId: string
   return db.begin(async (tx) => {
     const before = await readGroup(tx, v.groupId);
     if (before.isDefault) throw new InputError("The default group cannot be deleted.", 409);
+    if (before.isAnonymous) throw new InputError("The Anonymous group cannot be deleted: audits without an account run in it.", 409);
     const limits = (await readLimitRows(tx, v.groupId)).filter((r) => r.scope === "group").map((r) => ({ modelId: r.modelId, ...limitsView(r) }));
     const moved = await tx`update users set group_id = (select id from groups where is_default) where group_id = ${v.groupId}::uuid returning id`;
     const resetNewUser = before.isNewUserGroup && (await readSettings(tx)).newUserGroupId === v.groupId;
@@ -580,6 +598,7 @@ export async function updateSettings(db: Db, actor: Actor, input: z.input<typeof
     await tx`select 1 from settings for update`;
     const before = await readSettings(tx);
     if (v.newUserGroupId && !(await groupExists(tx, v.newUserGroupId))) throw new InputError("That group does not exist.", 404);
+    if (v.newUserGroupId && (await isAnonymousGroup(tx, v.newUserGroupId))) throw new InputError("New users cannot join the Anonymous group.", 409);
     const changed = (Object.keys(v) as (keyof typeof SETTING_KEYS)[]).filter((k) => v[k] !== undefined);
     for (const k of changed)
       await tx`

@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getDeepAuditsLimit, getLimitsMatrix, InputError, listGroups } from "@/lib/admin";
+import { ANON_AUDITS_PER_VISITOR_DAY } from "@/lib/anonymous";
 import { getDb } from "@/lib/db";
 import { timeText } from "../_lib/format";
 import { adminPage } from "../_lib/gate";
@@ -61,7 +62,7 @@ export async function GroupsBody({ searchParams }: { searchParams: SearchParams 
               <td className={`${td} min-w-[14rem]`}>{g.description || "—"}</td>
               <td className={`${td} figures text-right text-lg`}>{g.members}</td>
               <td className={td}>
-                {[g.isDefault && "Default", g.isNewUserGroup && "New users join"].filter(Boolean).join(", ") || "—"}
+                {[g.isDefault && "Default", g.isNewUserGroup && "New users join", g.isAnonymous && "Visitors without an account"].filter(Boolean).join(", ") || "—"}
               </td>
               <td className={`${td} whitespace-nowrap`}>{timeText(g.createdAt)}</td>
             </tr>
@@ -108,6 +109,7 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
         <Link href="/admin/groups">Back to groups</Link> · <Link href={`/admin/users?group=${group.id}`}>{group.members} {group.members === 1 ? "member" : "members"}</Link>
         {group.isDefault && " · the default group"}
         {group.isNewUserGroup && " · new users join it"}
+        {group.isAnonymous && " · visitors who are not signed in"}
       </p>
 
       <section aria-labelledby="limits-h" className="mt-6">
@@ -117,16 +119,25 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
         <p className="mt-1 max-w-3xl text-sm text-ink-soft">
           This group&apos;s own levels. A model turned off at the global level stays off unless this group turns it on for that model. The $ total per day is the group&apos;s shared pool.
         </p>
+        {group.isAnonymous && (
+          <p className="mt-2 max-w-3xl">
+            Every visitor who is not signed in runs as one system user here, so audits per user per day is the cap for all of them together, and the $ per user caps are
+            their shared allowance. Audits always use DeepSeek V4.1 Flash. Each visitor may also run {ANON_AUDITS_PER_VISITOR_DAY} a day, one at a time. To turn audits
+            without an account off, set Enabled to off on All models, or audits per user per day to 0.
+          </p>
+        )}
         <LimitsTable matrix={matrix} />
       </section>
 
-      <section aria-labelledby="deep-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
-        <h2 id="deep-h" className="sign text-2xl">
-          Deep audits
-        </h2>
-        <p className="mt-1 max-w-3xl text-sm text-ink-soft">How many deep audits (a crawl of a whole site) one member may start a day. Empty inherits the global number.</p>
-        <DeepAuditsForm scope="group" groupId={group.id} view={deep} />
-      </section>
+      {!group.isAnonymous && (
+        <section aria-labelledby="deep-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
+          <h2 id="deep-h" className="sign text-2xl">
+            Deep audits
+          </h2>
+          <p className="mt-1 max-w-3xl text-sm text-ink-soft">How many deep audits (a crawl of a whole site) one member may start a day. Empty inherits the global number.</p>
+          <DeepAuditsForm scope="group" groupId={group.id} view={deep} />
+        </section>
+      )}
 
       <section aria-labelledby="rename-h" className="mt-8 rounded-[4px] border-2 border-ink bg-sheet p-4">
         <h2 id="rename-h" className="sign text-2xl">
@@ -141,6 +152,8 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
         </h2>
         {group.isDefault ? (
           <p className="mt-2">The default group cannot be deleted: everyone without another group is in it.</p>
+        ) : group.isAnonymous ? (
+          <p className="mt-2">The Anonymous group cannot be deleted: audits without an account run in it.</p>
         ) : (
           <DeleteGroupForm group={group} defaultName={def.name} />
         )}

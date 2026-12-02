@@ -58,7 +58,8 @@ function fromCloudflare(ip: string): boolean {
   return v !== 0 && CLOUDFLARE.check(ip, v === 4 ? "ipv4" : "ipv6");
 }
 
-function ipHash(headers: Headers): string | null {
+// Also the visitor key for audits without an account (src/lib/anonymous.ts).
+export function ipHash(headers: Headers): string | null {
   const ip = clientIp(headers);
   if (!ip) return null;
   return createHmac("sha256", process.env.CLERK_SECRET_KEY?.trim() || "wrr-dev-ip-key").update(ip).digest("hex").slice(0, 32);

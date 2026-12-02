@@ -44,6 +44,7 @@ interface IntakeProps {
   onStart: (b: Body) => void;
   error: string | null;
   signedOut: boolean;
+  anon: boolean; // signed out, with audits without an account on: Flash only, chosen by the server
   url: string;
   setUrl: (u: string) => void;
   model: Choice;
@@ -52,7 +53,7 @@ interface IntakeProps {
   at: Date;
 }
 
-function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, setModel, me, at }: IntakeProps & { compact: boolean }) {
+function Intake({ busy, compact, onStart, error, signedOut, anon, url, setUrl, model, setModel, me, at }: IntakeProps & { compact: boolean }) {
   const [empty, setEmpty] = useState(false);
   const shown = error ?? (empty && !url.trim() ? "Type a website address first, such as yourbusiness.com." : null);
   const c = auditChoices(me, at);
@@ -78,7 +79,7 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
       className={compact ? "flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-end" : "flex flex-col gap-3"}
       onSubmit={(e) => {
         e.preventDefault();
-        if (url.trim()) onStart(chosen === "default" ? { url: url.trim() } : { url: url.trim(), profile: profileOf(chosen) });
+        if (url.trim()) onStart(anon || chosen === "default" ? { url: url.trim() } : { url: url.trim(), profile: profileOf(chosen) });
         else setEmpty(true);
       }}
     >
@@ -106,32 +107,38 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
         <label htmlFor="model" className="block font-bold">
           AI model
         </label>
-        <select
-          id="model"
-          name="model"
-          value={chosen}
-          onChange={(e) => setModel(isModelId(e.target.value) || isConfigId(e.target.value) ? e.target.value : "default")}
-          aria-describedby={notes.length ? "model-help model-limits" : "model-help"}
-          className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base"
-        >
-          <option value="default" disabled={c.defaultDisabled}>
-            Service default (its standard mix){c.defaultDisabled ? ": not available now" : ""}
-          </option>
-          <optgroup label="Configurations: judge and rooms">
-            {c.configs.map((o) => (
-              <option key={o.configId} value={o.configId} disabled={o.disabled}>
-                {label(o.configId)}: {o.disabled ? "not available now" : costText(configProfile(o.configId))}
-              </option>
-            ))}
-          </optgroup>
-          <optgroup label="One model for everything">
-            {c.options.map((o) => (
-              <option key={o.modelId} value={o.modelId} disabled={o.disabled}>
-                {MODELS[o.modelId].displayName}: {o.disabled ? "not available now" : costText({ rooms: o.modelId, judge: o.modelId })}
-              </option>
-            ))}
-          </optgroup>
-        </select>
+        {anon ? (
+          <select id="model" name="model" defaultValue="deepseek-flash" aria-describedby="model-help" className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base">
+            <option value="deepseek-flash">{MODELS["deepseek-flash"].displayName}</option>
+          </select>
+        ) : (
+          <select
+            id="model"
+            name="model"
+            value={chosen}
+            onChange={(e) => setModel(isModelId(e.target.value) || isConfigId(e.target.value) ? e.target.value : "default")}
+            aria-describedby={notes.length ? "model-help model-limits" : "model-help"}
+            className="mt-1 h-13 w-full rounded-[4px] border-2 border-ink bg-sheet px-2 text-base"
+          >
+            <option value="default" disabled={c.defaultDisabled}>
+              Service default (its standard mix){c.defaultDisabled ? ": not available now" : ""}
+            </option>
+            <optgroup label="Configurations: judge and rooms">
+              {c.configs.map((o) => (
+                <option key={o.configId} value={o.configId} disabled={o.disabled}>
+                  {label(o.configId)}: {o.disabled ? "not available now" : costText(configProfile(o.configId))}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="One model for everything">
+              {c.options.map((o) => (
+                <option key={o.modelId} value={o.modelId} disabled={o.disabled}>
+                  {MODELS[o.modelId].displayName}: {o.disabled ? "not available now" : costText({ rooms: o.modelId, judge: o.modelId })}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        )}
         {notes.length > 0 && (
           <ul id="model-limits" className="mt-1 space-y-1 text-sm">
             {notes.map((n) => (
@@ -141,11 +148,17 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
             ))}
           </ul>
         )}
-        {/* Hidden beside the compact form so its fields line up; still read as the select's description. */}
-        <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
-          Cost per audit: a typical run, up to the most one can cost. A configuration names the judge (critic and chair) and the model for the specialists; a single
-          model runs all of them. Scores are computed by code, so they do not change with the model.
-        </p>
+        {anon ? (
+          <p id="model-help" className="mt-1 text-sm">
+            Without an account, audits use {MODELS["deepseek-flash"].displayName}. Sign in to choose another model.
+          </p>
+        ) : (
+          // Hidden beside the compact form so its fields line up; still read as the select's description.
+          <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
+            Cost per audit: a typical run, up to the most one can cost. A configuration names the judge (critic and chair) and the model for the specialists; a single
+            model runs all of them. Scores are computed by code, so they do not change with the model.
+          </p>
+        )}
       </div>
       <div className="flex flex-wrap gap-2">
         <button type="submit" className="btn btn-ink" disabled={busy || liveOff}>
@@ -163,7 +176,7 @@ function Intake({ busy, compact, onStart, error, signedOut, url, setUrl, model, 
     </form>
     {signedOut && (
       <div className="mt-4">
-        <SignInPanel what="A live audit" />
+        <SignInPanel text="Audits without an account are paused right now, so a live audit needs an account." />
       </div>
     )}
     </>
@@ -347,7 +360,8 @@ export function RescueRoom() {
     }
   }
 
-  const intake = { busy, onStart: start, error, signedOut, url, setUrl, model, setModel, me: account.me, at: account.at };
+  const anon = account.state.status === "signed-out" && account.state.anonymous;
+  const intake = { busy, onStart: start, error, signedOut, anon, url, setUrl, model, setModel, me: account.me, at: account.at };
   const known = useMemo(() => new Set(v.rooms.flatMap((r) => r.result?.findings.map((f) => f.id) ?? [])), [v.rooms]);
   const progress = `${reportedCount(v)} of ${AUDIT_ROOM_COUNT} specialists have reported.`;
 

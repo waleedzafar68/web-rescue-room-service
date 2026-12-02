@@ -362,7 +362,7 @@ export function CompareRoom() {
 
         <Picker busy={busy} onStart={start} me={account.me} at={account.at} />
 
-        {signedOut && <SignInPanel what="A comparison" />}
+        {signedOut && <SignInPanel text="A comparison calls paid AI models, so it needs an account." />}
         {refused && !signedOut && (
           <section role="alert" className="rounded-[4px] border-2 border-ink bg-sheet p-5">
             <h2 className="sign text-3xl">The comparison did not run</h2>

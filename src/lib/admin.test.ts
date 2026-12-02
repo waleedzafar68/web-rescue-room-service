@@ -40,10 +40,23 @@ const lastAudit = async (action: string) => (await listAuditLog(t.db, { action, 
 describe("groups", () => {
   it("lists the seeded groups with Free as the default and new-user group", async () => {
     const groups = await listGroups(t.db);
-    expect(groups.map((g) => [g.name, g.isDefault, g.isNewUserGroup])).toEqual([
-      ["Free", true, true],
-      ["Trusted", false, false],
+    expect(groups.map((g) => [g.name, g.isDefault, g.isNewUserGroup, g.isAnonymous])).toEqual([
+      ["Free", true, true, false],
+      ["Anonymous", false, false, true],
+      ["Trusted", false, false, false],
     ]);
+  });
+
+  it("keeps the Anonymous group for visitors without an account: not deletable, no real user, no new users", async () => {
+    const anon = await group("Anonymous");
+    await expect(deleteGroup(t.db, admin, { groupId: anon.id })).rejects.toMatchObject({ status: 409 });
+    await expect(setUserGroup(t.db, admin, { userId: "user_someone", groupId: anon.id })).rejects.toMatchObject({ status: 409 });
+    await expect(setUserGroup(t.db, admin, { userId: "anonymous", groupId: (await group("Free")).id })).rejects.toMatchObject({ status: 409 });
+    await expect(updateSettings(t.db, admin, { newUserGroupId: anon.id })).rejects.toMatchObject({ status: 409 });
+    expect((await t.db`select g.name from users u join groups g on g.id = u.group_id where u.id in ('anonymous', 'user_someone')`).map((r) => r.name)).toEqual(["Anonymous"]);
+    expect((await getSettings(t.db)).newUserGroupId).toBeNull();
+    // Renaming it and editing its limits stay open.
+    expect(await renameGroup(t.db, admin, { groupId: anon.id, description: "Visitors without an account." })).toMatchObject({ isAnonymous: true });
   });
 
   it("creates, renames and refuses a duplicate name, each audit-logged", async () => {

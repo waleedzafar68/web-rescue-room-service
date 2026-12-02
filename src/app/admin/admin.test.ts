@@ -139,7 +139,7 @@ describe("admin actions", () => {
     }
     const settings = await getSettings(t.db);
     expect(settings).toMatchObject({ aiEnabled: true, compareMaxModels: 4, newUserGroupId: null });
-    expect((await listGroups(t.db)).map((g) => g.name)).toEqual(["Free", "Trusted"]);
+    expect((await listGroups(t.db)).map((g) => g.name)).toEqual(["Free", "Anonymous", "Trusted"]);
   });
 
   it("validates the limits form per field and saves only changed knobs", async () => {

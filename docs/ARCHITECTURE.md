@@ -40,7 +40,7 @@ Static data a room ships (phrase lists, marker tables, playbook JSON) goes in it
 
 ## How a run works
 
-1. `POST /api/audit` normalises the URL and applies the guard chain (`src/lib/guard.ts`, `src/lib/auth.ts`, `src/lib/ledger.ts`): forgery rules, a signed-in user (401 otherwise, 403 when suspended), the model profile, the cache for this URL and profile, the provider balance flag, then the ledger's reservation against the admin-configured limits. See "Service: models, cost and quotas" and "Accounts, limits and audit log".
+1. `POST /api/audit` normalises the URL and applies the guard chain (`src/lib/guard.ts`, `src/lib/auth.ts`, `src/lib/ledger.ts`): forgery rules, a signed-in user (403 when suspended) or, signed out, an audit without an account while that tier is on (401 otherwise; see "Audits without an account"), the model profile, the cache for this URL and profile, the provider balance flag, then the ledger's reservation against the admin-configured limits. See "Service: models, cost and quotas" and "Accounts, limits and audit log".
 2. `runAudit` (`src/lib/pipeline.ts`) starts PSI and the guarded page fetch together. A page that is not HTTP 200 HTML on the submitted site ends the run as unreachable before any room starts.
 3. Every room's `collect(ctx)` starts at once. Facts stream to the browser as each finishes. When the server HTML is an empty app shell, the page is rendered once first and the rooms that judge what a visitor sees wait for it (see "Rendering client-side pages").
 4. Scout's `interpret` runs first. Every other room's `interpret` waits for Scout's site type (at most 60 s, then `"other"`). The coach's `interpret` also waits until every other room has collected.
@@ -393,7 +393,7 @@ Every HTTP call is an `LlmCallRecord`: `label` ("content", "critic", "speed:rebu
 
 - The audit form has an "AI model" select: the service default (no profile sent), one of the six configs (sends its profile), or one model for both roles, each with a cost range from `auditCostRange` in `view.ts` (a typical run at the off-peak price, up to `runEstimateUsd`; the typical token counts are a guess until the benchmark measures them). The result shows cost, time, calls and failed calls from the `usage` event.
 - `/compare` (`compare-room.tsx`) posts 2 to 5 configs (`{ configs }`) to `/api/compare`. `compare-view.ts` demultiplexes the stream into one `deriveView` column per entry id; once every column has finished or stopped, `agreedNow` marks NOW items present in every entry's plan (matched by finding id). Scores are shown once, since code computes them.
-- A 401 shows a "Sign in to run live audits" panel linking to `/sign-in` (Clerk's form). Refusals and the code-only spend notices name the limit, from `refusalText()` in `src/lib/limits.ts`.
+- A 401 shows a "Sign in to run live audits" panel linking to `/sign-in` (Clerk's form). Signed out with audits without an account on (`GET /api/me`'s 401 says `anonymous: true`), the audit form runs one instead: its AI model control shows only DeepSeek V4.1 Flash, with a note to sign in to choose another model, and it sends no profile. Refusals and the code-only spend notices name the limit, from `refusalText()` in `src/lib/limits.ts`.
 
 ### Auth and quotas (`src/lib/auth.ts`, `src/lib/ledger.ts`, `src/lib/guard.ts`)
 
@@ -433,7 +433,7 @@ Sign-in is Clerk. Spend caps, groups, settings, the spend ledger and the audit l
 
 | File | What it holds |
 |---|---|
-| `db/migrations/NNNN_name.sql` | Plain numbered SQL migrations. `0001_accounts.sql` is the schema, `0002_seed.sql` the starting groups, limits and settings, `0003_model_units.sql` per-model audit units, `0004_free_description.sql` drops a stale Opus figure from the seeded Free description. Add a new file for every change; never edit an applied one. |
+| `db/migrations/NNNN_name.sql` | Plain numbered SQL migrations. `0001_accounts.sql` is the schema, `0002_seed.sql` the starting groups, limits and settings, `0003_model_units.sql` per-model audit units, `0004_free_description.sql` drops a stale Opus figure from the seeded Free description, `0007_anonymous_tier.sql` seeds the Anonymous group, its limits and its system user. Add a new file for every change; never edit an applied one. |
 | `src/lib/db/index.ts` | `getDb(): Db \| null`, the postgres.js pool (types `Db`, and `Q` for a pool or an open transaction). |
 | `src/lib/db/migrate.ts` | `migrate(db)`: applies pending files once each, one transaction per file, recorded in `schema_migrations`, serialised by an advisory lock. Runs at server start (`src/instrumentation.ts`, retried in the background with backoff from 5 s to 5 min until it succeeds; the ledger refuses every reservation until then) and from `npm run db:migrate`. |
 | `src/lib/db/pglite.ts`, `src/lib/db/testing.ts` | postgres.js over an in-process PGlite; `testDb()` gives a fresh migrated database per call for tests. |
@@ -474,7 +474,7 @@ The old `SERVICE_AUDITS_PER_USER_PER_DAY`, `SERVICE_USER_DAILY_USD`, `SERVICE_DA
 
 | Table | Columns and rules |
 |---|---|
-| `groups` | `id uuid`, `name` (unique, 1 to 60 chars), `description`, `is_default`, `created_at`. A partial unique index allows one default group; the seed creates it (Free) and nothing clears the flag or deletes that group. |
+| `groups` | `id uuid`, `name` (unique, 1 to 60 chars), `description`, `is_default`, `created_at`. A partial unique index allows one default group; the seed creates it (Free) and nothing clears the flag or deletes that group. `anonymous` (migration 0007) marks the one Anonymous group (see "Audits without an account"). |
 | `users` | `id` (Clerk user id), `email` (stored at first sight), `created_at` (first seen), `last_seen_at`, `group_id`, `status` (`active` or `suspended`), `status_reason`. |
 | `limits` | `scope` (`global` or `group`), `group_id` (null for global), `model_id` (null: all models), knobs `enabled`, `audits_per_user_day`, `usd_per_user_day`, `usd_per_user_month`, `usd_total_day` (null: inherit), plus `deep_audits_per_user_day` (migration 0005, read only on a level's all-models row, outside the matrix's knobs; see "Deep audits"), `updated_at`, `updated_by`. Unique `NULLS NOT DISTINCT (scope, group_id, model_id)`. A group's rows are deleted with it. A row for a model no longer in `MODEL_IDS` is ignored. |
 | `settings` | `key`, `value jsonb`, `updated_at`, `updated_by`. Keys: `ai_enabled` (boolean, the kill switch), `compare_max_models` (entries per comparison, 1 to 6), `new_user_group_id` (group id or null for the default group). |
@@ -525,7 +525,7 @@ Mutations take `(db, actor, input)`: `db` from `getDb()` (show a "database not c
 | `getUserDetail(db, directory, userId)` | `{ user: AdminUser, limits: { modelId, label, effective }[], recentRuns: RunView[] }` or null when neither Clerk nor the database knows the id. Limits are the user's group's (the new-user group's if never seen). |
 | `setUserGroup(db, actor, { userId, groupId })` | `UserRecord` (`id`, `email`, `groupId`, `groupName`, `status`, `statusReason`, `firstSeenAt`, `lastSeenAt`). Creates the row for a signed-up user not seen yet. Audit `user.group`. |
 | `setUserStatus(db, actor, { userId, status: "active" \| "suspended", reason? })` | `UserRecord`. Suspension takes effect on the user's next request. Audit `user.status`. |
-| `listGroups(db)` | `GroupView[]`: `id`, `name`, `description`, `isDefault`, `isNewUserGroup`, `createdAt`, `members`; default first, then by name. |
+| `listGroups(db)` | `GroupView[]`: `id`, `name`, `description`, `isDefault`, `isNewUserGroup`, `isAnonymous`, `createdAt`, `members`; default first, then by name. The Anonymous group cannot be deleted, no user can be moved into it (nor the system user out), and it cannot be the new-user group (409 each). |
 | `createGroup(db, actor, { name, description? })` | `GroupView`; 409 on a duplicate name. Audit `group.create`. |
 | `renameGroup(db, actor, { groupId, name?, description? })` | `GroupView`. Audit `group.rename`. |
 | `deleteGroup(db, actor, { groupId })` | `{ movedUsers, groups }`. 409 for the default group. Members move to the default group, the group's limit rows go (they are in the audit row's `before`), and `new_user_group_id` resets if it pointed there. Audit `group.delete`, whose `after` names the moved users (`movedUserIds`). |
@@ -574,6 +574,16 @@ Audit actions: `user.first_seen`, `user.group`, `user.status`, `group.create`, `
   On Postgres 16 this role ran the reservation, settlement, admin and audit-log flows, and got "permission denied" for UPDATE, DELETE and TRUNCATE on `audit_log` and "must be owner" for disabling or dropping its trigger. Migrations as this role fail ("permission denied for schema public"), hence `MIGRATE_DATABASE_URL`. The `alter default privileges` lines apply to tables the owner creates later, so a new table needs no new grant; a later migration that adds an append-only table must revoke from `wrr_app` itself. Superuser credentials can still do anything: keep them out of the app's environment once `MIGRATE_DATABASE_URL` is set, or copy the log to an external sink.
 - The kill switch (`ai_enabled = false`) and a lowered cap stop new reservations only: a run that already reserved keeps going until it finishes (at most `maxDuration`, 300 s) and stays within its reservation.
 - A deep audit outlives that 300 s, so it re-reads the switches (the kill switch, the user's suspension, each model's `enabled`, a used-up provider balance) before every AI page and before the site plan. Turning AI off stops a deep audit's spending within one page, at most 5 minutes (`PAGE_HARD_MS`); the rest of its pages run code-only. A suspension cancels it.
+
+## Audits without an account
+
+A visitor who is not signed in may run the normal single-page audit (`POST /api/audit` with a `url`), and nothing else: comparisons, deep audits, the account page and the admin stay signed-in only, and the recorded example stays open as before. The code is `src/lib/anonymous.ts` and the route; migration `0007_anonymous_tier.sql` seeds the rest, idempotently.
+
+- **One system user.** Every such run is recorded against the user `anonymous` in the built-in Anonymous group (`groups.anonymous`, at most one). The ordinary limits and ledger then cap them: that user's audits per user per day (seeded 100) is the daily cap for every visitor together, its $ per user caps ($10.00 a day, $100.00 a month) are their shared allowance, and their spend counts toward the group's and the service's daily pools like any other run. The group's model rows turn every model but Flash off, and Flash inherits the group's Enabled.
+- **Flash only.** The server runs every role (rooms, critic, chair) on `deepseek-flash` and ignores any `profile` in the body. A cached result for the URL and that profile replays as usual, without a reservation, and counts toward no cap.
+- **Switch.** The tier is on while the group and its active system user exist, Flash is enabled for the group and its audits per day are above zero. Turn it off on `/admin/groups/<Anonymous>` with Enabled off on All models, or 0 audits a day; signed-out visitors then get the 401 sign-in answer, without a deploy.
+- **Per visitor.** The visitor is `ipHash` of the request (the address `audit_log.ip_hash` hashes: CF-Connecting-IP when the peer is Cloudflare, else Railway's X-Real-IP, else the last X-Forwarded-For hop), never the IP itself. One audit in flight per visitor (`acquireSlot` with a max of 1; a second answers 429) and `ANON_AUDITS_PER_VISITOR_DAY` (3) a UTC day, counted in memory when the reservation succeeds and taken back for an unreachable site. That count resets on a deploy and is per instance.
+- **Refusals.** The group's audits cap streams `rate_limited` "Today's free audits without an account are used up. Sign in to run one, or try the recorded example." and the per-visitor cap "You have used today's free audits without an account. Sign in to run more.", each followed by the recorded run, as the signed-in daily limit does. A spend cap makes the run code-only, as for anyone.
 
 ## Deep audits
 

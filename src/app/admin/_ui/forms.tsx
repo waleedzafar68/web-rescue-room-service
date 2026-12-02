@@ -101,7 +101,7 @@ export function CompareMaxForm({ value, max }: { value: number; max: number }) {
   );
 }
 
-export function NewUserGroupForm({ groups, value }: { groups: Pick<GroupView, "id" | "name" | "isDefault">[]; value: string | null }) {
+export function NewUserGroupForm({ groups, value }: { groups: Pick<GroupView, "id" | "name" | "isDefault" | "isAnonymous">[]; value: string | null }) {
   const [state, action, pending] = useActionState(setNewUserGroup, INITIAL);
   const def = groups.find((g) => g.isDefault);
   return (
@@ -113,7 +113,7 @@ export function NewUserGroupForm({ groups, value }: { groups: Pick<GroupView, "i
         <select id="new-user-group" name="groupId" defaultValue={v(state, "groupId", value ?? "")} className={`${input} mt-1`} aria-invalid={!!err(state, "groupId")} aria-describedby={described(state, "groupId", "new-user-group")}>
           <option value="">The default group{def ? ` (${def.name})` : ""}</option>
           {groups
-            .filter((g) => !g.isDefault)
+            .filter((g) => !g.isDefault && !g.isAnonymous)
             .map((g) => (
               <option key={g.id} value={g.id}>
                 {g.name}
@@ -268,7 +268,7 @@ export function DeepAuditsForm({ scope, groupId, view }: { scope: "global" | "gr
 // Users
 // ---------------------------------------------------------------------------------------------
 
-export function UserGroupForm({ userId, groups, groupId }: { userId: string; groups: Pick<GroupView, "id" | "name">[]; groupId: string | null }) {
+export function UserGroupForm({ userId, groups, groupId }: { userId: string; groups: Pick<GroupView, "id" | "name" | "isAnonymous">[]; groupId: string | null }) {
   const [state, action, pending] = useActionState(changeUserGroup, INITIAL);
   return (
     <form action={action} className="flex flex-wrap items-end gap-3">
@@ -279,11 +279,13 @@ export function UserGroupForm({ userId, groups, groupId }: { userId: string; gro
         </label>
         <select id="user-group" name="groupId" defaultValue={v(state, "groupId", groupId ?? "")} required className={`${input} mt-1`} aria-invalid={!!err(state, "groupId")} aria-describedby={described(state, "groupId", "user-group")}>
           {!groupId && <option value="">Choose a group</option>}
-          {groups.map((g) => (
-            <option key={g.id} value={g.id}>
-              {g.name}
-            </option>
-          ))}
+          {groups
+            .filter((g) => !g.isAnonymous)
+            .map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.name}
+              </option>
+            ))}
         </select>
         <FieldError id="user-group-err" msg={err(state, "groupId")} />
       </div>
