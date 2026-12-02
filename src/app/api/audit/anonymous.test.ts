@@ -71,6 +71,13 @@ async function events(res: Response, stop?: (e: StreamEvent) => boolean): Promis
   }
 }
 const isRun = (e: StreamEvent) => e.type === "run";
+const keyOf = (ip: string) => visitorKey(new Request("https://app.example/", { headers: from(ip) }));
+// The analytics rows for a URL, once n have been written (the route does not await them).
+async function requests(url: string, n = 1) {
+  const rows = () => t.db`select user_id, visitor, outcome, run_id::text as run_id from audit_requests where url = ${url} order by id`;
+  await vi.waitFor(async () => expect(await rows()).toHaveLength(n));
+  return rows();
+}
 
 describe("audits without an account", () => {
   it("run on DeepSeek V4.1 Flash for every role, even when the body asks for Opus, recorded against the system user", async () => {
@@ -85,6 +92,14 @@ describe("audits without an account", () => {
       select r.user_id, r.group_id::text as group_id, r.mode, r.status, r.models, array_agg(c.model_id) as costed
       from runs r join run_model_costs c on c.run_id = r.id where r.url = 'https://first.example/' group by r.id`;
     expect(run).toEqual({ user_id: "anonymous", group_id: anonGroup, mode: "live", status: "done", models: ["deepseek-flash"], costed: ["deepseek-flash"] });
+    // One analytics row with the visitor's keyed hash (never the IP), linked to the run, and the stream saved.
+    const [req] = await requests("https://first.example/");
+    expect(req).toEqual({ user_id: "anonymous", visitor: keyOf("203.0.113.1"), outcome: "live", run_id: expect.any(String) });
+    expect(JSON.stringify(req)).not.toContain("203.0.113.1");
+    // The results are saved after the row, not awaited.
+    const saved = () => t.db`select events from run_results where run_id = ${req.run_id}::uuid`;
+    await vi.waitFor(async () => expect(await saved()).toHaveLength(1));
+    expect((await saved())[0].events.map((e: StreamEvent) => e.type)).toEqual(["run", "done"]);
   });
 
   it("give one visitor 3 a day, then the per-visitor message and the recorded example, while another visitor still gets one", async () => {
@@ -93,7 +108,12 @@ describe("audits without an account", () => {
     expect(fourth[0]).toMatchObject({ type: "error", code: "rate_limited", fatal: false, message: "You have used today's free audits without an account. Sign in to run more." });
     expect(fourth[1]).toMatchObject({ type: "run", mode: "recorded" });
     expect(seen.some((s) => s.url === "https://visitor4.example/")).toBe(false);
+    expect(await requests("https://visitor4.example/")).toEqual([{ user_id: "anonymous", visitor: keyOf("203.0.113.2"), outcome: "visitor-limit", run_id: null }]);
     expect((await events(await post({ url: "https://visitor4.example/" }, from("203.0.113.3")))).map((e) => e.type)).toEqual(["run", "done"]);
+    expect((await requests("https://visitor4.example/", 2)).map((r) => [r.visitor, r.outcome])).toEqual([
+      [keyOf("203.0.113.2"), "visitor-limit"],
+      [keyOf("203.0.113.3"), "live"],
+    ]);
   });
 
   it("give an unreachable site's audit back to the visitor only while the ledger frees the run", async () => {
@@ -102,6 +122,11 @@ describe("audits without an account", () => {
     const unreachable = async (n: number) => (await events(await post({ url: `https://unreachable${n}.example/` }, from(ip)))).map((e) => e.type);
     expect(await unreachable(1)).toEqual(["run", "error"]);
     expect(visitorAudits(key)).toBe(0);
+    // A failed run is recorded as failed. This stub ends without a done event, so nothing is saved; the
+    // real pipeline sends done after an unreachable error, and its short stream is kept.
+    const [failed] = await requests("https://unreachable1.example/");
+    expect(failed).toMatchObject({ outcome: "failed", run_id: expect.any(String) });
+    expect(await t.db`select 1 from run_results where run_id = ${failed.run_id}::uuid`).toHaveLength(0);
     // The system user's uncounted allowance is shared by every visitor; once it is used up, an
     // unreachable run counts toward the day's 100 and so toward the visitor's own 3.
     const [{ n }] = await t.db`select count(*)::int as n from runs where user_id = 'anonymous' and units = 0 and status = 'failed'`;
@@ -138,9 +163,13 @@ describe("audits without an account", () => {
     expect(refused[0]).toMatchObject({ type: "error", code: "rate_limited", fatal: false, message: "Today's free audits without an account are used up. Sign in to run one, or try the recorded example." });
     expect(refused[1]).toMatchObject({ type: "run", mode: "recorded" });
     expect(seen.some((s) => s.url === "https://one-too-many.example/")).toBe(false);
+    const [refusedRow] = await requests("https://one-too-many.example/");
+    expect(refusedRow).toMatchObject({ visitor: keyOf("203.0.113.6"), outcome: "refused", run_id: expect.any(String) });
+    expect(await t.db`select status, error_code from runs where id = ${refusedRow.run_id}::uuid`).toEqual([{ status: "refused", error_code: "audits" }]);
     // first.example ran on Flash in the first test: its cached result replays with no reservation.
     const replayed = await events(await post({ url: "https://first.example/", profile: { rooms: "claude-opus-5-5", judge: "claude-opus-5-5" } }, from("203.0.113.9")));
     expect(replayed.find(isRun)).toMatchObject({ type: "run", url: "https://first.example/", cachedFrom: expect.any(String) });
+    expect((await requests("https://first.example/", 2))[1]).toEqual({ user_id: "anonymous", visitor: keyOf("203.0.113.9"), outcome: "cached", run_id: null });
   });
 
   it("answer the sign-in 401 when the admin turns the tier off, by Enabled or by 0 audits a day, within one cache period", async () => {
@@ -173,6 +202,14 @@ describe("audits without an account", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("record a signed-in audit against the user with no visitor, as code-only when the profile has no key", async () => {
+    vi.stubEnv("DEV_AUTH_USER", "user_analytics");
+    vi.stubEnv("SERVICE_DEFAULT_JUDGE_MODEL", "claude-sonnet-5-5");
+    vi.stubEnv("ANTHROPIC_API_KEY", ""); // a Claude judge without a key: the run is code-only
+    expect((await events(await post({ url: "https://signed-in.example/" }, from("203.0.113.11")))).map((e) => e.type)).toEqual(["run", "done"]);
+    expect(await requests("https://signed-in.example/")).toEqual([{ user_id: "user_analytics", visitor: null, outcome: "code-only", run_id: expect.any(String) }]);
   });
 
   it("leave comparisons and deep audits signed-in only", async () => {

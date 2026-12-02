@@ -21,6 +21,8 @@ const { UserBody } = await import("./_views/user");
 const { GroupsBody, GroupBody } = await import("./_views/groups");
 const { LimitsBody } = await import("./_views/limits");
 const { LogsBody } = await import("./_views/logs");
+const { AnalyticsBody } = await import("./_views/analytics");
+const { analyticsDays, latestRequests, topHosts } = await import("./_lib/queries");
 const { capLevel, dayBound, diffLines, usdText } = await import("./_lib/format");
 
 let t: { db: Db; close: () => Promise<void> };
@@ -70,6 +72,7 @@ const pages: [string, string, () => Promise<unknown>][] = [
   ["limits", "/admin/limits", () => LimitsBody()],
   ["logs (audit)", "/admin/logs", () => LogsBody({ searchParams: none })],
   ["logs (runs)", "/admin/logs", () => LogsBody({ searchParams: Promise.resolve({ view: "runs" }) })],
+  ["analytics", "/admin/analytics", () => AnalyticsBody()],
 ];
 
 const NOT_FOUND = { digest: expect.stringContaining("404") };
@@ -110,6 +113,42 @@ describe("admin pages", () => {
     } finally {
       mock.db = t.db;
     }
+  });
+});
+
+describe("audit analytics queries", () => {
+  it("count requests per UTC day, people per host, and show the latest with each run's cost", async () => {
+    const at = new Date("2031-04-10T12:00:00Z");
+    const [run] = await t.db`
+      insert into runs (user_id, kind, url, models, mode, units, status, reserved_usd, cost_usd, started_at)
+      values ('user_member', 'audit', 'https://a.example/', '{deepseek-flash}', 'live', 1, 'done', 0.07, 0.012, '2031-04-10T09:00:00Z') returning id`;
+    await t.db`
+      insert into audit_requests (at, kind, url, host, user_id, visitor, models, outcome, run_id) values
+        ('2031-04-10T09:00:00Z', 'audit', 'https://a.example/', 'a.example', 'user_member', null, '{deepseek-flash}', 'live', ${run.id}::uuid),
+        ('2031-04-10T10:00:00Z', 'audit', 'https://a.example/', 'a.example', 'anonymous', 'aaaaaaaaaaaaaaaa', '{deepseek-flash}', 'cached', null),
+        ('2031-04-10T11:00:00Z', 'audit', 'https://a.example/x', 'a.example', 'anonymous', 'aaaaaaaaaaaaaaaa', '{deepseek-flash}', 'visitor-limit', null),
+        ('2031-04-09T23:59:00Z', 'compare', 'https://b.example/', 'b.example', 'user_member', null, '{deepseek-flash}', 'refused', null),
+        ('2031-03-01T00:00:00Z', 'audit', 'https://old.example/', 'old.example', 'anonymous', 'bbbbbbbbbbbbbbbb', '{deepseek-flash}', 'failed', null)`;
+
+    const days = await analyticsDays(t.db, at);
+    expect(days).toHaveLength(14);
+    expect(days[0]).toEqual({ day: "2031-04-10", requests: 3, signedIn: 1, anonymous: 2, visitors: 1, users: 1, live: 1, codeOnly: 0, cached: 1, limited: 1, failed: 0, usd: "0.012000" });
+    expect(days[1]).toMatchObject({ day: "2031-04-09", requests: 1, signedIn: 1, limited: 1, usd: "0" });
+    expect(days[13]).toMatchObject({ day: "2031-03-28", requests: 0 });
+
+    expect(await topHosts(t.db, at)).toEqual([
+      { host: "a.example", requests: 3, people: 2, lastAt: "2031-04-10T11:00:00.000Z" },
+      { host: "b.example", requests: 1, people: 1, lastAt: "2031-04-09T23:59:00.000Z" },
+    ]);
+    const latest = (await latestRequests(t.db)).filter((r) => r.at.startsWith("2031-"));
+    expect(latest.map((r) => [r.url, r.visitor, r.outcome, r.usd])).toEqual([
+      ["https://a.example/x", "aaaaaaaaaaaaaaaa", "visitor-limit", null],
+      ["https://a.example/", "aaaaaaaaaaaaaaaa", "cached", null],
+      ["https://a.example/", null, "live", "0.012000"],
+      ["https://b.example/", null, "refused", null],
+      ["https://old.example/", "bbbbbbbbbbbbbbbb", "failed", null],
+    ]);
+    await expect(AnalyticsBody()).resolves.toBeTruthy();
   });
 });
 

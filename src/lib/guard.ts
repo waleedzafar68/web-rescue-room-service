@@ -15,7 +15,7 @@ import { assertFetchableUrl, SafeFetchError } from "./safeFetch";
 const CACHE_TTL_LIVE_S = 24 * 3600;
 const CACHE_TTL_CODE_ONLY_S = 3600;
 const BUDGET_FLAG_TTL_S = 3600;
-const MAX_CACHED_BYTES = 900_000; // one run; larger runs are not cached
+export const MAX_CACHED_BYTES = 900_000; // one run; larger runs are not cached
 const MAX_CACHE_TOTAL_BYTES = 50_000_000; // the whole table; the oldest entries go first
 
 // ---------------------------------------------------------------------------------------------

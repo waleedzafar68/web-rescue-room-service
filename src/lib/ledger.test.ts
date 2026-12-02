@@ -91,6 +91,7 @@ describe("reserveRun", () => {
       expect(await reserveRun(t.db, { userId: "user_flood", kind: "audit", url: "https://a.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.1 }, at })).toEqual({
         ok: false,
         refusal: { reason: "suspended" },
+        ...(i < MAX_REFUSED_ROWS_PER_DAY ? { runId: expect.any(String) } : {}), // past the cap there is no row to name
       });
     expect((await t.db`select count(*)::int as n from runs where user_id = 'user_flood'`)[0].n).toBe(MAX_REFUSED_ROWS_PER_DAY);
     expect((await t.db`select count(*)::int as n from audit_log where action = 'run.refused' and actor_id = 'user_flood'`)[0].n).toBe(MAX_REFUSED_ROWS_PER_DAY);
@@ -123,18 +124,18 @@ describe("reserveRun", () => {
     const compare = (models: ModelId[]) =>
       reserveRun(t.db, { userId: "user_counts", kind: "compare", url: "https://a.example/", models, estimateUsd: Object.fromEntries(models.map((m) => [m, 0.01])), at });
     expect(await compare(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5"])).toMatchObject({ ok: true });
-    expect(await compare(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5"])).toEqual({ ok: false, refusal: { reason: "audits", limit: 5, modelId: null } });
+    expect(await compare(["deepseek-flash", "deepseek-v4-pro", "claude-sonnet-5-5"])).toEqual({ ok: false, refusal: { reason: "audits", limit: 5, modelId: null }, runId: expect.any(String) });
     expect(await compare(["deepseek-flash", "deepseek-v4-pro"])).toMatchObject({ ok: true });
   });
 
   it("refuses a suspended user and a disabled model, and audit-logs both", async () => {
     await touchUser(t.db, "user_suspended", async () => null);
     await t.db`update users set status = 'suspended', status_reason = 'abuse report' where id = 'user_suspended'`;
-    expect(await audit("user_suspended", { "deepseek-flash": 0.1 })).toEqual({ ok: false, refusal: { reason: "suspended" } });
-    expect(await audit("user_suspended", {}, { codeOnlyFallback: true })).toEqual({ ok: false, refusal: { reason: "suspended" } }); // not even code-only
+    expect(await audit("user_suspended", { "deepseek-flash": 0.1 })).toEqual({ ok: false, refusal: { reason: "suspended" }, runId: expect.any(String) });
+    expect(await audit("user_suspended", {}, { codeOnlyFallback: true })).toEqual({ ok: false, refusal: { reason: "suspended" }, runId: expect.any(String) }); // not even code-only
 
     // Free has Opus off (the seed); Trusted has it on.
-    expect(await audit("user_free", { "claude-opus-5-5": 1.62 }, { codeOnlyFallback: true })).toEqual({ ok: false, refusal: { reason: "model_disabled", modelId: "claude-opus-5-5" } });
+    expect(await audit("user_free", { "claude-opus-5-5": 1.62 }, { codeOnlyFallback: true })).toEqual({ ok: false, refusal: { reason: "model_disabled", modelId: "claude-opus-5-5" }, runId: expect.any(String) });
     const logs = await t.db`select actor_id, after from audit_log where action = 'run.refused' and actor_id in ('user_suspended', 'user_free') order by id`;
     expect(logs.map((l) => [l.actor_id, l.after.reason])).toEqual([
       ["user_suspended", "suspended"],
@@ -154,6 +155,7 @@ describe("reserveRun", () => {
       expect(await reserveRun(t.db, { userId: "user_kill", kind: "compare", url: "https://a.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.1 }, at: AT })).toEqual({
         ok: false,
         refusal: { reason: "ai_disabled" },
+        runId: expect.any(String),
       });
       const [run] = await t.db`select mode, status, error_code, reserved_usd::text from runs where user_id = 'user_kill' order by started_at, kind`;
       expect(run).toEqual({ mode: "code-only", status: "running", error_code: "ai_disabled", reserved_usd: "0.000000" });

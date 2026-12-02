@@ -216,7 +216,8 @@ export interface Reservation {
   reserved: Partial<Record<ModelId, Micros>>;
 }
 
-export type ReserveResult = { ok: true; reservation: Reservation } | { ok: false; refusal: Refusal };
+// runId on a refusal: the refused runs row, when one was written (not past MAX_REFUSED_ROWS_PER_DAY or on a store error).
+export type ReserveResult = { ok: true; reservation: Reservation } | { ok: false; refusal: Refusal; runId?: string };
 
 const RESERVE_LOCK = 7317002; // live reservations: pg_advisory_xact_lock on this one key
 const USER_LOCK = 7317004; // every reservation: pg_advisory_xact_lock(USER_LOCK, hashtext(user id))
@@ -295,7 +296,7 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
       if (refusal) {
         if (refusal.reason === "suspended" || refusal.reason === "model_disabled")
           await writeAudit(tx, actor, { action: "run.refused", targetType: "run", targetId: run.id, after: { ...refusal, kind: req.kind, models: req.models } });
-        return { ok: false, refusal };
+        return { ok: false, refusal, runId: run.id };
       }
       const ids = Object.keys(reserved);
       if (ids.length)

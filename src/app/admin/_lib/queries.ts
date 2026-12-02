@@ -1,5 +1,6 @@
 // Read-only queries the admin pages need that src/lib/admin.ts does not offer yet: the user list
-// filtered by group or status, audits this month per user, and today's runs by status. Same rules
+// filtered by group or status, audits this month per user, today's runs by status, and the audit
+// analytics page's tables. Same rules
 // as the library: spend is coalesce(cost_usd, reserved_usd) over runs that are not refused, UTC
 // days and months by started_at. Callers have passed adminPage() first.
 
@@ -80,4 +81,98 @@ export async function runCountsToday(db: Db, at: Date): Promise<Record<"running"
   const counts = { running: 0, done: 0, failed: 0, refused: 0 };
   for (const r of rows) counts[r.status as keyof typeof counts] = r.n;
   return counts;
+}
+
+// Audit analytics (audit_requests, migration 0008): one row per audit or comparison request that
+// named a URL. A day's spend is every run started that day, as the overview counts it, not only these
+// requests' runs. Visitor "unknown" (no readable client address) is not counted as a distinct person.
+// UTC days.
+const DAY_MS = 86_400_000;
+
+export interface AnalyticsDay {
+  day: string; // YYYY-MM-DD, UTC
+  requests: number;
+  signedIn: number;
+  anonymous: number;
+  visitors: number; // distinct signed-out visitors
+  users: number; // distinct signed-in users
+  live: number;
+  codeOnly: number;
+  cached: number;
+  limited: number; // visitor-limit or refused
+  failed: number;
+  usd: string;
+}
+
+// The last `days` UTC days, today first, with zeros for days without requests.
+export async function analyticsDays(db: Db, at: Date, days = 14): Promise<AnalyticsDay[]> {
+  const today = periods(at).day;
+  const first = new Date(Date.parse(today) - (days - 1) * DAY_MS).toISOString();
+  const rows = await db`
+    select d::date::text as day,
+      count(a.id)::int as requests,
+      count(a.id) filter (where a.visitor is null)::int as signed_in,
+      count(a.id) filter (where a.visitor is not null)::int as anonymous,
+      count(distinct a.visitor) filter (where a.visitor <> 'unknown')::int as visitors,
+      count(distinct a.user_id) filter (where a.visitor is null)::int as users,
+      count(a.id) filter (where a.outcome = 'live')::int as live,
+      count(a.id) filter (where a.outcome = 'code-only')::int as code_only,
+      count(a.id) filter (where a.outcome = 'cached')::int as cached,
+      count(a.id) filter (where a.outcome in ('visitor-limit', 'refused'))::int as limited,
+      count(a.id) filter (where a.outcome = 'failed')::int as failed,
+      (select coalesce(sum(coalesce(r.cost_usd, r.reserved_usd)), 0) from runs r
+        where r.status <> 'refused' and r.started_at >= d at time zone 'UTC' and r.started_at < (d + interval '1 day') at time zone 'UTC')::text as usd
+    from generate_series(${first.slice(0, 10)}::date, ${today.slice(0, 10)}::date, interval '1 day') d
+    left join audit_requests a on a.at >= ${first}::timestamptz and (a.at at time zone 'UTC')::date = d::date
+    group by d order by d desc`;
+  return rows.map((r) => ({
+    day: r.day,
+    requests: r.requests,
+    signedIn: r.signed_in,
+    anonymous: r.anonymous,
+    visitors: r.visitors,
+    users: r.users,
+    live: r.live,
+    codeOnly: r.code_only,
+    cached: r.cached,
+    limited: r.limited,
+    failed: r.failed,
+    usd: r.usd,
+  }));
+}
+
+export interface HostRow {
+  host: string;
+  requests: number;
+  people: number; // distinct signed-in users plus distinct visitors
+  lastAt: string;
+}
+
+// The most requested hosts over the last `days` UTC days.
+export async function topHosts(db: Db, at: Date, days = 30, limit = 25): Promise<HostRow[]> {
+  const first = new Date(Date.parse(periods(at).day) - (days - 1) * DAY_MS).toISOString();
+  const rows = await db`
+    select host, count(*)::int as requests, count(distinct coalesce('v:' || visitor, 'u:' || user_id)) filter (where visitor is distinct from 'unknown')::int as people, max(at) as last_at
+    from audit_requests where at >= ${first}::timestamptz
+    group by host order by requests desc, last_at desc limit ${limit}`;
+  return rows.map((r) => ({ host: r.host, requests: r.requests, people: r.people, lastAt: (r.last_at as Date).toISOString() }));
+}
+
+export interface RequestRow {
+  id: string;
+  at: string;
+  kind: "audit" | "compare";
+  url: string;
+  userId: string;
+  visitor: string | null;
+  outcome: string;
+  usd: string | null; // null without a runs row
+}
+
+export async function latestRequests(db: Db, limit = 50): Promise<RequestRow[]> {
+  const rows = await db`
+    select a.id::text as id, a.at, a.kind, a.url, a.user_id, a.visitor, a.outcome, coalesce(r.cost_usd, r.reserved_usd)::text as usd
+    from audit_requests a left join runs r on r.id = a.run_id
+    order by a.at desc, a.id desc limit ${limit}`;
+  return rows.map((r) => ({ id: r.id, at: (r.at as Date).toISOString(), kind: r.kind, url: r.url, userId: r.user_id, visitor: r.visitor, outcome: r.outcome, usd: r.usd }));
 }

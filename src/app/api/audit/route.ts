@@ -11,6 +11,7 @@
 // against the admin-configured limits (src/lib/ledger.ts: reserved at the run's worst-case cost,
 // settled with what the run client reports), and only then PSI and the providers.
 
+import { recordRequest, type RequestOutcome } from "@/lib/analytics";
 import { ANON_AUDITS_PER_VISITOR_DAY, ANON_PROFILE, ANON_USER_ID, anonymousGroup, countVisitorAudit, oneAtATime, visitorAudits, visitorKey } from "@/lib/anonymous";
 import { actorFor } from "@/lib/audit-log";
 import { getUser, sessionUserId } from "@/lib/auth";
@@ -21,7 +22,7 @@ import { acquireSlot, trackRun } from "@/lib/inflight";
 import { modelsEnabled, reserveRun, settleRun, settlementOf } from "@/lib/ledger";
 import { refusalText } from "@/lib/limits";
 import { createLlmClient } from "@/lib/llm";
-import { defaultProfile, estimateByModel, parseProfile, providersOf, ROLES } from "@/lib/models";
+import { defaultProfile, estimateByModel, modelsOf, parseProfile, providersOf, ROLES } from "@/lib/models";
 import { runAudit } from "@/lib/pipeline";
 import { defaultRecordedRun, replay } from "@/lib/recorded";
 import { redactSecrets } from "@/lib/secrets";
@@ -108,6 +109,9 @@ export async function POST(request: Request): Promise<Response> {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const untrack = trackRun(abort);
+      // One analytics row per request that named a URL (src/lib/analytics.ts), written before the stream closes.
+      const at = new Date();
+      let rec: { outcome: RequestOutcome; runId?: string | null; events?: StreamEvent[] } = { outcome: "failed" };
       const emit = (e: StreamEvent) => {
         try {
           controller.enqueue(encoder.encode(line(e)));
@@ -136,6 +140,7 @@ export async function POST(request: Request): Promise<Response> {
         const replayable = !db || (user!.groupId !== undefined && (await modelsEnabled(db, user!.groupId, models)));
         const cached = replayable ? await readCache(norm.url, profile) : null;
         if (cached) {
+          rec = { outcome: "cached" };
           await replay(cached.events, emit, {
             maxDurationMs: CACHED_REPLAY_MS,
             signal: abort.signal,
@@ -145,6 +150,7 @@ export async function POST(request: Request): Promise<Response> {
         }
         // A replay above is free; a new run counts toward the visitor's own daily audits.
         if (visitor && visitorAudits(visitor) >= ANON_AUDITS_PER_VISITOR_DAY) {
+          rec = { outcome: "visitor-limit" };
           emit({ type: "error", t: 0, code: "rate_limited", message: "You have used today's free audits without an account. Sign in to run more.", fatal: false });
           await replayRecorded(emit, abort.signal, "Daily live-audit limit reached. This is a recorded run of an example site, not your URL.");
           return;
@@ -174,6 +180,7 @@ export async function POST(request: Request): Promise<Response> {
           });
         const quota = await (visitor ? oneAtATime(reserve) : reserve());
         if (!quota.ok) {
+          rec = { outcome: "refused", runId: quota.runId };
           const r = quota.refusal;
           if (r.reason === "audits" || r.reason === "store") {
             // store: the ledger failed, so the audit cannot be counted; it does not run uncounted.
@@ -229,6 +236,7 @@ export async function POST(request: Request): Promise<Response> {
           // Settle even when the visitor left mid-run: what was spent is spent. close() stops any
           // call still queued and counts the ones in flight at their worst case.
           llm.close();
+          rec = { outcome: failed ? "failed" : mode, runId: quota.reservation.runId, events: events.at(-1)?.type === "done" ? events : undefined };
           // An unreachable site audited nothing, so it does not use up one of the day's audits, while
           // the ledger frees it (MAX_UNCOUNTED_RUNS_PER_DAY); only then does the visitor get theirs back.
           const freed = await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
@@ -243,6 +251,7 @@ export async function POST(request: Request): Promise<Response> {
         console.error(`[audit] ${(err as Error)?.name ?? "error"}`);
         emit({ type: "error", t: 0, code: "internal", message: "Something went wrong while running the audit.", fatal: true });
       } finally {
+        if (norm) await recordRequest(getDb(), { at, kind: "audit", url: norm.url, userId: user!.id, visitor, models: modelsOf(profile), ...rec });
         untrack();
         release?.();
         try {

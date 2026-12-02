@@ -149,6 +149,14 @@ describe("runComparison", () => {
     const perModel = await t.db`select c.model_id, c.calls from run_model_costs c join runs r on r.id = c.run_id where r.user_id = 'compare-user-1' order by model_id`;
     expect(perModel.map((p) => p.model_id)).toEqual([...models].sort());
     expect(perModel.every((p) => p.calls >= 3)).toBe(true);
+
+    // One analytics row, linked to that run; compare keeps no event list, so nothing in run_results.
+    const request = () => t.db`
+      select a.kind, a.host, a.visitor, a.outcome, a.models, a.run_id = r.id as linked
+      from audit_requests a left join runs r on r.user_id = a.user_id where a.user_id = 'compare-user-1'`;
+    await vi.waitFor(async () => expect(await request()).toHaveLength(1));
+    expect((await request())[0]).toEqual({ kind: "compare", host: "shop.example", visitor: null, outcome: "live", models: [...models], linked: true });
+    expect(await t.db`select 1 from run_results s join runs r on r.id = s.run_id where r.user_id = 'compare-user-1'`).toHaveLength(0);
   });
 
   it("runs configs as entries: events keyed by config id, the reservation summed per model, each client within its share", async () => {
@@ -197,6 +205,11 @@ describe("runComparison", () => {
       const three = setup([...CONFIGS.filter((c) => c.id === "competition" || c.id === "deepseek"), flashHaiku], "compare-user-6");
       expect(await three.run()).toMatchObject({ ok: false });
       expect(three.events[0]).toMatchObject({ code: "quota_exceeded", message: expect.stringMatching(/limited to 2 at a time/) });
+      // The refusal is recorded once, linked to the refused runs row.
+      const refused = () => t.db`
+        select a.run_id::text as run_id from audit_requests a where a.user_id = 'compare-user-6' and a.outcome = 'refused'`;
+      await vi.waitFor(async () => expect(await refused()).toHaveLength(1));
+      expect(await t.db`select status from runs where id = ${(await refused())[0].run_id}::uuid`).toEqual([{ status: "refused" }]);
     } finally {
       await t.db`update settings set value = '4' where key = 'compare_max_models'`;
       await setGlobal("usd_per_user_day = 1");
@@ -268,6 +281,15 @@ describe("runComparison", () => {
     expect(await run()).toMatchObject({ ok: false });
     expect(events[0]).toMatchObject({ code: "model_unavailable", fatal: true });
     expect(events[0].entry).toBeUndefined();
+  });
+
+  it("still records one failed request when setting up a comparison throws", async () => {
+    const throwing = () => {
+      throw new Error("misconfigured");
+    };
+    const opts = { url: "https://throws.example/", entries: [modelConfig("deepseek-flash")], userId: "compare-user-throws", signal: new AbortController().signal, emit: () => undefined, db: t.db, llmFor: throwing };
+    await expect(runComparison(opts)).rejects.toThrow("misconfigured");
+    expect(await t.db`select outcome, run_id from audit_requests where user_id = 'compare-user-throws'`).toEqual([{ outcome: "failed", run_id: null }]);
   });
 
   it("parses configs, or the older models list as one-model entries, one to six distinct known ids", () => {
