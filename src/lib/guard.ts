@@ -107,7 +107,10 @@ export async function readBody(req: Request, maxBytes: number): Promise<string |
 
 // shortcut: per instance, so each instance learns of a used-up balance from its own first refused
 // call (a 402, which bills nothing); move it to the database if instances multiply.
-const memBudgetFlagUntil = new Map<Provider, number>();
+// On globalThis, as the db handle is: the build may bundle this module once per entry (the routes and
+// the deep audit runner), and a flag set by one must be seen by the others.
+const gFlags = globalThis as { __wrrBudgetFlags?: Map<Provider, number> };
+const memBudgetFlagUntil = (gFlags.__wrrBudgetFlags ??= new Map<Provider, number>());
 
 // True while a provider recently answered "insufficient balance": its models run code-only.
 export async function budgetExhausted(provider: Provider): Promise<boolean> {

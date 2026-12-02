@@ -114,7 +114,7 @@ export async function readLimitRows(q: Q, groupId: string | null): Promise<Limit
   const rows = await q`
     select scope, group_id::text as group_id, model_id, enabled, audits_per_user_day,
            usd_per_user_day::text as usd_per_user_day, usd_per_user_month::text as usd_per_user_month,
-           usd_total_day::text as usd_total_day
+           usd_total_day::text as usd_total_day, deep_audits_per_user_day
     from limits where scope = 'global' or group_id = ${groupId}::uuid`;
   return rows
     .filter((r) => r.model_id === null || isModelId(r.model_id))
@@ -127,6 +127,7 @@ export async function readLimitRows(q: Q, groupId: string | null): Promise<Limit
       usdPerUserDay: usdOrNull(r.usd_per_user_day),
       usdPerUserMonth: usdOrNull(r.usd_per_user_month),
       usdTotalDay: usdOrNull(r.usd_total_day),
+      deepAuditsPerUserDay: r.deep_audits_per_user_day,
     }));
 }
 
@@ -147,8 +148,9 @@ export async function usageSnapshot(q: Q, userId: string, groupId: string, at: D
       coalesce(sum(spend) filter (where user_id = ${userId}), 0)::text as user_month,
       coalesce(sum(units) filter (where user_id = ${userId} and started_at >= ${day}::timestamptz), 0)::int as user_audits,
       coalesce(sum(spend) filter (where group_id = ${groupId}::uuid and started_at >= ${day}::timestamptz), 0)::text as group_day,
-      coalesce(sum(spend) filter (where started_at >= ${day}::timestamptz), 0)::text as global_day
-    from (select user_id, group_id, started_at, units, coalesce(cost_usd, reserved_usd) as spend
+      coalesce(sum(spend) filter (where started_at >= ${day}::timestamptz), 0)::text as global_day,
+      coalesce(count(*) filter (where user_id = ${userId} and kind = 'deep' and units > 0 and started_at >= ${day}::timestamptz), 0)::int as user_deep
+    from (select user_id, group_id, started_at, units, kind, coalesce(cost_usd, reserved_usd) as spend
           from runs where status <> 'refused'
             and (started_at >= ${day}::timestamptz or (user_id = ${userId} and started_at >= ${month}::timestamptz))) r`;
   const per = await q`
@@ -163,7 +165,7 @@ export async function usageSnapshot(q: Q, userId: string, groupId: string, at: D
       and (r.started_at >= ${day}::timestamptz or (r.user_id = ${userId} and r.started_at >= ${month}::timestamptz))
     group by c.model_id`;
   const snap: UsageSnapshot = {
-    user: { dayMicros: parseUsd(t.user_day), monthMicros: parseUsd(t.user_month), dayAudits: t.user_audits, byModel: {} },
+    user: { dayMicros: parseUsd(t.user_day), monthMicros: parseUsd(t.user_month), dayAudits: t.user_audits, byModel: {}, dayDeep: t.user_deep },
     group: { dayMicros: parseUsd(t.group_day), byModel: {} },
     global: { dayMicros: parseUsd(t.global_day), byModel: {} },
   };
@@ -193,7 +195,7 @@ export async function modelsEnabled(q: Q, groupId: string, models: ModelId[]): P
 
 export interface ReserveRequest {
   userId: string;
-  kind: "audit" | "compare";
+  kind: "audit" | "compare" | "deep";
   url: string;
   models: ModelId[]; // the models the request uses (an audit's profile models, or every compared entry's)
   units?: number; // compare only: the entries compared (default models.length); each counts as one audit
@@ -202,6 +204,7 @@ export interface ReserveRequest {
   estimateUsd: Partial<Record<ModelId, number>>;
   // Audits only: a spend refusal (kill switch, a spend cap, the store) becomes a code-only run.
   codeOnlyFallback?: boolean;
+  deepAllowed?: boolean; // deep only: an allow-listed admin skips the deep audit count (not the spend caps)
   actor?: Actor; // for audit-log rows; default the user
   at?: Date;
 }
@@ -224,7 +227,9 @@ export const MAX_REFUSED_ROWS_PER_DAY = 50;
 // they count as audits again, so typing addresses that fail cannot be repeated without limit.
 export const MAX_UNCOUNTED_RUNS_PER_DAY = 20;
 // A run still "running" this long after it started belongs to an instance that died (a run's own
-// deadline is about four minutes): it is closed as failed, "abandoned", at its reservation.
+// deadline is about four minutes): it is closed as failed, "abandoned", at its reservation. A deep
+// audit's run is settled by the deep audit itself (src/lib/deep), so one with a deep_audits row is
+// left alone; one without (the process died between the reservation and the job's insert) is closed.
 const ABANDONED_AFTER = "10 minutes";
 
 // Closes abandoned runs: every user's (at server start) or one user's (inside a reservation). Their
@@ -234,10 +239,12 @@ export async function closeAbandonedRuns(q: Q, userId?: string): Promise<number>
   const rows = userId
     ? await q`
         update runs set status = 'failed', error_code = 'abandoned', cost_usd = reserved_usd, finished_at = now()
-        where user_id = ${userId} and status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval returning id`
+        where user_id = ${userId} and status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval
+          and not exists (select 1 from deep_audits d where d.run_id = runs.id) returning id`
     : await q`
         update runs set status = 'failed', error_code = 'abandoned', cost_usd = reserved_usd, finished_at = now()
-        where status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval returning id`;
+        where status = 'running' and started_at < now() - ${ABANDONED_AFTER}::interval
+          and not exists (select 1 from deep_audits d where d.run_id = runs.id) returning id`;
   return rows.length;
 }
 
@@ -265,7 +272,7 @@ export async function reserveRun(db: Db | null, req: ReserveRequest): Promise<Re
       const policy: RunPolicy = { ...user, aiEnabled: settings.aiEnabled, compareMaxModels: settings.compareMaxModels, rows: await readLimitRows(tx, user.groupId) };
       const usage = await usageSnapshot(tx, req.userId, user.groupId, at);
       let reserved = Object.fromEntries(Object.entries(req.estimateUsd).map(([m, usd]) => [m, microsUp(usd)])) as Partial<Record<ModelId, Micros>>;
-      let refusal = checkRun(policy, usage, { kind: req.kind, units, unitsByModel: req.unitsByModel, reserve: reserved });
+      let refusal = checkRun(policy, usage, { kind: req.kind, units, unitsByModel: req.unitsByModel, reserve: reserved, deepAllowed: req.deepAllowed });
       let downgradedBy: Refusal | null = null;
       if (refusal && live && req.codeOnlyFallback && SPEND_REFUSALS.includes(refusal.reason)) {
         const codeOnly = checkRun(policy, usage, { kind: req.kind, units, unitsByModel: req.unitsByModel, reserve: {} });
@@ -331,7 +338,8 @@ export function settlementOf(clients: LlmRunClient[]): Partial<Record<ModelId, M
 // Replace the reservation with what was spent. Reserved models without spend settle at zero.
 // uncounted (an unreachable site): a run that spent nothing also stops counting as an audit, up to
 // MAX_UNCOUNTED_RUNS_PER_DAY a user in 24 hours. A failure is logged and leaves the reservation counted at its worst case, which over-counts but
-// never under-counts.
+// never under-counts. Idempotent: a run that is no longer running is left as it was, so a second
+// settle (a repair racing a late settle) changes nothing.
 export async function settleRun(
   db: Db | null,
   res: Reservation,
@@ -342,6 +350,7 @@ export async function settleRun(
   const s = (m: ModelId) => outcome.byModel[m] ?? { usd: 0, calls: 0, inputTokens: 0, outputTokens: 0 };
   try {
     await db.begin(async (tx) => {
+      if (!(await tx`select 1 from runs where id = ${res.runId}::uuid and status = 'running' for update`).length) return;
       if (ids.length)
         await tx`
           insert into run_model_costs (run_id, model_id, reserved_usd, cost_usd, calls, input_tokens, output_tokens)

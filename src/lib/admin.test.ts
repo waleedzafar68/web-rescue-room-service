@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   createGroup,
   deleteGroup,
+  getDeepAuditsLimit,
   getLimitsMatrix,
   getMyUsage,
   getSettings,
@@ -11,6 +12,7 @@ import {
   listRuns,
   listUsersWithUsage,
   renameGroup,
+  setDeepAuditsLimit,
   setUserGroup,
   setUserStatus,
   spendSummary,
@@ -255,5 +257,40 @@ describe("users and usage", () => {
     vi.unstubAllEnvs();
     // Without a key the config is unavailable, and says so.
     expect((await getMyUsage(t.db, "user_pool_free", undefined, new Date("2030-06-02T12:00:00Z"))).plans["deepseek"]).toMatchObject({ reason: "unavailable", resets: false });
+  });
+});
+
+describe("deep audits", () => {
+  it("resolves the seeded knob (global 0, Trusted 2), sets and clears it, and logs before and after", async () => {
+    const free = await group("Free");
+    const trusted = await group("Trusted");
+    const caps = (await getLimitsMatrix(t.db, "group", free.id)).rows[0].stored;
+    expect(await getDeepAuditsLimit(t.db, "global")).toEqual({ stored: 0, effective: { value: 0, source: "global" } });
+    expect(await getDeepAuditsLimit(t.db, "group", trusted.id)).toEqual({ stored: 2, effective: { value: 2, source: "group" } });
+    expect(await setDeepAuditsLimit(t.db, admin, { scope: "group", groupId: free.id, value: 1 })).toEqual({ stored: 1, effective: { value: 1, source: "group" } });
+    expect(await lastAudit("limits.update")).toMatchObject({ after: { deepAuditsPerUserDay: 1 } });
+    expect(await setDeepAuditsLimit(t.db, admin, { scope: "group", groupId: free.id, value: null })).toEqual({ stored: null, effective: { value: 0, source: "global" } });
+    expect(await lastAudit("limits.update")).toMatchObject({ before: { deepAuditsPerUserDay: 1 }, after: { deepAuditsPerUserDay: null } });
+    await expect(setDeepAuditsLimit(t.db, admin, { scope: "global", value: -1 })).rejects.toBeInstanceOf(InputError);
+    await expect(setDeepAuditsLimit(t.db, admin, { scope: "global", value: 1.5 })).rejects.toBeInstanceOf(InputError);
+    await expect(setDeepAuditsLimit(t.db, admin, { scope: "group", groupId: "00000000-0000-4000-8000-000000000000", value: 1 })).rejects.toBeInstanceOf(InputError);
+    // Only the deep column changes: the Free level's dollar caps are untouched.
+    expect((await getLimitsMatrix(t.db, "group", free.id)).rows[0].stored).toEqual(caps);
+  });
+
+  it("shows a user's deep access and active job, and links a deep run to its job", async () => {
+    const trusted = await group("Trusted");
+    await setUserGroup(t.db, admin, { userId: "user_deep", groupId: trusted.id });
+    const run = await reserveRun(t.db, { userId: "user_deep", kind: "deep", url: "https://deep.example/", models: [], estimateUsd: {} });
+    if (!run.ok) throw new Error("expected a reservation");
+    const [job] = await t.db`
+      insert into deep_audits (user_id, run_id, url, site, mode, ai, max_pages, status, estimate_usd)
+      values ('user_deep', ${run.reservation.runId}::uuid, 'https://deep.example/', 'deep.example', 'standard', 'code-only', 10, 'queued', 0)
+      returning id::text as id`;
+    expect((await getMyUsage(t.db, "user_deep")).deep).toEqual({ allowed: true, perDay: 2, usedToday: 1, activeId: job.id });
+    expect((await getMyUsage(t.db, "user_ann", undefined, AT)).deep).toMatchObject({ allowed: false, perDay: 0, activeId: null });
+    const runs = await listRuns(t.db, { userId: "user_deep", kind: "deep" });
+    expect(runs.runs).toHaveLength(1);
+    expect(runs.runs[0]).toMatchObject({ kind: "deep", deepId: job.id });
   });
 });

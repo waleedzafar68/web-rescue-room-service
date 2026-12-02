@@ -12,10 +12,10 @@ describe("migrations", () => {
   });
 
   it("apply once, and a second run (or two at once) applies nothing", async () => {
-    expect(await migrate(db)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql"]);
+    expect(await migrate(db)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql", "0005_deep_audits.sql"]);
     expect(await migrate(db)).toEqual([]);
     expect(await Promise.all([migrate(db), migrate(db)])).toEqual([[], []]);
-    expect((await db`select name from schema_migrations order by name`).map((r) => r.name)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql"]);
+    expect((await db`select name from schema_migrations order by name`).map((r) => r.name)).toEqual(["0001_accounts.sql", "0002_seed.sql", "0003_model_units.sql", "0004_free_description.sql", "0005_deep_audits.sql"]);
   });
 
   it("seed Free as the one default group, with Opus off for it and on for Trusted", async () => {

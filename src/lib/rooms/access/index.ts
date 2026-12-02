@@ -744,9 +744,15 @@ export function analyse(facts: Fact[]) {
   // Always one coverage advisory: what did not run on this page, then what no scan can test.
   if (F["a11y.psi_status"]) {
     const untested = auto ? notTested(F) : null;
+    // Only a Standard deep audit's non-key page: Google's test was not asked for, not unavailable.
+    const skipped = F["a11y.psi_status"]?.value === "skipped";
     byTarget.set("audit_coverage", {
       kind: "advisory",
-      title: untested ? untested.title : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
+      title: untested
+        ? untested.title
+        : skipped
+          ? "Colour contrast and rendered-page checks did not run: Google's test ran on the key pages only"
+          : "Colour contrast and rendered-page checks did not run: Google's test was unavailable",
       severity: "info",
       status: "not-measured",
       confidence: "confirmed",
@@ -757,7 +763,11 @@ export function analyse(facts: Fact[]) {
       impact: "low",
       recommendation: [
         ...(thin ? [auto ? THIN_HTML.psiOk : THIN_HTML.psiDown] : []),
-        untested ? untested.recommendation : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
+        untested
+          ? untested.recommendation
+          : skipped
+            ? "Google's full accessibility test ran only on the key pages of this deep audit; on this page only the HTML checks below apply."
+            : "Run the audit again later for Google's full accessibility test; until then only the HTML checks below apply.",
       ].join(" "),
     });
   }

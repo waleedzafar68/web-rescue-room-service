@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkRun, DEFAULT_LIMITS, effectiveLimits, refusalText, resolve, type LimitRow, type LimitValues, type RunPolicy, type UsageSnapshot } from "./limits";
+import { checkRun, DEFAULT_LIMITS, effectiveLimits, refusalText, resolve, resolveDeepAudits, type LimitRow, type LimitValues, type RunPolicy, type UsageSnapshot } from "./limits";
 import type { ModelId } from "./models";
 
 const G = "group-1";
@@ -190,5 +190,40 @@ describe("checkRun", () => {
     );
     expect(refusalText({ reason: "global_spend", limit: 10_000_000, needed: 400_000, modelId: null })).toBe("This could cost up to $0.40, more than is left of the service's $10.00 daily AI budget.");
     expect(refusalText({ reason: "model_disabled", modelId: M })).toBe("Claude Opus 5.5 is not available for your account.");
+  });
+});
+
+describe("deep audits", () => {
+  const deep = (reserve: Partial<Record<ModelId, number>>, deepAllowed = false) => ({ kind: "deep" as const, units: 1, reserve, deepAllowed });
+  const deepRow = (scope: "global" | "group", n: number | null): LimitRow => ({ ...row(scope, null, {}), deepAuditsPerUserDay: n });
+
+  it("resolves the per-day count from the group, then the global row, then 0", () => {
+    expect(resolveDeepAudits([], G)).toEqual({ value: 0, source: "default" });
+    expect(resolveDeepAudits([deepRow("global", 1)], G)).toEqual({ value: 1, source: "global" });
+    expect(resolveDeepAudits([deepRow("global", 1), deepRow("group", 2)], G)).toEqual({ value: 2, source: "group" });
+    expect(resolveDeepAudits([deepRow("global", 1), deepRow("group", null)], G)).toEqual({ value: 1, source: "global" });
+  });
+
+  it("refuses a deep audit past the day's count, and lets an allow-listed admin through", () => {
+    expect(checkRun(policy(), none, deep({}))).toEqual({ reason: "deep_audits", limit: 0 });
+    expect(refusalText({ reason: "deep_audits", limit: 0 })).toBe("Deep audits are not available for your account.");
+    const two = policy([deepRow("group", 2)]);
+    expect(checkRun(two, { ...none, user: { ...none.user, dayDeep: 1 } }, deep({}))).toBeNull();
+    expect(checkRun(two, { ...none, user: { ...none.user, dayDeep: 2 } }, deep({}))).toEqual({ reason: "deep_audits", limit: 2 });
+    expect(refusalText({ reason: "deep_audits", limit: 2 })).toBe("You have used today's deep audits: the limit is 2 a day.");
+    expect(checkRun(policy(), none, deep({}, true))).toBeNull();
+    expect(checkRun(policy([], { status: "suspended" }), none, deep({}, true))).toEqual({ reason: "suspended" });
+  });
+
+  it("lets a deep audit take at most half of what is left of a shared pool", () => {
+    const rows = [deepRow("group", 2), row("global", null, { usdTotalDay: 10_000_000, usdPerUserDay: 100_000_000, usdPerUserMonth: 100_000_000 })];
+    const used = (s: number): UsageSnapshot => ({ ...none, global: { dayMicros: s, byModel: {} } });
+    expect(checkRun(policy(rows), used(6_000_000), deep({ "deepseek-flash": 2_000_000 }))).toBeNull(); // half of $4 left
+    expect(checkRun(policy(rows), used(6_000_000), deep({ "deepseek-flash": 2_000_001 }))).toMatchObject({ reason: "deep_share", limit: 2_000_000, needed: 2_000_001 });
+    const refused = checkRun(policy(rows), used(6_000_000), deep({ "deepseek-flash": 3_500_000 }));
+    expect(refused).toEqual({ reason: "deep_share", limit: 2_000_000, needed: 3_500_000, modelId: null });
+    expect(refusalText(refused!)).toBe("A deep audit may reserve at most half of what is left of today's shared AI budget ($2.00), and this one could cost up to $3.50.");
+    // A single audit of the same size still fits the pool.
+    expect(checkRun(policy(rows), used(6_000_000), audit({ "deepseek-flash": 3_500_000 }))).toBeNull();
   });
 });

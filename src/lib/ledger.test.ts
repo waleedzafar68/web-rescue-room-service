@@ -280,3 +280,53 @@ describe("settleRun", () => {
     expect(run).toEqual({ status: "done", cost_usd: "0.010000", calls: 2 });
   });
 });
+
+describe("deep audit runs", () => {
+  const dayDeep = async (userId: string) => {
+    const [u] = await t.db`select group_id::text as g from users where id = ${userId}`;
+    return (await usageSnapshot(t.db, userId, u.g, AT)).user.dayDeep;
+  };
+  const deep = (userId: string, extra: object = {}) =>
+    reserveRun(t.db, { userId, kind: "deep", url: "https://shop.example/", models: ["deepseek-flash"], estimateUsd: { "deepseek-flash": 0.5 }, at: AT, ...extra });
+
+  it("refuses a deep audit unless a level turns them on or the user is an allow-listed admin", async () => {
+    expect(await deep("user_deep_off")).toMatchObject({ ok: false, refusal: { reason: "deep_audits", limit: 0 } });
+    expect(await deep("user_deep_admin", { deepAllowed: true })).toMatchObject({ ok: true });
+  });
+
+  it("counts deep audits a day, and a run settled uncounted does not count", async () => {
+    await t.db`update limits set deep_audits_per_user_day = 1 where scope = 'global' and model_id is null`;
+    try {
+      const first = await deep("user_deep_count");
+      if (!first.ok) throw new Error("expected a reservation");
+      expect(await dayDeep("user_deep_count")).toBe(1);
+      expect(await deep("user_deep_count")).toMatchObject({ ok: false, refusal: { reason: "deep_audits", limit: 1 } });
+      await settleRun(t.db, first.reservation, { status: "failed", errorCode: "queue_expired", byModel: {}, uncounted: true });
+      expect(await dayDeep("user_deep_count")).toBe(0);
+      expect(await deep("user_deep_count")).toMatchObject({ ok: true });
+    } finally {
+      await t.db`update limits set deep_audits_per_user_day = 0 where scope = 'global' and model_id is null`;
+    }
+  });
+
+  it("settles a run once: a second settle changes nothing", async () => {
+    const r = await deep("user_deep_settle", { deepAllowed: true });
+    if (!r.ok) throw new Error("expected a reservation");
+    await settleRun(t.db, r.reservation, { status: "done", byModel: { "deepseek-flash": { usd: 0.1, calls: 2, inputTokens: 10, outputTokens: 5 } } });
+    await settleRun(t.db, r.reservation, { status: "failed", errorCode: "internal", byModel: { "deepseek-flash": { usd: 9, calls: 9, inputTokens: 9, outputTokens: 9 } } });
+    const [run] = await t.db`select status, cost_usd::text as cost, calls from runs where id = ${r.reservation.runId}::uuid`;
+    expect(run).toEqual({ status: "done", cost: "0.100000", calls: 2 });
+  });
+
+  it("leaves a deep run with a job to the job's own sweeper", async () => {
+    const r = await deep("user_deep_job", { deepAllowed: true });
+    if (!r.ok) throw new Error("expected a reservation");
+    await t.db`update runs set started_at = now() - interval '2 hours' where id = ${r.reservation.runId}::uuid`;
+    await t.db`
+      insert into deep_audits (user_id, run_id, url, site, mode, ai, max_pages, status, estimate_usd)
+      values ('user_deep_job', ${r.reservation.runId}::uuid, 'https://shop.example/', 'shop.example', 'standard', 'live', 10, 'auditing', 0.5)`;
+    await closeAbandonedRuns(t.db);
+    const [run] = await t.db`select status from runs where id = ${r.reservation.runId}::uuid`;
+    expect(run.status).toBe("running");
+  });
+});

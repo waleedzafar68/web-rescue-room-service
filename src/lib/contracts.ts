@@ -534,7 +534,8 @@ export type PsiResult =
       ok: false;
       // no_key: PSI_API_KEY unset. quota: 429. blocked: Lighthouse could not load the page
       // (FAILED_DOCUMENT_REQUEST and similar). timeout. error: anything else.
-      reason: "no_key" | "quota" | "blocked" | "timeout" | "error";
+      // skipped: a deep audit ran Google's test on its key pages only.
+      reason: "no_key" | "quota" | "blocked" | "timeout" | "error" | "skipped";
       // Plain-language, safe to show.
       detail: string;
     };

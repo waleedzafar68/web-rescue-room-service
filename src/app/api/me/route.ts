@@ -7,28 +7,24 @@
 import { connection } from "next/server";
 import { withRemaining, type Me } from "@/app/_ui/account";
 import { getMyUsage } from "@/lib/admin";
-import { getUser } from "@/lib/auth";
+import { getUser, isAllowListedAdmin } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 
 const HEADERS = { "cache-control": "no-store" };
-
-// Allow-listed only, with no Clerk call and no audit row: requireAdmin() logs denials and calls
-// Clerk, which a header fetch on every page should not. The dashboard runs requireAdmin() itself, the Access second factor included.
-function adminListed(user: { id: string; dev?: true }): boolean {
-  if (user.dev && process.env.DEV_ADMIN?.trim() === "1") return true;
-  return (process.env.ADMIN_USER_IDS ?? "").split(",").some((s) => s.trim() === user.id);
-}
 
 export async function GET(request: Request): Promise<Response> {
   await connection(); // per user, never prerendered
   const user = await getUser(request);
   if (!user) return Response.json({ error: "unauthorized", message: "Sign in to see your usage." }, { status: 401, headers: HEADERS });
-  const admin = adminListed(user);
+  const admin = isAllowListedAdmin(user);
   const db = getDb();
   const unavailable = (message: string) => Response.json({ admin, usage: null, unavailable: message } satisfies Me, { headers: HEADERS });
   if (!db) return unavailable("This server has no database, so live audits run code-only and comparisons are off.");
   try {
-    return Response.json({ admin, usage: withRemaining(await getMyUsage(db, user.id)), unavailable: null } satisfies Me, { headers: HEADERS });
+    const usage = withRemaining(await getMyUsage(db, user.id));
+    // An allow-listed admin may start deep audits whatever the per-day count says.
+    if (admin) usage.deep = { ...usage.deep, allowed: true };
+    return Response.json({ admin, usage, unavailable: null } satisfies Me, { headers: HEADERS });
   } catch (err) {
     console.error(`[me] ${(err as Error)?.name ?? "error"}`);
     return unavailable("The service cannot check its usage limits right now, so live audits run code-only and comparisons are off. Try again in a moment.");

@@ -14,7 +14,8 @@ import { InputError, parseInput } from "./input";
 import { ensureUser, periods, readLimitRows, readSettings, usageSnapshot, type Settings } from "./ledger";
 import { budgetExhausted } from "./guard";
 import { providerConfigured } from "./llm";
-import { checkRun, effectiveLimits, KNOBS, outgrows, refusalText, type Effective, type Knob, type LimitRow, type LimitSource, type LimitValues, type RefusalReason } from "./limits";
+import { checkRun, effectiveLimits, KNOBS, outgrows, refusalText, resolveDeepAudits, type Effective, type Knob, type LimitRow, type LimitSource, type LimitValues, type RefusalReason } from "./limits";
+import type { DeepAccess } from "./deep/contracts";
 import {
   compareEstimateByModel,
   CONFIGS,
@@ -119,7 +120,8 @@ export interface RunView {
   id: string;
   userId: string;
   groupId: string | null;
-  kind: "audit" | "compare";
+  kind: "audit" | "compare" | "deep";
+  deepId: string | null; // the deep audit this run reserved for, when kind is deep
   url: string;
   models: string[];
   mode: "live" | "code-only";
@@ -504,6 +506,54 @@ export async function upsertLimits(db: Db, actor: Actor, input: z.input<typeof U
   });
 }
 
+// The deep audits per user per day knob (docs/ARCHITECTURE.md "Deep audits"): its own column on a level's
+// all-models row, outside the matrix's KNOBS. stored: this level's value (null inherits).
+export interface DeepLimitView {
+  stored: number | null;
+  effective: { value: number; source: LimitSource };
+}
+
+const DeepLimitScope = z.object({ scope: z.enum(["global", "group"]), groupId: zUuid.nullish() });
+
+export async function getDeepAuditsLimit(db: Q, scope: "global" | "group", groupId?: string | null): Promise<DeepLimitView> {
+  const v = parseInput(DeepLimitScope, { scope, groupId });
+  const gid = v.scope === "group" ? (v.groupId ?? null) : null;
+  if (v.scope === "group" && !gid) throw new InputError("Choose a group.");
+  if (gid && !(await groupExists(db, gid))) throw new InputError("That group does not exist.", 404);
+  const rows = await readLimitRows(db, gid);
+  const own = rows.find((r) => r.scope === v.scope && r.modelId === null && (v.scope === "global" || r.groupId === gid));
+  return { stored: own?.deepAuditsPerUserDay ?? null, effective: resolveDeepAudits(rows, gid) };
+}
+
+const SetDeepLimit = DeepLimitScope.extend({ value: z.number().int().min(0).max(1_000).nullable() });
+
+export async function setDeepAuditsLimit(db: Db, actor: Actor, input: { scope: "global" | "group"; groupId?: string | null; value: number | null }): Promise<DeepLimitView> {
+  const v = parseInput(SetDeepLimit, input);
+  const gid = v.scope === "group" ? (v.groupId ?? null) : null;
+  if (v.scope === "group" && !gid) throw new InputError("Choose a group.");
+  if (v.scope === "global" && v.groupId) throw new InputError("Global limits take no group.");
+  return db.begin(async (tx) => {
+    if (gid && !(await groupExists(tx, gid))) throw new InputError("That group does not exist.", 404);
+    // The same lock key as upsertLimits for this level: one save of the all-models row at a time.
+    await tx`select pg_advisory_xact_lock(7317003, hashtext(${`${v.scope}:${gid ?? "-"}:*`}))`;
+    const [old] = await tx`
+      select deep_audits_per_user_day from limits where scope = ${v.scope} and group_id is not distinct from ${gid}::uuid and model_id is null`;
+    await tx`
+      insert into limits (scope, group_id, model_id, deep_audits_per_user_day, updated_at, updated_by)
+      values (${v.scope}, ${gid}::uuid, null, ${v.value}::int, now(), ${actor.id})
+      on conflict (scope, group_id, model_id) do update set
+        deep_audits_per_user_day = excluded.deep_audits_per_user_day, updated_at = now(), updated_by = excluded.updated_by`;
+    await writeAudit(tx, actor, {
+      action: "limits.update",
+      targetType: "limits",
+      targetId: `${v.scope}:${gid ?? "-"}:*`,
+      before: old ? { deepAuditsPerUserDay: old.deep_audits_per_user_day } : null,
+      after: { deepAuditsPerUserDay: v.value },
+    });
+    return getDeepAuditsLimit(tx, v.scope, gid);
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------------------------
@@ -625,7 +675,7 @@ const RunFilter = z.object({
   userId: zId.optional(),
   groupId: zUuid.optional(),
   status: z.enum(["running", "done", "failed", "refused"]).optional(),
-  kind: z.enum(["audit", "compare"]).optional(),
+  kind: z.enum(["audit", "compare", "deep"]).optional(),
   modelId: z.enum(MODEL_IDS).optional(),
   since: z.iso.datetime({ offset: true }).optional(),
   until: z.iso.datetime({ offset: true }).optional(),
@@ -652,7 +702,8 @@ export async function listRuns(db: Q, filter: RunFilter = {}): Promise<{ runs: R
   const [cAt, cId] = decodeCursor(f.cursor);
   const rows = await db`
     select id::text as id, user_id, group_id::text as group_id, kind, url, models, mode, units, status,
-           reserved_usd::text as reserved_usd, cost_usd::text as cost_usd, calls, started_at, finished_at, error_code
+           reserved_usd::text as reserved_usd, cost_usd::text as cost_usd, calls, started_at, finished_at, error_code,
+           (select d.id::text from deep_audits d where d.run_id = runs.id limit 1) as deep_id
     from runs
     where (${f.userId ?? null}::text is null or user_id = ${f.userId ?? null}::text)
       and (${f.groupId ?? null}::uuid is null or group_id = ${f.groupId ?? null}::uuid)
@@ -677,6 +728,7 @@ export async function listRuns(db: Q, filter: RunFilter = {}): Promise<{ runs: R
       userId: r.user_id,
       groupId: r.group_id,
       kind: r.kind,
+      deepId: r.deep_id ?? null,
       url: r.url,
       models: r.models,
       mode: r.mode,
@@ -737,6 +789,7 @@ export interface MyUsage {
   // planKey(ids) (the ids in CONFIGS order, joined by "+"). Every set of up to compareMaxModels configs.
   plans: Record<string, Verdict | null>;
   recentRuns: RunView[]; // the last 10
+  deep: DeepAccess; // GET /api/me also sets allowed for allow-listed admins
 }
 
 // The account page's data for the signed-in user (pass getUser()'s id, never one from the request).
@@ -783,6 +836,9 @@ export async function getMyUsage(db: Db, userId: string, profile: ModelProfile =
     };
   });
   const { day } = periods(at);
+  const perDay = resolveDeepAudits(rows, user.groupId).value;
+  const [active] = await db`
+    select id::text as id from deep_audits where user_id = ${id} and status in ('queued', 'crawling', 'auditing', 'summarising') limit 1`;
   return {
     user: { id, groupId: rec.groupId, groupName: rec.groupName, status: rec.status },
     aiEnabled: settings.aiEnabled,
@@ -794,6 +850,7 @@ export async function getMyUsage(db: Db, userId: string, profile: ModelProfile =
     models,
     plans,
     recentRuns: (await listRuns(db, { userId: id, limit: 10 })).runs,
+    deep: { allowed: perDay > 0, perDay, usedToday: usage.user.dayDeep ?? 0, activeId: active?.id ?? null },
   };
 }
 

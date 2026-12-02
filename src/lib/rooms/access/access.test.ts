@@ -100,6 +100,14 @@ describe("access fallback score (accessibility-agents formula)", () => {
     expect(result.notes.join(" ")).toMatch(/not a conformance claim/);
   });
 
+  it("says Google's test ran on the key pages only on a deep audit's non-key page", async () => {
+    const { result } = await run({ html: CLEAN, psi: { ok: false, reason: "skipped", detail: "Key pages only." } });
+    expect(result.findings.find((f) => f.target === "audit_coverage")).toMatchObject({
+      title: "Colour contrast and rendered-page checks did not run: Google's test ran on the key pages only",
+      recommendation: expect.stringContaining("ran only on the key pages of this deep audit"),
+    });
+  });
+
   it("caps a broken page by its worst issue and shows the working", async () => {
     const { result } = await run({ html: BROKEN });
     const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));

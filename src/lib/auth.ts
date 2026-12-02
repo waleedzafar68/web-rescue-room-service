@@ -70,6 +70,14 @@ export async function getUser(req?: Request, deps: AuthDeps = {}): Promise<User 
   }
 }
 
+// Allow-listed only, with no Clerk call and no audit row: requireAdmin() logs denials and calls
+// Clerk, which a header fetch on every page should not. The dashboard runs requireAdmin() itself, the
+// Access second factor included. Also lets an admin start deep audits past the per-day count.
+export function isAllowListedAdmin(user: { id: string; dev?: true }): boolean {
+  if (user.dev && process.env.DEV_ADMIN?.trim() === "1") return true;
+  return (process.env.ADMIN_USER_IDS ?? "").split(",").some((s) => s.trim() === user.id);
+}
+
 export type AdminDenial = "signed_out" | "not_admin" | "mfa_required" | "mfa_unverified";
 
 export type AdminCheck =

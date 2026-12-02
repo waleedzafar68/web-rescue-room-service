@@ -22,6 +22,8 @@ export interface LimitRow extends LimitValues {
   scope: LimitScope;
   groupId: string | null; // null for global
   modelId: ModelId | null; // null: every model
+  // Deep audits a user may start per UTC day; read on the all-models rows only. Not a matrix knob.
+  deepAuditsPerUserDay?: number | null;
 }
 
 // Where an effective value came from, most specific first.
@@ -35,6 +37,22 @@ export const DEFAULT_LIMITS: { [K in Knob]: NonNullable<LimitValues[K]> } = {
   usdPerUserMonth: 10_000_000,
   usdTotalDay: 10_000_000,
 };
+
+// Deep audits (docs/ARCHITECTURE.md "Deep audits"): off unless a level turns them on.
+export const DEFAULT_DEEP_AUDITS_PER_DAY = 0;
+// One deep audit may reserve at most this share of what is left of each daily pool it draws on.
+export const DEEP_POOL_SHARE = 0.5;
+
+// The group's all-models row if it sets the value, else the global all-models row, else the default.
+export function resolveDeepAudits(rows: LimitRow[], groupId: string | null): { value: number; source: LimitSource } {
+  const at = (scope: LimitScope) =>
+    rows.find((r) => r.scope === scope && r.modelId === null && (scope === "global" || r.groupId === groupId))?.deepAuditsPerUserDay;
+  const group = groupId !== null ? at("group") : null;
+  if (typeof group === "number") return { value: group, source: "group" };
+  const global = at("global");
+  if (typeof global === "number") return { value: global, source: "global" };
+  return { value: DEFAULT_DEEP_AUDITS_PER_DAY, source: "default" };
+}
 
 export type Effective = { [K in Knob]: { value: NonNullable<LimitValues[K]>; source: LimitSource } };
 
@@ -107,16 +125,17 @@ export interface ModelUsage {
 
 // Spend counts each run's settled cost, or its reservation while it runs. Days and months are UTC.
 export interface UsageSnapshot {
-  user: { dayMicros: Micros; monthMicros: Micros; dayAudits: number; byModel: Partial<Record<ModelId, ModelUsage>> };
+  user: { dayMicros: Micros; monthMicros: Micros; dayAudits: number; byModel: Partial<Record<ModelId, ModelUsage>>; dayDeep?: number };
   group: { dayMicros: Micros; byModel: Partial<Record<ModelId, Micros>> }; // today, runs started in the group
   global: { dayMicros: Micros; byModel: Partial<Record<ModelId, Micros>> }; // today, every run
 }
 
 export interface RunRequest {
-  kind: "audit" | "compare";
+  kind: "audit" | "compare" | "deep";
   units: number; // audits it counts: 1, or N for a comparison of N entries
   unitsByModel?: Partial<Record<ModelId, number>>; // per model: the entries that use it (default 1)
   reserve: Partial<Record<ModelId, Micros>>; // the worst case per model; empty for a code-only run
+  deepAllowed?: boolean; // deep only: an allow-listed admin, not limited by the deep audit count
 }
 
 export interface RunPolicy {
@@ -134,6 +153,8 @@ export type Refusal =
   | { reason: "compare_too_many"; limit: number }
   | { reason: "audits"; limit: number; modelId: ModelId | null }
   | { reason: "user_spend" | "user_month" | "group_spend" | "global_spend"; limit: Micros; modelId: ModelId | null; needed: Micros }
+  | { reason: "deep_audits"; limit: number }
+  | { reason: "deep_share"; limit: Micros; needed: Micros; modelId: ModelId | null } // limit: the half that was allowed
   | { reason: "store" }; // the ledger could not be read or written: spend is refused, never assumed
 export type RefusalReason = Refusal["reason"];
 
@@ -148,6 +169,10 @@ const zero: ModelUsage = { dayMicros: 0, monthMicros: 0, dayAudits: 0 };
 // service's day (per model, then total).
 export function checkRun(p: RunPolicy, usage: UsageSnapshot, req: RunRequest): Refusal | null {
   if (p.status === "suspended") return { reason: "suspended" };
+  if (req.kind === "deep" && !req.deepAllowed) {
+    const deep = resolveDeepAudits(p.rows, p.groupId).value;
+    if ((usage.user.dayDeep ?? 0) + 1 > deep) return { reason: "deep_audits", limit: deep };
+  }
   const models = Object.keys(req.reserve) as ModelId[];
   const live = models.length > 0;
   const eff = (groupId: string | null, modelId: ModelId | null) => effectiveLimits(p.rows, groupId, modelId);
@@ -168,8 +193,13 @@ export function checkRun(p: RunPolicy, usage: UsageSnapshot, req: RunRequest): R
   if (!live) return null;
 
   const total = models.reduce((n, m) => n + (req.reserve[m] ?? 0), 0);
-  const over = (reason: "user_spend" | "user_month" | "group_spend" | "global_spend", used: Micros, add: Micros, limit: Micros, modelId: ModelId | null) =>
-    used + add > limit ? ({ reason, limit, modelId, needed: add } as const) : null;
+  const over = (reason: "user_spend" | "user_month" | "group_spend" | "global_spend", used: Micros, add: Micros, limit: Micros, modelId: ModelId | null): Refusal | null => {
+    if (used + add > limit) return { reason, limit, modelId, needed: add };
+    // A deep audit may take at most DEEP_POOL_SHARE of what is left of a shared pool, so single audits keep the rest.
+    if (req.kind === "deep" && (reason === "group_spend" || reason === "global_spend") && add > (limit - used) * DEEP_POOL_SHARE)
+      return { reason: "deep_share", limit: Math.floor((limit - used) * DEEP_POOL_SHARE), needed: add, modelId };
+    return null;
+  };
   // A group pool is checked only when the group set one itself: a value inherited from the global
   // level is the service's pool, which the global checks below already hold (a group spends no more
   // than everyone), and a refusal for it is the service's, not the group's.
@@ -228,6 +258,10 @@ export function refusalText(r: Refusal): string {
         ? `This could cost up to ${money(r.needed)}, more than all of ${cap}${forModel(r.modelId)}, so it needs a higher limit.`
         : `This could cost up to ${money(r.needed)}, more than is left of ${cap}${forModel(r.modelId)}.`;
     }
+    case "deep_audits":
+      return r.limit === 0 ? "Deep audits are not available for your account." : `You have used today's deep audits: the limit is ${r.limit} a day.`;
+    case "deep_share":
+      return `A deep audit may reserve at most half of what is left of today's shared AI budget (${money(r.limit)}${forModel(r.modelId)}), and this one could cost up to ${money(r.needed)}.`;
     case "store":
       return "The service cannot check its usage limits right now.";
   }

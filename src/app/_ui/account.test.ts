@@ -33,6 +33,7 @@ function usage(o: Partial<MyUsage> = {}, models: Partial<Record<ModelId, Partial
     models: MODEL_IDS.map((m) => model(m, models[m])),
     plans: {}, // the server's verdict per set of configs; absent reads as "would start"
     recentRuns: [],
+    deep: { allowed: false, perDay: 0, usedToday: 0, activeId: null },
     ...o,
   };
 }

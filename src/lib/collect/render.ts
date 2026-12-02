@@ -11,7 +11,7 @@ import { load, type CheerioAPI } from "cheerio";
 import type { Browser, BrowserContext, Page, Route, WebSocketRoute } from "playwright";
 import { z } from "zod";
 import type { AxeSummary, AxeViolation, Fact, RenderOutcome, SafeResponse } from "../contracts";
-import { createLimiter } from "../limit";
+import { createLimiter, type Limiter } from "../limit";
 import { safeFetch, USER_AGENT, type SafeFetchOptions } from "../safeFetch";
 import { TOTAL_BYTES_PER_RUN } from "./fetcher";
 import { loadCapped, PageTooComplexError } from "./page";
@@ -26,7 +26,14 @@ const QUEUE_MS = 15_000; // longest wait for a free render slot
 const GRACE_MS = 3_000;
 const TIMED_OUT = `the page did not finish within ${RENDER_MS / 1000} seconds`;
 const BUSY = "the renderer was busy with other pages";
-const SLOTS = createLimiter(2); // renders at once per process
+// The renderer's process state lives on globalThis, as the db handle does: the build gives this module a
+// separate instance per entry (the audit routes, and the deep audit runner loaded from instrumentation),
+// and each would otherwise get its own two slots and its own Chromium.
+const gRender = globalThis as { __wrrRender?: { slots: Limiter; shared: Promise<Browser> | null } };
+const state = (gRender.__wrrRender ??= { slots: createLimiter(2), shared: null }); // 2 renders at once per process
+const SLOTS = state.slots;
+// The same two slots, for the deep audit's PDF export: renders and PDFs together never pass 2 at once.
+export const RENDER_SLOTS: Limiter = SLOTS;
 const MAX_REQUESTS = 150; // per render
 const REQUEST_MAX_BYTES = 5_000_000; // one script bundle; the render as a whole stops at TOTAL_BYTES_PER_RUN
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -172,11 +179,9 @@ export function blockWebSocket(ws: Pick<WebSocketRoute, "close">): Promise<void>
   return ws.close({ code: 1008, reason: "Blocked by a passive audit" }).catch(() => undefined);
 }
 
-let shared: Promise<Browser> | null = null;
-
 // One browser per process, launched on first use and again after it crashed or closed.
-function sharedBrowser(): Promise<Browser> {
-  if (shared) return shared;
+export function sharedBrowser(): Promise<Browser> {
+  if (state.shared) return state.shared;
   const p = (async () => {
     const { chromium } = await import("playwright");
     const opts = { args: ARGS, proxy: PROXY, env: BROWSER_ENV, timeout: RENDER_MS };
@@ -186,9 +191,9 @@ function sharedBrowser(): Promise<Browser> {
       return chromium.launch({ ...opts, chromiumSandbox: false });
     });
   })();
-  shared = p;
+  state.shared = p;
   const forget = () => {
-    if (shared === p) shared = null;
+    if (state.shared === p) state.shared = null;
   };
   p.then((b) => b.on("disconnected", forget), forget);
   return p;

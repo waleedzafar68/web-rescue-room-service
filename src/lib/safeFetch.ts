@@ -195,7 +195,7 @@ function readTls(socket: unknown): TlsInfo | null {
   };
 }
 
-function decodeText(body: Buffer, contentType: string | undefined): string {
+export function decodeText(body: Buffer, contentType: string | undefined): string {
   let charset = /charset=["']?([\w-]+)/i.exec(contentType ?? "")?.[1];
   if (!charset) charset = /<meta[^>]+charset=["']?([\w-]+)/i.exec(body.subarray(0, 2048).toString("latin1"))?.[1];
   try {

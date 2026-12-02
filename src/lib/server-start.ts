@@ -26,6 +26,9 @@ export async function startServer() {
     }
     const closed = await closeAbandonedRuns(db);
     if (closed) console.log(`[db] closed ${closed} abandoned run(s)`);
+    // Deep audits run in this process once the schema is current (crash-only: nothing on SIGTERM).
+    const { startDeepRunner } = await import("./deep/runner");
+    startDeepRunner();
   };
   const tryUntilDone = async (wait: number): Promise<void> => {
     try {

@@ -147,7 +147,7 @@ export function extractResources(html: string, pageUrl: string): PageResources &
   };
 }
 
-function isHtml(res: SafeResponse): boolean {
+export function isHtml(res: SafeResponse): boolean {
   const ct = res.headers["content-type"]?.toLowerCase();
   if (ct) return ct.includes("html");
   return /^\s*(<!doctype html|<html)/i.test(res.body.subarray(0, 512).toString("latin1"));
@@ -226,7 +226,7 @@ export async function buildPageContext(
       tls: res.tls,
       fetchedAt: new Date().toISOString(),
       resources,
-      fetcher: createSiteFetcher({ pageUrl: res.url, resources, extraDiscovered: extra, signal: extras.signal }),
+      fetcher: createSiteFetcher({ pageUrl: res.url, resources, extraDiscovered: extra, signal: extras.signal, fetchImpl }),
       psi: extras.psi,
       siteType: extras.siteType,
       signal: extras.signal,
