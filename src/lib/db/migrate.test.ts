@@ -55,7 +55,7 @@ describe("migrations", () => {
     });
     const first = await state();
     expect(first.groups).toContainEqual({ name: "Anonymous", description: "Visitors who are not signed in. DeepSeek V4.1 Flash only, normal audits only.", is_default: false, anonymous: true });
-    expect(first.limits[0]).toEqual({ model_id: null, enabled: true, audits_per_user_day: 100, usd_per_user_day: "3.000000", usd_per_user_month: "100.000000", usd_total_day: null });
+    expect(first.limits[0]).toEqual({ model_id: null, enabled: true, audits_per_user_day: 100, usd_per_user_day: "8.000000", usd_per_user_month: "100.000000", usd_total_day: null });
     // Every model but Flash is off; Flash inherits the group's Enabled.
     expect(first.limits.slice(1).map((r) => [r.model_id, r.enabled])).toEqual([
       ["claude-fable-5-2", false],
