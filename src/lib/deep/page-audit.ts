@@ -2,6 +2,7 @@
 // unchanged, with the deep audit's fetch, PageSpeed and render limits and public-API memo injected.
 // Returns what the job stores for the page and what the site report aggregates.
 
+import sharp from "sharp";
 import type { ActionPlan, AuditRoomId, Fact, Finding, PsiResult, SiteTypeGuess, StreamEvent } from "@/lib/contracts";
 import { buildPageContext } from "@/lib/collect/page";
 import { runPsi } from "@/lib/collect/psi";
@@ -12,7 +13,7 @@ import type { LlmRunClient } from "@/lib/llm";
 import { runAudit, type AuditDeps } from "@/lib/pipeline";
 import { chair } from "@/lib/rooms/registry";
 import { redactSecrets } from "@/lib/secrets";
-import type { IssueCounts, PageScores } from "./contracts";
+import type { IssueCounts, PageScores, PageShot } from "./contracts";
 import type { FetchImpl } from "./site-fetch";
 
 export const PSI_SKIPPED: PsiResult = { ok: false, reason: "skipped", detail: "In a Standard deep audit Google's lab test runs on the key pages only, so it did not run on this page." };
@@ -22,6 +23,10 @@ export const PAGE_EVENTS_MAX_BYTES = 600_000;
 const FACT_VALUE_MAX_BYTES = 8_000;
 const EVIDENCE_CHARS = 300;
 const UNFINISHED = "The audit of this page did not finish.";
+export const SHOT_MAX_BYTES = 80_000;
+const SHOT_INPUT_MAX_CHARS = 2_000_000; // the cap psi.ts puts on Google's full-page capture
+const SHOT_MAX_PIXELS = 20_000_000; // decode guard, as the Design slop room's
+const SHOT_SOURCES: readonly PageShot["source"][] = ["final", "first_screen", "final_may_show_loading"];
 
 export interface AuditPageInput {
   url: string; // the crawled, normalised final URL
@@ -47,9 +52,10 @@ export interface AuditPageOutput {
   siteType: SiteTypeGuess | null;
   health: number | null;
   issues: IssueCounts;
+  screenshot: PageShot | null; // pageShot(...) of the image the Design slop room read
 }
 
-const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v) ?? "");
+const bytes =(v: unknown) => Buffer.byteLength(JSON.stringify(v) ?? "");
 
 // What a page keeps: no heartbeats, no screenshots or other large fact values, and no facts at all
 // when the list is still too large. deriveView gives the same rooms, results, plan and fatal error.
@@ -62,9 +68,31 @@ export function storedEvents(events: StreamEvent[]): StreamEvent[] {
   return bytes(out) > PAGE_EVENTS_MAX_BYTES ? out.filter((e) => e.type !== "facts") : out;
 }
 
+// The screenshot the report and the PDF show: untrusted image data, decoded and re-encoded as our own
+// JPEG (no metadata), stepped down until it fits SHOT_MAX_BYTES. null for anything else; never throws.
+export async function pageShot(uri: unknown, source: unknown): Promise<PageShot | null> {
+  if (typeof uri !== "string" || uri.length > SHOT_INPUT_MAX_CHARS) return null;
+  const b64 = /^data:image\/(?:jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(uri)?.[1];
+  if (!b64) return null;
+  const from = SHOT_SOURCES.find((s) => s === source) ?? "final";
+  try {
+    const img = sharp(Buffer.from(b64, "base64"), { limitInputPixels: SHOT_MAX_PIXELS });
+    for (const width of [480, 360])
+      for (const quality of [72, 60, 45]) {
+        const jpeg = await img.clone().resize({ width, height: width * 3, fit: "inside", withoutEnlargement: true }).jpeg({ quality }).toBuffer();
+        if (jpeg.length <= SHOT_MAX_BYTES) return { uri: `data:image/jpeg;base64,${jpeg.toString("base64")}`, source: from };
+      }
+  } catch {
+    // not an image sharp can read: no screenshot
+  }
+  return null;
+}
+
 export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput> {
   const events: StreamEvent[] = [];
   let captured: Finding[] = [];
+  let psiOut: PsiResult | null = null;
+  const shot: Record<string, unknown> = {}; // the Design slop room's screenshot facts, as emitted
   const inner = input.deps ?? {};
   const psiFn = inner.runPsi ?? runPsi;
   const renderFn = inner.render ?? ((ctx) => renderPage({ url: ctx.finalUrl, html: ctx.html, signal: ctx.signal }, { fetch: input.fetch }));
@@ -73,7 +101,7 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
   const deps: Partial<AuditDeps> = {
     ...inner,
     buildPage: inner.buildPage ?? ((url, extras) => buildPageContext(url, extras, input.fetch)),
-    runPsi: input.psi ? (url, s) => input.psiLimiter.run(() => psiFn(url, s)) : async () => PSI_SKIPPED,
+    runPsi: input.psi ? (url, s) => input.psiLimiter.run(() => psiFn(url, s)).then((r) => (psiOut = r)) : async () => PSI_SKIPPED,
     // Only a page that needs a render waits for the deep render slot.
     render: (ctx) => (needsRender(ctx.html) ? input.renderLimiter.run(() => renderFn(ctx)) : renderFn(ctx)),
     chair: {
@@ -91,10 +119,23 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
       notice: input.notice,
       llm: input.ai ? input.llm : null,
       signal: input.signal,
-      emit: (e) => events.push(JSON.parse(redactSecrets(JSON.stringify(e))) as StreamEvent),
+      emit: (e) => {
+        // Taken before redaction, which could rewrite a secret-shaped run of base64; pageShot re-encodes it.
+        if (e.type === "facts") for (const f of e.facts) if (f.id === "dslop.screenshot" || f.id === "dslop.screenshot_source") shot[f.id] = f.value;
+        events.push(JSON.parse(redactSecrets(JSON.stringify(e))) as StreamEvent);
+      },
       deps,
     }),
   );
+  // The room's image first; failing that, Google's own screenshot when the test ran (which may show the
+  // loading screen whenever the room gave a source: the page is drawn by JavaScript).
+  const ranPsi = psiOut as PsiResult | null; // assigned inside a callback, which narrowing does not see
+  const screenshot =
+    shot["dslop.screenshot"] !== undefined
+      ? await pageShot(shot["dslop.screenshot"], shot["dslop.screenshot_source"])
+      : ranPsi?.ok
+        ? await pageShot(ranPsi.screenshot, shot["dslop.screenshot_source"] === undefined ? "final" : "final_may_show_loading")
+        : null;
 
   const fatal = events.find((e): e is Extract<StreamEvent, { type: "error" }> => e.type === "error" && e.fatal);
   const finished = events.some((e) => e.type === "done");
@@ -130,5 +171,6 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
     siteType,
     health: healthy.length ? Math.floor(healthy.reduce((a, b) => a + b, 0) / healthy.length) : null,
     issues,
+    screenshot,
   };
 }

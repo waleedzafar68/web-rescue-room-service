@@ -425,6 +425,7 @@ async function auditPhase(ctx: Ctx): Promise<boolean> {
           health: out.health,
           issues: out.issues,
           siteType: out.siteType?.type ?? null,
+          screenshot: out.screenshot,
         },
         spend,
       );

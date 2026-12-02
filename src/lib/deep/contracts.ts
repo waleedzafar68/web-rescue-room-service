@@ -1,6 +1,6 @@
 // Frozen contracts for deep audits (docs/ARCHITECTURE.md "Deep audits"): one crawl of a site, every
-// page audited, one site report. Types and constant tables only, client-safe (no server imports), shared
-// by the job runner, the API routes, the report page and the PDF.
+// page audited, one site report. Types, constant tables and the screenshot caption, client-safe (no
+// server imports), shared by the job runner, the API routes, the report page and the PDF.
 
 import type { Action, ActionPlan, AuditRoomId, Confidence, Effort, Finding, FindingStatus, Impact, Severity, SiteTypeGuess, StreamEvent, Target } from "@/lib/contracts";
 import type { ModelId, ModelProfile } from "@/lib/models";
@@ -238,10 +238,29 @@ export interface DeepAuditListItem {
   costUsd: UsdString | null;
 }
 
+// A page's first screen on a phone, from Google's PageSpeed test: always our own re-encoded JPEG
+// (page-audit.ts pageShot), at most 480 px wide and 80 KB. source is the Design slop room's
+// screenshot source; "final_may_show_loading" may show a loading screen.
+export interface PageShot {
+  uri: string; // data:image/jpeg;base64,...
+  source: "final" | "first_screen" | "final_may_show_loading";
+}
+// The only image source the report page and the PDF print: a base64 JPEG data URI, never a URL.
+export const isShotUri = (v: unknown): v is string => typeof v === "string" && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(v);
+
+// The caption under a page's screenshot, or in its place when there is none.
+export function shotCaption(mode: DeepMode, page: Pick<DeepPageSummary, "isKey">, shot: PageShot | null): string {
+  if (shot) return `First screen on a phone, from Google's PageSpeed test.${shot.source === "final_may_show_loading" ? " It may show the loading screen." : ""}`;
+  return mode === "standard" && !page.isKey
+    ? "No screenshot: in Standard depth Google's test runs only on the key pages."
+    : "No screenshot: Google's test did not return one for this page.";
+}
+
 // GET /api/deep/[id]/pages/[idx]: deriveView(events) draws the page in the existing triage look.
 export interface DeepPageDetail {
   summary: DeepPageSummary;
   events: StreamEvent[];
+  screenshot: PageShot | null; // null for pages audited before screenshots were kept
 }
 
 // What the PDF reads per page.
@@ -249,6 +268,7 @@ export interface DeepPagePdf {
   summary: DeepPageSummary;
   findings: Finding[];
   plan: ActionPlan | null;
+  screenshot: PageShot | null;
 }
 
 // MyUsage.deep and so GET /api/me usage.deep

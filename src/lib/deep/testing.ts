@@ -166,5 +166,6 @@ export function fixturePages(): DeepPagePdf[] {
         : []),
     ],
     plan: idx === 1 ? { ...PLAN, now: [item("shield.csp_missing", "Add a content security policy")], next: [], later: [] } : null,
+    screenshot: null,
   }));
 }

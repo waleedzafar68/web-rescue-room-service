@@ -1,4 +1,6 @@
+import sharp from "sharp";
 import { describe, expect, it } from "vitest";
+import type { DeepPagePdf } from "./contracts";
 import { deepReportHtml, esc, pdfFooterHtml, pdfHeaderHtml } from "./report-html";
 import { fixturePages, fixtureView, NASTY } from "./testing";
 
@@ -25,8 +27,8 @@ describe("deepReportHtml", () => {
     expect(html).toContain("javascript:alert(1)"); // as text only: there is no link to put it in
   });
 
-  it("puts the CSP first in the head and loads nothing", () => {
-    expect(html).toMatch(/<head>\s*<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">/);
+  it("puts the CSP first in the head and loads nothing but data: images", () => {
+    expect(html).toMatch(/<head>\s*<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">/);
   });
 
   it("has the sections in order", () => {
@@ -50,6 +52,46 @@ describe("deepReportHtml", () => {
     expect(pages).toContain("Own finding &lt;/title&gt;");
     expect(pages.match(/Also affected by 1 site-wide issue listed above/g)).toHaveLength(3);
     expect(pages).toContain("Add a content security policy"); // the page plan's NOW
+  });
+
+  it("shows a page's screenshot as our JPEG data URI, and says why a page has none", async () => {
+    const jpeg = await sharp({ create: { width: 48, height: 96, channels: 3, background: "#1d6b43" } }).jpeg().toBuffer();
+    const uri = `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+    const pages = fixturePages();
+    pages[0].screenshot = { uri, source: "final" };
+    pages[2].screenshot = { uri, source: "final_may_show_loading" };
+    const doc = deepReportHtml({ view: fixtureView(), pages });
+    const sections = doc.slice(doc.indexOf("<h2>Page by page")).split('<div class="page">').slice(1);
+    const at = (idx: number) => sections[idx];
+    expect(sections).toHaveLength(3);
+    expect(doc.match(/<img /g)).toHaveLength(2);
+    expect(at(0)).toContain(`<img src="${uri}" alt="First screen of /page-0?q=`);
+    expect(at(0)).toContain("on a phone, from Google&#39;s PageSpeed test\"><figcaption>First screen on a phone, from Google&#39;s PageSpeed test.</figcaption>");
+    expect(at(2)).toContain("First screen on a phone, from Google&#39;s PageSpeed test. It may show the loading screen.");
+    // Page 1 is not a key page of a Standard deep audit; in Full depth, or on a key page, the test just returned nothing.
+    expect(at(1)).toContain("No screenshot: in Standard depth Google&#39;s test runs only on the key pages.");
+    const full = deepReportHtml({ view: fixtureView({ mode: "full", report: { ...fixtureView().report!, mode: "full" } }), pages: fixturePages() });
+    expect(full.match(/No screenshot: Google&#39;s test did not return one for this page\./g)).toHaveLength(3);
+    expect(html.match(/No screenshot: Google&#39;s test did not return one for this page\./g)).toHaveLength(1); // page 0, the key page
+  });
+
+  it("prints no image whose source is not our own JPEG data URI", () => {
+    for (const uri of ["https://shop.example/shot.jpg", "data:image/png;base64,AAAA", `data:image/jpeg;base64,AAAA" onerror="alert(1)`, "data:image/svg+xml;base64,PHN2Zz4="]) {
+      const pages = fixturePages().map((p) => ({ ...p, screenshot: { uri, source: "final" as const } }));
+      const doc = deepReportHtml({ view: fixtureView(), pages });
+      expect(doc).not.toMatch(/<img|onerror="|https:\/\/shop\.example\/shot|base64,AAAA|PHN2Zz4/);
+      expect(doc).toContain("No screenshot: in Standard depth");
+    }
+  });
+
+  it("still renders a page saved before screenshots were kept", () => {
+    // A page object from before the field existed: no screenshot key at all.
+    const old = fixturePages().map((p) => {
+      const o: Partial<DeepPagePdf> = { ...p };
+      delete o.screenshot;
+      return o as DeepPagePdf;
+    });
+    expect(deepReportHtml({ view: fixtureView(), pages: old })).toContain("No screenshot: in Standard depth");
   });
 
   it("uses no em dash anywhere", () => {

@@ -25,6 +25,7 @@ import {
   type DeepStatus,
   type IssueCounts,
   type PageScores,
+  type PageShot,
   type SiteReport,
   type SkipReason,
   type SkipSummary,
@@ -324,6 +325,7 @@ export interface PageOutcome {
   health?: number | null;
   issues?: IssueCounts;
   siteType?: string | null;
+  screenshot?: PageShot | null;
 }
 
 // One write of a page's outcome; cost is added to what earlier runs of the page spent.
@@ -337,7 +339,8 @@ export async function finishPage(db: Db, id: string, idx: number, me: string, o:
         events = ${o.events ? json(o.events) : null}::text::jsonb, findings = ${o.findings ? json(o.findings) : null}::text::jsonb,
         psi_findings = ${json(o.psiFindingIds ?? [])}::text::jsonb, plan = ${o.plan ? json(o.plan) : null}::text::jsonb,
         scores = ${o.scores ? json(o.scores) : null}::text::jsonb, health = ${o.health ?? null}::int,
-        issues = ${o.issues ? json(o.issues) : null}::text::jsonb, site_type = ${o.siteType ?? null}
+        issues = ${o.issues ? json(o.issues) : null}::text::jsonb, site_type = ${o.siteType ?? null},
+        screenshot = ${o.screenshot?.uri ?? null}, screenshot_source = ${o.screenshot?.source ?? null}
       where deep_audit_id = ${id}::uuid and idx = ${idx}`;
     return true;
   });
@@ -619,19 +622,26 @@ export async function listMyDeepAudits(db: Q, userId: string, limit = 20): Promi
   }));
 }
 
+// Null columns (a page audited before screenshots were kept, or with none) read as no screenshot.
+const shotOf = (r: Record<string, unknown>): PageShot | null =>
+  r.screenshot ? { uri: r.screenshot as string, source: (r.screenshot_source as PageShot["source"] | null) ?? "final" } : null;
+
 export async function getDeepPage(db: Q, id: string, idx: number, who: DeepAccessor): Promise<DeepPageDetail | null> {
   if (!Number.isInteger(idx) || idx < 0 || idx > 99) return null;
   const job = await ownJob(db, id, who);
   if (!job) return null;
-  const [r] = await db`select ${PAGE_SUMMARY(db)}, events from deep_audit_pages where deep_audit_id = ${id}::uuid and idx = ${idx}`;
-  return r ? { summary: summaryOf(r), events: (r.events as StreamEvent[] | null) ?? [] } : null;
+  const [r] = await db`select ${PAGE_SUMMARY(db)}, events, screenshot, screenshot_source from deep_audit_pages where deep_audit_id = ${id}::uuid and idx = ${idx}`;
+  return r ? { summary: summaryOf(r), events: (r.events as StreamEvent[] | null) ?? [], screenshot: shotOf(r) } : null;
 }
 
 export async function getDeepPdfData(db: Q, id: string, who: DeepAccessor): Promise<{ view: DeepAuditView; pages: DeepPagePdf[] } | null> {
   const view = await getDeepAudit(db, id, who);
   if (!view) return null;
-  const rows = await db`select ${PAGE_SUMMARY(db)}, findings, plan from deep_audit_pages where deep_audit_id = ${id}::uuid and status = 'done' order by idx`;
-  return { view, pages: rows.map((r) => ({ summary: summaryOf(r), findings: (r.findings as Finding[] | null) ?? [], plan: (r.plan as ActionPlan | null) ?? null })) };
+  const rows = await db`select ${PAGE_SUMMARY(db)}, findings, plan, screenshot, screenshot_source from deep_audit_pages where deep_audit_id = ${id}::uuid and status = 'done' order by idx`;
+  return {
+    view,
+    pages: rows.map((r) => ({ summary: summaryOf(r), findings: (r.findings as Finding[] | null) ?? [], plan: (r.plan as ActionPlan | null) ?? null, screenshot: shotOf(r) })),
+  };
 }
 
 // The display name of a model, for messages.

@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deriveView } from "@/app/_ui/view";
 import type { ChairStage, Fact, Finding, LlmClient, PsiResult, Room, RoomResult, StreamEvent } from "@/lib/contracts";
@@ -8,7 +9,7 @@ import { critic } from "@/lib/rooms/registry";
 import { room as shield } from "@/lib/rooms/shield";
 import { fakePageContext, samplePsi } from "@/lib/testing";
 import { aggregate } from "./aggregate";
-import { auditPage, LEFT_OUT_VALUE, PAGE_EVENTS_MAX_BYTES, PSI_SKIPPED, storedEvents, type AuditPageInput } from "./page-audit";
+import { auditPage, LEFT_OUT_VALUE, PAGE_EVENTS_MAX_BYTES, pageShot, PSI_SKIPPED, SHOT_MAX_BYTES, storedEvents, type AuditPageInput } from "./page-audit";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -207,6 +208,82 @@ describe("auditPage", () => {
     await page(new Map());
     await page(new Map());
     expect(doh).toBe(2 * once);
+  });
+});
+
+// A page with some detail, as a PNG, JPEG or WebP data URI under the pipeline's 150 KB fact limit.
+async function fixtureImage(width: number, height: number, format: "png" | "jpeg" | "webp" = "png"): Promise<string> {
+  const rows = Math.floor(height / 100);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${Array.from({ length: rows }, (_, i) => `<rect x="${(i * 37) % width}" y="${i * 100}" width="${width / 3}" height="40" fill="hsl(${i * 17},70%,50%)"/><text x="20" y="${i * 100 + 80}" font-size="28">Row ${i}</text>`).join("")}</svg>`;
+  const buf = await sharp({ create: { width, height, channels: 3, background: "#f4f1ea" } }).composite([{ input: Buffer.from(svg) }])[format]().toBuffer();
+  return `data:image/${format};base64,${buf.toString("base64")}`;
+}
+const designRoom = (facts: Fact[]): Room => ({ id: "design-slop", collect: async () => facts, interpret: async () => result("design-slop", 70) });
+const jpegOf = async (uri: string) => sharp(Buffer.from(uri.replace(/^data:image\/jpeg;base64,/, ""), "base64")).metadata();
+
+describe("page screenshots", () => {
+  it("keeps the Design slop room's 1000x2000 PNG as our own JPEG, 480 px wide and under 80 KB, while the stored events still leave it out", async () => {
+    const png = await fixtureImage(1000, 2000);
+    const out = await auditPage(input({ psi: true }, { rooms: [designRoom([{ id: "dslop.screenshot", value: png, source: "psi" }])] }));
+    expect(out.screenshot?.source).toBe("final");
+    expect(out.screenshot?.uri).toMatch(/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/);
+    const jpeg = Buffer.from(out.screenshot!.uri.split(",")[1], "base64");
+    expect(jpeg.length).toBeLessThanOrEqual(SHOT_MAX_BYTES);
+    const meta = await jpegOf(out.screenshot!.uri);
+    expect(meta).toMatchObject({ format: "jpeg", width: 480, height: 960 });
+    expect(meta.exif).toBeUndefined();
+    const stored = out.events.flatMap((e) => (e.type === "facts" ? e.facts : [])).find((f) => f.id === "dslop.screenshot");
+    expect(stored?.value).toBe(LEFT_OUT_VALUE);
+    expect(JSON.stringify(out.events)).not.toContain("data:image");
+  });
+
+  it("keeps the room's source, so the caption can say the picture may show a loading screen", async () => {
+    const facts: Fact[] = [
+      { id: "dslop.screenshot", value: await fixtureImage(412, 823, "jpeg"), source: "psi" },
+      { id: "dslop.screenshot_source", value: "final_may_show_loading", source: "psi" },
+    ];
+    const out = await auditPage(input({}, { rooms: [designRoom(facts)] }));
+    expect(out.screenshot?.source).toBe("final_may_show_loading");
+    expect((await jpegOf(out.screenshot!.uri)).width).toBe(412); // never enlarged
+  });
+
+  it("falls back to Google's own screenshot when the room kept none but the test ran, and has none when it did not run", async () => {
+    const webp = await fixtureImage(412, 823, "webp");
+    const runPsi = async () => ({ ...(samplePsi() as Extract<PsiResult, { ok: true }>), screenshot: webp });
+    expect((await auditPage(input({ psi: true }, { runPsi }))).screenshot?.source).toBe("final");
+    expect((await auditPage(input({ psi: false }, { runPsi }))).screenshot).toBeNull();
+  });
+
+  it("gives no screenshot, and never throws, for anything but a readable JPEG, PNG or WebP data URI", async () => {
+    const png = await fixtureImage(100, 200);
+    const bad: unknown[] = [
+      null,
+      42,
+      "https://shop.example/shot.png",
+      "data:image/png;base64,aGVsbG8gd29ybGQ=", // not an image
+      png.replace("image/png", "image/svg+xml"),
+      png.replace("image/png", "image/gif"),
+      `${png}" onerror="alert(1)`,
+      `data:image/png;base64,${"A".repeat(2_000_001)}`,
+    ];
+    for (const v of bad) await expect(pageShot(v, "final")).resolves.toBeNull();
+    const out = await auditPage(input({}, { rooms: [designRoom([{ id: "dslop.screenshot", value: "data:image/png;base64,AAAA", source: "psi" }])] }));
+    expect(out.status).toBe("done");
+    expect(out.screenshot).toBeNull();
+  });
+
+  it("steps quality and width down to fit, and drops an image that never fits", async () => {
+    const noisy = async (w: number, h: number, sigma: number) => {
+      const buf = await sharp({ create: { width: w, height: h, channels: 3, background: "#808080", noise: { type: "gaussian", mean: 128, sigma } } }).png().toBuffer();
+      return `data:image/png;base64,${buf.toString("base64")}`;
+    };
+    // Measured with sharp 0.35.5: about 172 KB at 480 px and quality 72, 99 KB at quality 45, 72 KB at 360 px.
+    const stepped = await pageShot(await noisy(480, 960, 40), "nonsense");
+    expect(stepped?.source).toBe("final"); // an unknown source reads as Google's plain screenshot
+    expect(Buffer.from(stepped!.uri.split(",")[1], "base64").length).toBeLessThanOrEqual(SHOT_MAX_BYTES);
+    expect((await jpegOf(stepped!.uri)).width).toBe(360);
+    // At least 160 KB at every step.
+    expect(await pageShot(await noisy(360, 1080, 127), "final")).toBeNull();
   });
 });
 

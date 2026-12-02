@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ROOM_TITLES, SEVERITIES, type Severity } from "@/lib/contracts";
-import { ACTIVE_DEEP_STATUSES, SKIP_LABELS, type DeepAuditView, type DeepPageDetail, type DeepPageSummary, type SiteIssue } from "@/lib/deep/contracts";
+import { ACTIVE_DEEP_STATUSES, isShotUri, shotCaption, SKIP_LABELS, type DeepAuditView, type DeepMode, type DeepPageDetail, type DeepPageSummary, type SiteIssue } from "@/lib/deep/contracts";
 import { MODELS, modelsOf } from "@/lib/models";
 import { Quote, Sev } from "./bits";
 import { Board } from "./board";
@@ -352,7 +352,21 @@ function SiteIssues({ v, onOpen }: { v: DeepAuditView; onOpen: (idx: number) => 
   );
 }
 
-function PageSection({ s, href, cache }: { s: DeepPageSummary; href: string; cache: Map<number, DeepPageDetail> }) {
+// The page's first screen, or why there is none; drawn once the page's detail has loaded.
+function PageShotFigure({ s, mode, detail }: { s: DeepPageSummary; mode: DeepMode; detail: DeepPageDetail }) {
+  const shot = detail.screenshot && isShotUri(detail.screenshot.uri) ? detail.screenshot : null;
+  const caption = shotCaption(mode, s, shot);
+  if (!shot) return <p className="text-sm text-ink-soft sm:max-w-56">{caption}</p>;
+  return (
+    <figure className="w-full max-w-56 shrink-0 sm:w-56">
+      {/* eslint-disable-next-line @next/next/no-img-element -- our own inline JPEG data URI, nothing for next/image to optimise */}
+      <img src={shot.uri} alt={`First screen of ${pathOf(s.url)} on a phone, from Google's PageSpeed test`} className="block h-auto w-full border-2 border-ink" />
+      <figcaption className="mt-1 text-sm text-ink-soft">{caption}</figcaption>
+    </figure>
+  );
+}
+
+function PageSection({ s, mode, href, cache }: { s: DeepPageSummary; mode: DeepMode; href: string; cache: Map<number, DeepPageDetail> }) {
   const [detail, setDetail] = useState<DeepPageDetail | null>(cache.get(s.idx) ?? null);
   const [problem, setProblem] = useState<string | null>(null);
   const headRef = useRef<HTMLHeadingElement>(null);
@@ -381,18 +395,21 @@ function PageSection({ s, href, cache }: { s: DeepPageSummary; href: string; cac
   const scores = Object.entries(s.scores ?? {}) as [keyof typeof ROOM_TITLES, { score: number; outOf: number; label: string }][];
   return (
     <section id={`page-${s.idx}`} aria-labelledby="page-h" className="scroll-mt-4 space-y-5 border-t-2 border-ink pt-6">
-      <div>
-        <p className="text-sm font-bold text-ink-soft">{s.isKey ? "Key page" : "Page"}</p>
-        <h3 id="page-h" ref={headRef} tabIndex={-1} className="sign text-3xl [overflow-wrap:anywhere] sm:text-4xl">
-          {pathOf(s.url)}
-        </h3>
-        <p className="mt-1 text-sm [overflow-wrap:anywhere]">{s.url}</p>
-        {s.title && <p className="mt-1">{s.title}</p>}
-        <p className="mt-1 text-sm">
-          Health {s.health === null ? "not measured" : `${s.health} of 100`}. {s.ai === "live" ? "AI and code checks" : "Code checks only"}. Google&apos;s lab test{" "}
-          {s.psi ? "ran" : "did not run"}.
-        </p>
-        {s.error && <p className="mt-1 font-bold">{s.error}</p>}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <p className="text-sm font-bold text-ink-soft">{s.isKey ? "Key page" : "Page"}</p>
+          <h3 id="page-h" ref={headRef} tabIndex={-1} className="sign text-3xl [overflow-wrap:anywhere] sm:text-4xl">
+            {pathOf(s.url)}
+          </h3>
+          <p className="mt-1 text-sm [overflow-wrap:anywhere]">{s.url}</p>
+          {s.title && <p className="mt-1">{s.title}</p>}
+          <p className="mt-1 text-sm">
+            Health {s.health === null ? "not measured" : `${s.health} of 100`}. {s.ai === "live" ? "AI and code checks" : "Code checks only"}. Google&apos;s lab test{" "}
+            {s.psi ? "ran" : "did not run"}.
+          </p>
+          {s.error && <p className="mt-1 font-bold">{s.error}</p>}
+        </div>
+        {s.status === "done" && detail && <PageShotFigure s={s} mode={mode} detail={detail} />}
       </div>
       {scores.length > 0 && (
         <dl className="grid grid-cols-2 gap-px border-2 border-ink bg-ink sm:grid-cols-4">
@@ -515,7 +532,7 @@ function Pages({ v, open, onOpen, pagesBase, cache }: { v: DeepAuditView; open: 
       )}
       {shown && (
         <>
-          <PageSection key={shown.idx} s={shown} href={`${pagesBase}/${shown.idx}`} cache={cache} />
+          <PageSection key={shown.idx} s={shown} mode={v.mode} href={`${pagesBase}/${shown.idx}`} cache={cache} />
           <button type="button" className="btn btn-plain" onClick={() => onOpen(null)}>
             Close this page
           </button>

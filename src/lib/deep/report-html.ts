@@ -1,11 +1,12 @@
 // The deep audit report as one self-contained HTML document for the PDF (docs/ARCHITECTURE.md "Deep
 // audits", PDF). Pure. Every value from the report goes through esc(); the only unescaped strings are
-// this module's own markup and CSS. The document loads nothing: a default-src 'none' CSP, no script,
-// image, stylesheet link, font or link target, and audited addresses printed as text. Severity and plan
-// bands carry words, so the PDF reads in black and white.
+// this module's own markup and CSS. The document loads nothing: a default-src 'none' CSP that allows
+// only data: images, no script, stylesheet link, font or link target, and audited addresses printed as
+// text. The only images are the pages' screenshots, our own JPEG data URIs (isShotUri). Severity and
+// plan bands carry words, so the PDF reads in black and white.
 
 import { EFFORT_LABELS, ROOM_TITLES, SEVERITIES, type ActionPlan, type AuditRoomId, type Finding, type PlanItem, type Severity } from "@/lib/contracts";
-import { SKIP_LABELS, type DeepAuditView, type DeepPagePdf, type SiteIssue } from "./contracts";
+import { isShotUri, shotCaption, SKIP_LABELS, type DeepAuditView, type DeepMode, type DeepPagePdf, type SiteIssue } from "./contracts";
 
 const ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
@@ -55,6 +56,11 @@ th { border-bottom: 2px solid #15232d; }
 .page { break-before: auto; border-top: 2px solid #15232d; margin-top: 14pt; padding-top: 6pt; }
 h2 + .page { border-top: 0; margin-top: 0; }
 .sub { font-weight: 700; break-after: avoid; }
+.pagehead { display: flex; gap: 10pt; align-items: flex-start; break-inside: avoid; }
+.pagehead > div { flex: 1; min-width: 0; }
+.shot { margin: 0; width: 48mm; flex: none; break-inside: avoid; }
+.shot img { display: block; width: 100%; height: auto; max-height: 110mm; object-fit: contain; object-position: top; border: 1px solid #15232d; }
+.shot figcaption { font-size: 8.5pt; color: #4b5a63; margin-top: 2pt; }
 `;
 
 function sev(s: Severity): string {
@@ -161,7 +167,26 @@ function scoreRow(scores: DeepPagePdf["summary"]["scores"]): string {
 
 const listed = (f: Finding) => f.status === "measured" && (f.kind === "issue" || f.kind === "needs-input") && f.target !== "audit_coverage";
 
-function pageSection(p: DeepPagePdf, sitewide: SiteIssue[]): string {
+// The page's screenshot with its caption, or the caption saying why there is none.
+function shotFigure(p: DeepPagePdf, mode: DeepMode): string {
+  const shot = p.screenshot && isShotUri(p.screenshot.uri) ? p.screenshot : null;
+  const caption = esc(shotCaption(mode, p.summary, shot));
+  if (!shot) return `<p class="small muted">${caption}</p>`;
+  const alt = `First screen of ${pathOf(p.summary.url)} on a phone, from Google's PageSpeed test`;
+  return `<figure class="shot"><img src="${esc(shot.uri)}" alt="${esc(alt)}"><figcaption>${caption}</figcaption></figure>`;
+}
+
+// As deep-view.ts pathOf, for the alt text; src/lib does not import from src/app.
+function pathOf(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.pathname}${u.search}`;
+  } catch {
+    return url;
+  }
+}
+
+function pageSection(p: DeepPagePdf, sitewide: SiteIssue[], mode: DeepMode): string {
   const s = p.summary;
   const shared = sitewide.filter((i) => i.pages.some((x) => x.idx === s.idx));
   const inShared = (f: Finding) => shared.some((i) => i.memberIds.includes(base(f.id)) || i.pages.some((x) => x.idx === s.idx && x.findingId === f.id));
@@ -173,11 +198,13 @@ function pageSection(p: DeepPagePdf, sitewide: SiteIssue[]): string {
         `<div class="item"><p>${sev(f.severity)} <b>${esc(f.title)}</b></p><p>${esc(f.recommendation)}</p>${f.evidence?.[0] ? `<p class="quote">${esc(f.evidence[0])}</p>` : ""}</div>`,
     )
     .join("");
-  return `<div class="page">
-<h3 class="addr">${esc(s.url)}</h3>
+  const head = `<h3 class="addr">${esc(s.url)}</h3>
 ${s.title ? `<p>${esc(s.title)}</p>` : ""}
 <p class="small">${s.isKey ? "Key page. " : ""}Health ${s.health === null ? "not measured" : `${esc(s.health)} of 100`}. ${s.ai === "live" ? "AI and code checks" : "Code checks only"}. Google's lab test ${s.psi ? "ran" : "did not run"}.</p>
-${scoreRow(s.scores)}
+${scoreRow(s.scores)}`;
+  const figure = shotFigure(p, mode);
+  return `<div class="page">
+${figure.startsWith("<figure") ? `<div class="pagehead"><div>${head}</div>${figure}</div>` : `${head}\n${figure}`}
 ${now.length ? `<p class="sub">Fix first on this page</p><ul>${now.map((i) => `<li>${esc(i.title)}</li>`).join("")}</ul>` : ""}
 ${findings ? `<p class="sub">Issues on this page</p>${findings}` : "<p>No issues of its own beyond the site-wide ones.</p>"}
 ${shared.length ? `<p class="small muted">Also affected by ${shared.length} site-wide ${shared.length === 1 ? "issue" : "issues"} listed above.</p>` : ""}
@@ -190,10 +217,10 @@ export function deepReportHtml(input: { view: DeepAuditView; pages: DeepPagePdf[
   if (!r) throw new Error("deepReportHtml needs a finished report");
   const issues = new Map(r.issues.map((i) => [i.id, i]));
   const sitewide = r.issues.filter((i) => i.sitewide);
-  const pages = [...input.pages].sort((a, b) => a.summary.idx - b.summary.idx).map((p) => pageSection(p, sitewide));
+  const pages = [...input.pages].sort((a, b) => a.summary.idx - b.summary.idx).map((p) => pageSection(p, sitewide, r.mode));
   return `<!doctype html>
 <html lang="en"><head>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
 <meta charset="utf-8">
 <title>Website audit: ${esc(r.site)}</title>
 <style>${CSS}</style>

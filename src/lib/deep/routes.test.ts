@@ -9,6 +9,8 @@ import { POST as START } from "@/app/api/deep/route";
 import type { Db } from "@/lib/db";
 import { testDb } from "@/lib/db/testing";
 import { ensureUser } from "@/lib/ledger";
+import type { DeepPageDetail } from "./contracts";
+import { finishPage, getDeepPdfData } from "./store";
 import { fixturePages, fixtureReport } from "./testing";
 
 vi.mock("next/server", async (orig) => ({ ...(await orig<typeof import("next/server")>()), connection: async () => undefined }));
@@ -61,6 +63,25 @@ describe("deep audit routes", () => {
     expect((await ADMIN_PDF(req(`/admin/deep/${id}/pdf`), params({ id }))).status).toBe(403);
     as("user_other", true);
     expect((await ADMIN_PAGE(req(`/admin/deep/${id}/pages/0`), params({ id, idx: "0" }))).status).toBe(200);
+  });
+
+  it("save a page's screenshot with its result, and give it to the owner and an admin only; a page saved before has none", async () => {
+    const shot = { uri: `data:image/jpeg;base64,${Buffer.from("not really a jpeg").toString("base64")}`, source: "final_may_show_loading" as const };
+    await t.db`update deep_audits set lease_owner = 'test-runner' where id = ${id}::uuid`;
+    await t.db`insert into deep_audit_pages (deep_audit_id, idx, url, depth, source, status) values (${id}::uuid, 1, 'https://shop.example/about', 1, 'link', 'running')`;
+    expect(await finishPage(t.db, id, 1, "test-runner", { status: "done", error: null, events: [], findings: [], screenshot: shot }, {})).toBe(true);
+    await t.db`update deep_audits set lease_owner = null where id = ${id}::uuid`;
+    as("user_owner");
+    const body = async (r: Response) => (await r.json()) as DeepPageDetail;
+    expect((await body(await PAGE(req(`/api/deep/${id}/pages/1`), params({ id, idx: "1" })))).screenshot).toEqual(shot);
+    expect((await body(await PAGE(req(`/api/deep/${id}/pages/0`), params({ id, idx: "0" })))).screenshot).toBeNull(); // null columns
+    expect((await getDeepPdfData(t.db, id, { userId: "user_owner" }))!.pages.map((p) => p.screenshot)).toEqual([null, shot]);
+    expect(JSON.stringify(await (await ONE(req(`/api/deep/${id}`), params({ id }))).json())).not.toContain("data:image"); // not in the report JSON
+    as("user_other");
+    expect((await PAGE(req(`/api/deep/${id}/pages/1`), params({ id, idx: "1" }))).status).toBe(404);
+    expect((await ADMIN_PAGE(req(`/admin/deep/${id}/pages/1`), params({ id, idx: "1" }))).status).toBe(403);
+    as("user_other", true);
+    expect((await body(await ADMIN_PAGE(req(`/admin/deep/${id}/pages/1`), params({ id, idx: "1" })))).screenshot).toEqual(shot);
   });
 
   it("refuse a start or a cancel posted from another site", async () => {

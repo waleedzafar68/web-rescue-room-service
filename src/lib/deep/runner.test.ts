@@ -84,6 +84,7 @@ function output(input: AuditPageInput): AuditPageOutput {
     siteType: { type: "other", confidence: "low", signals: [] },
     health: 80,
     issues: { critical: 0, high: 0, medium: 1, low: 0 },
+    screenshot: null,
   };
 }
 
