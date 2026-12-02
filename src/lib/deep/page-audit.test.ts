@@ -254,6 +254,22 @@ describe("page screenshots", () => {
     expect((await auditPage(input({ psi: false }, { runPsi }))).screenshot).toBeNull();
   });
 
+  it("says Google's fallback screenshot may show the loading screen when the render drew the page, even when the room failed or did not run", async () => {
+    const webp = await fixtureImage(412, 823, "webp");
+    const runPsi = async () => ({ ...(samplePsi() as Extract<PsiResult, { ok: true }>), screenshot: webp });
+    const render = async () => ({ outcome: { status: "rendered" as const, ms: 900 } });
+    const broken: Room = {
+      id: "design-slop",
+      collect: async () => {
+        throw new Error("room failed");
+      },
+      interpret: async () => result("design-slop", null),
+    };
+    expect((await auditPage(input({ psi: true }, { runPsi, render, rooms: [broken] }))).screenshot?.source).toBe("final_may_show_loading");
+    expect((await auditPage(input({ psi: true }, { runPsi, render }))).screenshot?.source).toBe("final_may_show_loading");
+    expect((await auditPage(input({ psi: true }, { runPsi, rooms: [broken] }))).screenshot?.source).toBe("final"); // no render: as the room would
+  });
+
   it("gives no screenshot, and never throws, for anything but a readable JPEG, PNG or WebP data URI", async () => {
     const png = await fixtureImage(100, 200);
     const bad: unknown[] = [

@@ -248,12 +248,13 @@ export interface PageShot {
 // The only image source the report page and the PDF print: a base64 JPEG data URI, never a URL.
 export const isShotUri = (v: unknown): v is string => typeof v === "string" && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(v);
 
-// The caption under a page's screenshot, or in its place when there is none.
-export function shotCaption(mode: DeepMode, page: Pick<DeepPageSummary, "isKey">, shot: PageShot | null): string {
+// The caption under a page's screenshot, or in its place when there is none. When the test ran, a
+// missing picture may be ours (a page audited before screenshots were kept, or one pageShot dropped),
+// so the caption does not blame Google.
+export function shotCaption(mode: DeepMode, page: Pick<DeepPageSummary, "isKey" | "psi">, shot: PageShot | null): string {
   if (shot) return `First screen on a phone, from Google's PageSpeed test.${shot.source === "final_may_show_loading" ? " It may show the loading screen." : ""}`;
-  return mode === "standard" && !page.isKey
-    ? "No screenshot: in Standard depth Google's test runs only on the key pages."
-    : "No screenshot: Google's test did not return one for this page.";
+  if (mode === "standard" && !page.isKey) return "No screenshot: in Standard depth Google's test runs only on the key pages.";
+  return page.psi ? "No screenshot was kept for this page." : "No screenshot: Google's test did not return one for this page.";
 }
 
 // GET /api/deep/[id]/pages/[idx]: deriveView(events) draws the page in the existing triage look.

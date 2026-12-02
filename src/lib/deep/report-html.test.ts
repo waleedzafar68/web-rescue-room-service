@@ -75,6 +75,16 @@ describe("deepReportHtml", () => {
     expect(html.match(/No screenshot: Google&#39;s test did not return one for this page\./g)).toHaveLength(1); // page 0, the key page
   });
 
+  it("does not blame Google for a missing picture when its test ran (an old report, or a picture we dropped)", () => {
+    const pages = fixturePages().map((p) => ({ ...p, summary: { ...p.summary, psi: true } }));
+    const full = deepReportHtml({ view: fixtureView({ mode: "full", report: { ...fixtureView().report!, mode: "full" } }), pages });
+    expect(full.match(/No screenshot was kept for this page\./g)).toHaveLength(3);
+    expect(full).not.toContain("did not return one");
+    const standard = deepReportHtml({ view: fixtureView(), pages });
+    expect(standard.match(/No screenshot was kept for this page\./g)).toHaveLength(1); // page 0, the key page
+    expect(standard.match(/No screenshot: in Standard depth/g)).toHaveLength(2);
+  });
+
   it("prints no image whose source is not our own JPEG data URI", () => {
     for (const uri of ["https://shop.example/shot.jpg", "data:image/png;base64,AAAA", `data:image/jpeg;base64,AAAA" onerror="alert(1)`, "data:image/svg+xml;base64,PHN2Zz4="]) {
       const pages = fixturePages().map((p) => ({ ...p, screenshot: { uri, source: "final" as const } }));

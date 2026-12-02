@@ -92,6 +92,7 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
   const events: StreamEvent[] = [];
   let captured: Finding[] = [];
   let psiOut: PsiResult | null = null;
+  let rendered = false; // the render drew the page, so Google's screenshot may show its loading screen
   const shot: Record<string, unknown> = {}; // the Design slop room's screenshot facts, as emitted
   const inner = input.deps ?? {};
   const psiFn = inner.runPsi ?? runPsi;
@@ -103,7 +104,7 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
     buildPage: inner.buildPage ?? ((url, extras) => buildPageContext(url, extras, input.fetch)),
     runPsi: input.psi ? (url, s) => input.psiLimiter.run(() => psiFn(url, s)).then((r) => (psiOut = r)) : async () => PSI_SKIPPED,
     // Only a page that needs a render waits for the deep render slot.
-    render: (ctx) => (needsRender(ctx.html) ? input.renderLimiter.run(() => renderFn(ctx)) : renderFn(ctx)),
+    render: (ctx) => (needsRender(ctx.html) ? input.renderLimiter.run(() => renderFn(ctx)) : renderFn(ctx)).then((r) => ((rendered = r.outcome.status === "rendered"), r)),
     chair: {
       plan: (ci, llm) => {
         // Stored and printed in the site report: redacted like the streamed events.
@@ -127,14 +128,14 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
       deps,
     }),
   );
-  // The room's image first; failing that, Google's own screenshot when the test ran (which may show the
-  // loading screen whenever the room gave a source: the page is drawn by JavaScript).
+  // The room's image first; failing that, Google's own screenshot when the test ran, which may show the
+  // loading screen when the render drew the page (as designScreenshot labels it, even if the room failed).
   const ranPsi = psiOut as PsiResult | null; // assigned inside a callback, which narrowing does not see
   const screenshot =
     shot["dslop.screenshot"] !== undefined
       ? await pageShot(shot["dslop.screenshot"], shot["dslop.screenshot_source"])
       : ranPsi?.ok
-        ? await pageShot(ranPsi.screenshot, shot["dslop.screenshot_source"] === undefined ? "final" : "final_may_show_loading")
+        ? await pageShot(ranPsi.screenshot, rendered ? "final_may_show_loading" : "final")
         : null;
 
   const fatal = events.find((e): e is Extract<StreamEvent, { type: "error" }> => e.type === "error" && e.fatal);
