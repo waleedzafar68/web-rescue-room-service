@@ -56,9 +56,9 @@ th { border-bottom: 2px solid #15232d; }
 .page { break-before: auto; border-top: 2px solid #15232d; margin-top: 14pt; padding-top: 6pt; }
 h2 + .page { border-top: 0; margin-top: 0; }
 .sub { font-weight: 700; break-after: avoid; }
-.pagehead { display: flex; gap: 10pt; align-items: flex-start; break-inside: avoid; }
-.pagehead > div { flex: 1; min-width: 0; }
-.shot { margin: 0; width: 48mm; flex: none; break-inside: avoid; }
+.page { display: flow-root; }
+/* Floated so the page's scores and findings wrap beside the picture instead of starting below it. */
+.shot { float: right; margin: 0 0 6pt 10pt; width: 48mm; break-inside: avoid; }
 .shot img { display: block; width: 100%; height: auto; max-height: 110mm; object-fit: contain; object-position: top; border: 1px solid #15232d; }
 .shot figcaption { font-size: 8.5pt; color: #4b5a63; margin-top: 2pt; }
 `;
@@ -204,7 +204,7 @@ ${s.title ? `<p>${esc(s.title)}</p>` : ""}
 ${scoreRow(s.scores)}`;
   const figure = shotFigure(p, mode);
   return `<div class="page">
-${figure.startsWith("<figure") ? `<div class="pagehead"><div>${head}</div>${figure}</div>` : `${head}\n${figure}`}
+${figure.startsWith("<figure") ? `${figure}${head}` : `${head}\n${figure}`}
 ${now.length ? `<p class="sub">Fix first on this page</p><ul>${now.map((i) => `<li>${esc(i.title)}</li>`).join("")}</ul>` : ""}
 ${findings ? `<p class="sub">Issues on this page</p>${findings}` : "<p>No issues of its own beyond the site-wide ones.</p>"}
 ${shared.length ? `<p class="small muted">Also affected by ${shared.length} site-wide ${shared.length === 1 ? "issue" : "issues"} listed above.</p>` : ""}
