@@ -58,10 +58,25 @@ function fromCloudflare(ip: string): boolean {
   return v !== 0 && CLOUDFLARE.check(ip, v === 4 ? "ipv4" : "ipv6");
 }
 
-function ipHash(headers: Headers): string | null {
+// Also the visitor key for audits without an account (src/lib/anonymous.ts), with net64: an IPv6
+// client holds at least a /64, so there the key is the /64 rather than the address.
+export function ipHash(headers: Headers, net64 = false): string | null {
   const ip = clientIp(headers);
   if (!ip) return null;
-  return createHmac("sha256", process.env.CLERK_SECRET_KEY?.trim() || "wrr-dev-ip-key").update(ip).digest("hex").slice(0, 32);
+  return createHmac("sha256", process.env.CLERK_SECRET_KEY?.trim() || "wrr-dev-ip-key").update(net64 ? v6Net64(ip) : ip).digest("hex").slice(0, 32);
+}
+
+// The /64 an IPv6 address is in, as "2001:db8:1:2::/64"; IPv4 and IPv4-mapped addresses unchanged.
+function v6Net64(ip: string): string {
+  if (isIP(ip) !== 6 || ip.includes(".")) return ip;
+  const [head, tail] = ip.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const all = tail === undefined ? h : [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t];
+  return `${all
+    .slice(0, 4)
+    .map((x) => parseInt(x, 16).toString(16))
+    .join(":")}::/64`;
 }
 
 // The actor for a request: who, the request id (Railway's edge's, else a fresh one: a client-sent

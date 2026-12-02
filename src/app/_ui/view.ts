@@ -42,7 +42,7 @@ export interface RunView {
   rulings: Ruling[];
   plan: ActionPlan | null;
   fatal: Extract<StreamEvent, { type: "error" }> | null;
-  notices: string[]; // non-fatal errors worth showing (rate limit, deadline)
+  notices: string[]; // non-fatal errors worth showing (rate limit, deadline, not signed in)
   usage: RunUsageSummary | null; // the run's cost and calls, sent just before done
   done: boolean;
   lastT: number;
@@ -99,7 +99,7 @@ export function deriveView(events: StreamEvent[]): RunView {
         break;
       case "error":
         if (e.fatal) v.fatal = e;
-        else if (e.code === "rate_limited" || e.code === "deadline") v.notices.push(e.message);
+        else if (e.code === "rate_limited" || e.code === "deadline" || e.code === "unauthorized") v.notices.push(e.message);
         break;
       case "usage":
         v.usage = e.usage;

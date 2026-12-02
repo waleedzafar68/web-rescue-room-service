@@ -11,11 +11,11 @@ export const MAX_IN_FLIGHT_PER_USER = 3;
 const perUser = new Map<string, number>();
 const runs = new Set<AbortController>();
 
-// A slot for this user's request, or null when they already have MAX_IN_FLIGHT_PER_USER. Call the
-// returned release once the response is finished (calling it again does nothing).
-export function acquireSlot(userId: string): (() => void) | null {
+// A slot for this user's request (or a signed-out visitor's, with max 1), or null when they already
+// have max. Call the returned release once the response is finished (calling it again does nothing).
+export function acquireSlot(userId: string, max = MAX_IN_FLIGHT_PER_USER): (() => void) | null {
   const n = perUser.get(userId) ?? 0;
-  if (n >= MAX_IN_FLIGHT_PER_USER) return null;
+  if (n >= max) return null;
   perUser.set(userId, n + 1);
   let released = false;
   return () => {

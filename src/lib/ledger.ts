@@ -339,18 +339,19 @@ export function settlementOf(clients: LlmRunClient[]): Partial<Record<ModelId, M
 // uncounted (an unreachable site): a run that spent nothing also stops counting as an audit, up to
 // MAX_UNCOUNTED_RUNS_PER_DAY a user in 24 hours. A failure is logged and leaves the reservation counted at its worst case, which over-counts but
 // never under-counts. Idempotent: a run that is no longer running is left as it was, so a second
-// settle (a repair racing a late settle) changes nothing.
+// settle (a repair racing a late settle) changes nothing. true when this call freed the run (it no
+// longer counts as an audit).
 export async function settleRun(
   db: Db | null,
   res: Reservation,
   outcome: { status: "done" | "failed"; errorCode?: string | null; byModel: Partial<Record<ModelId, ModelSettlement>>; uncounted?: boolean },
-): Promise<void> {
-  if (!db || !res.runId) return;
+): Promise<boolean> {
+  if (!db || !res.runId) return false;
   const ids = [...new Set([...Object.keys(res.reserved), ...Object.keys(outcome.byModel)])] as ModelId[];
   const s = (m: ModelId) => outcome.byModel[m] ?? { usd: 0, calls: 0, inputTokens: 0, outputTokens: 0 };
   try {
-    await db.begin(async (tx) => {
-      if (!(await tx`select 1 from runs where id = ${res.runId}::uuid and status = 'running' for update`).length) return;
+    return await db.begin(async (tx) => {
+      if (!(await tx`select 1 from runs where id = ${res.runId}::uuid and status = 'running' for update`).length) return false;
       if (ids.length)
         await tx`
           insert into run_model_costs (run_id, model_id, reserved_usd, cost_usd, calls, input_tokens, output_tokens)
@@ -367,7 +368,7 @@ export async function settleRun(
           finished_at = now(),
           error_code = coalesce(error_code, ${outcome.errorCode ?? null}::text)
         where id = ${res.runId}::uuid and status = 'running'`;
-      if (!outcome.uncounted) return;
+      if (!outcome.uncounted) return false;
       const freed = await tx`
         update runs r set units = 0
         where id = ${res.runId}::uuid and cost_usd = 0
@@ -375,8 +376,10 @@ export async function settleRun(
                  and x.started_at > now() - interval '1 day') < ${MAX_UNCOUNTED_RUNS_PER_DAY}
         returning id`;
       if (freed.length) await tx`update run_model_costs set units = 0 where run_id = ${res.runId}::uuid`;
+      return freed.length > 0;
     });
   } catch (err) {
     console.error(`[ledger] settle failed (${(err as Error)?.name ?? "error"})`);
+    return false;
   }
 }

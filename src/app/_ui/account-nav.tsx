@@ -8,8 +8,9 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type { Me } from "./account";
 
-// at: when /api/me answered, the "now" that reset times are counted from.
-export type MeState = { status: "loading" } | { status: "signed-out" } | { status: "signed-in"; me: Me; at: number };
+// at: when /api/me answered, the "now" that reset times are counted from. anonymous: a signed-out
+// visitor may run an audit without an account (DeepSeek V4.1 Flash only).
+export type MeState = { status: "loading" } | { status: "signed-out"; anonymous: boolean } | { status: "signed-in"; me: Me; at: number };
 
 const clerkOn = Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim());
 
@@ -18,7 +19,7 @@ export function useMe(): { state: MeState; me: Me | null; at: Date; refresh: () 
   const refresh = useCallback(() => {
     fetch("/api/me", { cache: "no-store" })
       .then(async (r) => {
-        if (r.status === 401) return setState({ status: "signed-out" });
+        if (r.status === 401) return setState({ status: "signed-out", anonymous: ((await r.json().catch(() => null)) as { anonymous?: unknown } | null)?.anonymous === true });
         if (!r.ok) throw new Error(String(r.status));
         setState({ status: "signed-in", me: (await r.json()) as Me, at: Date.now() });
       })

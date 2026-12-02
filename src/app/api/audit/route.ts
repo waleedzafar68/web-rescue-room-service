@@ -4,11 +4,14 @@
 // recorded run, which stays public. Guard order, cheapest first: a cross-site browser POST (403),
 // RECORDED_ONLY, URL normalisation
 // and the forgery rules, a signed-in user (401 without one; 429 with MAX_IN_FLIGHT_PER_USER of their
-// audits and comparisons already running; 403 when suspended), the model profile,
+// audits and comparisons already running; 403 when suspended) or, signed out, an audit without an
+// account while the admin has that tier on (Flash only, one in flight and
+// ANON_AUDITS_PER_VISITOR_DAY a day per visitor; src/lib/anonymous.ts), the model profile,
 // the cache for this URL and profile (only when every model in it is enabled for the user's group), then the provider balance flag and the ledger's reservation
 // against the admin-configured limits (src/lib/ledger.ts: reserved at the run's worst-case cost,
 // settled with what the run client reports), and only then PSI and the providers.
 
+import { ANON_AUDITS_PER_VISITOR_DAY, ANON_PROFILE, ANON_USER_ID, anonymousGroup, countVisitorAudit, oneAtATime, visitorAudits, visitorKey } from "@/lib/anonymous";
 import { actorFor } from "@/lib/audit-log";
 import { getUser, sessionUserId } from "@/lib/auth";
 import type { ErrorCode, RecordedMeta, StreamEvent } from "@/lib/contracts";
@@ -74,8 +77,10 @@ export async function POST(request: Request): Promise<Response> {
   if (norm && !norm.ok) return oneShot(400, norm.reason);
   // A cap on this user's requests in flight, from the session alone, before any database work.
   const sessionId = norm ? await sessionUserId() : null;
-  if (norm && !sessionId) return oneShot(401, "Sign in to run a live audit.", "unauthorized");
-  const release = sessionId ? acquireSlot(sessionId) : null;
+  // Signed out: an audit without an account (src/lib/anonymous.ts), one in flight per visitor.
+  const visitor = norm && !sessionId ? visitorKey(request) : null;
+  const release = sessionId ? acquireSlot(sessionId) : visitor ? acquireSlot(`visitor:${visitor}`, 1) : null;
+  if (visitor && !release) return oneShot(429, "You already have an audit running. Wait for it to finish, then try again.", "rate_limited");
   if (sessionId && !release) return oneShot(429, "You already have audits running. Wait for one to finish, then try again.", "rate_limited");
   const refuse = (status: number, message: string, code?: ErrorCode) => {
     release?.();
@@ -83,14 +88,17 @@ export async function POST(request: Request): Promise<Response> {
   };
   let user: Awaited<ReturnType<typeof getUser>> = null;
   try {
-    user = norm ? await getUser(request) : null;
+    // The system user all anonymous runs are recorded against, while the admin has the tier on.
+    const anonGroup = visitor ? await anonymousGroup(getDb()) : null;
+    user = anonGroup ? { id: ANON_USER_ID, groupId: anonGroup } : norm && !visitor ? await getUser(request) : null;
   } catch (err) {
     release?.();
     throw err;
   }
   if (norm && !user) return refuse(401, "Sign in to run a live audit.", "unauthorized");
   if (user?.status === "suspended") return refuse(403, "This account is suspended, so it cannot run live audits.", "forbidden");
-  const profile = !norm || body.profile === undefined ? defaultProfile() : parseProfile(body.profile);
+  // Without an account every role runs on Flash, whatever the body asks for.
+  const profile = visitor ? ANON_PROFILE : !norm || body.profile === undefined ? defaultProfile() : parseProfile(body.profile);
   if (!profile) return refuse(400, "Choose a known model for the rooms and for the judge.");
 
   const encoder = new TextEncoder();
@@ -119,6 +127,9 @@ export async function POST(request: Request): Promise<Response> {
           return;
         }
 
+        // Only a page that thinks it is signed in sends a profile: say why it is not the model it picked.
+        if (visitor && body.profile !== undefined)
+          emit({ type: "error", t: 0, code: "unauthorized", message: "You are not signed in, so this audit uses DeepSeek V4.1 Flash. Sign in to choose another model.", fatal: false });
         // A replay makes no reservation, so it must not hand out a model the user's group has off.
         const db = getDb();
         const models = [...new Set(ROLES.map((r) => profile[r]))];
@@ -130,6 +141,12 @@ export async function POST(request: Request): Promise<Response> {
             signal: abort.signal,
             patchRun: (e) => ({ ...e, cachedFrom: cached.at }),
           });
+          return;
+        }
+        // A replay above is free; a new run counts toward the visitor's own daily audits.
+        if (visitor && visitorAudits(visitor) >= ANON_AUDITS_PER_VISITOR_DAY) {
+          emit({ type: "error", t: 0, code: "rate_limited", message: "You have used today's free audits without an account. Sign in to run more.", fatal: false });
+          await replayRecorded(emit, abort.signal, "Daily live-audit limit reached. This is a recorded run of an example site, not your URL.");
           return;
         }
 
@@ -145,20 +162,26 @@ export async function POST(request: Request): Promise<Response> {
         }
         // The reservation is the run's worst case; the run client never spends past it. A spend
         // refusal (kill switch, a cap, the ledger unavailable) makes the run code-only instead.
-        const quota = await reserveRun(db, {
-          userId: user!.id,
-          kind: "audit",
-          url: norm.url,
-          models,
-          estimateUsd: mode === "live" ? estimateByModel(profile) : {},
-          codeOnlyFallback: true,
-          actor: actorFor("user", user!.id, request),
-        });
+        const reserve = () =>
+          reserveRun(db, {
+            userId: user!.id,
+            kind: "audit",
+            url: norm.url,
+            models,
+            estimateUsd: mode === "live" ? estimateByModel(profile) : {},
+            codeOnlyFallback: true,
+            actor: actorFor("user", user!.id, request),
+          });
+        const quota = await (visitor ? oneAtATime(reserve) : reserve());
         if (!quota.ok) {
           const r = quota.refusal;
           if (r.reason === "audits" || r.reason === "store") {
             // store: the ledger failed, so the audit cannot be counted; it does not run uncounted.
-            emit({ type: "error", t: 0, code: "rate_limited", message: `${refusalText(r)} Here is a recorded run of an example site instead.`, fatal: false });
+            const message =
+              visitor && r.reason === "audits"
+                ? "Today's free audits without an account are used up. Sign in to run one, or try the recorded example."
+                : `${refusalText(r)} Here is a recorded run of an example site instead.`;
+            emit({ type: "error", t: 0, code: "rate_limited", message, fatal: false });
             await replayRecorded(
               emit,
               abort.signal,
@@ -172,10 +195,15 @@ export async function POST(request: Request): Promise<Response> {
           }
           return;
         }
+        if (visitor) countVisitorAudit(visitor);
         const down = quota.reservation.downgradedBy;
         if (down) {
           mode = "code-only";
-          notice = `${refusalText(down)} This audit shows code-only results: real scores, no AI debate.${down.reason === "user_spend" || down.reason === "user_month" ? " A cheaper model may still fit." : ""}`;
+          const own = down.reason === "user_spend" || down.reason === "user_month";
+          // Without an account the "user" is everyone signed out: their shared allowance, no model choice.
+          notice = visitor
+            ? `${own || down.reason === "group_spend" ? "Today's AI budget for audits without an account is used up." : refusalText(down)} This audit shows code-only results: real scores, no AI debate.`
+            : `${refusalText(down)} This audit shows code-only results: real scores, no AI debate.${own ? " A cheaper model may still fit." : ""}`;
         }
         // A downgraded run is not cached: not for others (a user's or group's own limit), and not
         // past the kill switch, a pool or the store coming back.
@@ -201,8 +229,10 @@ export async function POST(request: Request): Promise<Response> {
           // Settle even when the visitor left mid-run: what was spent is spent. close() stops any
           // call still queued and counts the ones in flight at their worst case.
           llm.close();
-          // An unreachable site audited nothing, so it does not use up one of the day's audits.
-          await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
+          // An unreachable site audited nothing, so it does not use up one of the day's audits, while
+          // the ledger frees it (MAX_UNCOUNTED_RUNS_PER_DAY); only then does the visitor get theirs back.
+          const freed = await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
+          if (visitor && freed) countVisitorAudit(visitor, -1);
         }
         const run = events[0];
         const finished = events.at(-1)?.type === "done";

@@ -158,13 +158,13 @@ export function Notes({ notes }: { notes: string[] }) {
 }
 
 // Shown when the API answers 401: /sign-in is Clerk's sign-in form.
-export function SignInPanel({ what }: { what: string }) {
+export function SignInPanel({ text }: { text: string }) {
   return (
     <section role="alert" aria-labelledby="signin-h" className="rounded-[4px] border-2 border-ink bg-sheet p-5">
       <h2 id="signin-h" className="sign text-3xl">
         Sign in to run live audits
       </h2>
-      <p className="mt-2">{what} calls paid AI models, so it needs an account. The recorded example stays open to everyone.</p>
+      <p className="mt-2">{text} The recorded example stays open to everyone.</p>
       <Link href="/sign-in" prefetch={false} className="btn btn-ink mt-4">
         Sign in
       </Link>
