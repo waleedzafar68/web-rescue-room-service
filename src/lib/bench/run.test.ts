@@ -159,14 +159,14 @@ describe("judging through the provider layer", () => {
     expect(s.spend.totalUsd).toBeCloseTo(r.auditUsd + r.judgeUsd["deepseek-v4-pro"]!);
     expect(s.entries.map((m) => [m.entry, m.label])).toEqual([
       ["deepseek", "DeepSeek"],
-      ["competition", "Sonnet + Haiku (competition mix)"],
+      ["competition", "Sonnet + Haiku (budget mix)"],
     ]);
     expect(s.entries.map((m) => m.quality)).toEqual([expect.any(Number), expect.any(Number)]);
     expect(s.entries.map((m) => m.totalUsd)).toEqual([expect.closeTo(0.004, 9), expect.closeTo(0.004, 9)]);
     expect(Object.keys(s.nowOverlap)).toEqual(["deepseek vs competition"]);
     const md = markdownReport(s);
     expect(md).toContain("| Configuration | Judge | Rooms | Quality (0-100) | deepseek-v4-pro | Total cost |");
-    expect(md).toContain("| competition (Sonnet + Haiku (competition mix)) | claude-sonnet-5-5 | claude-haiku-5-5 |");
+    expect(md).toContain("| competition (Sonnet + Haiku (budget mix)) | claude-sonnet-5-5 | claude-haiku-5-5 |");
     expect(md).toContain("## Cost per site");
     expect(md).toContain("| gov.uk | $0.0040 | $0.0040 |");
     expect(md).toContain("### gov.uk (repeat 1)");

@@ -268,7 +268,7 @@ export type ConfigId = (typeof CONFIG_IDS)[number];
 export const CONFIGS: readonly (ModelConfig & { id: ConfigId })[] = [
   { id: "all-opus", label: "All Opus", profile: { rooms: "claude-opus-5-5", judge: "claude-opus-5-5" } },
   { id: "opus-sonnet", label: "Opus + Sonnet", profile: { rooms: "claude-sonnet-5-5", judge: "claude-opus-5-5" } },
-  { id: "competition", label: "Sonnet + Haiku (competition mix)", profile: { rooms: "claude-haiku-5-5", judge: "claude-sonnet-5-5" } },
+  { id: "competition", label: "Sonnet + Haiku (budget mix)", profile: { rooms: "claude-haiku-5-5", judge: "claude-sonnet-5-5" } },
   { id: "deepseek", label: "DeepSeek", profile: { rooms: "deepseek-flash", judge: "deepseek-v4-pro" } },
   { id: "deepseek-opus", label: "Opus + DeepSeek", profile: { rooms: "deepseek-flash", judge: "claude-opus-5-5" } },
   { id: "fable-opus", label: "Fable + Opus", profile: { rooms: "claude-opus-5-5", judge: "claude-fable-5-2" } },

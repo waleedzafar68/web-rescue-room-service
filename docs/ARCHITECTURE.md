@@ -355,7 +355,7 @@ This copy is a separate service. It calls DeepSeek and Anthropic directly with t
 |---|---|---|---|---|
 | `all-opus` | All Opus | `claude-opus-5-5` | `claude-opus-5-5` | $2.0790 |
 | `opus-sonnet` | Opus + Sonnet | `claude-opus-5-5` | `claude-sonnet-5-5` | $1.4710 |
-| `competition` | Sonnet + Haiku (competition mix) | `claude-sonnet-5-5` | `claude-haiku-5-5` | $0.4044 |
+| `competition` | Sonnet + Haiku (budget mix) | `claude-sonnet-5-5` | `claude-haiku-5-5` | $0.4044 |
 | `deepseek` | DeepSeek | `deepseek-v4-pro` | `deepseek-flash` | $0.1516 |
 | `deepseek-opus` | Opus + DeepSeek | `claude-opus-5-5` | `deepseek-flash` | $0.6164 |
 | `fable-opus` | Fable + Opus | `claude-fable-5-2` | `claude-opus-5-5` | $2.3170 |

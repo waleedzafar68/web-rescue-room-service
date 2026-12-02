@@ -95,7 +95,7 @@ The judge is the critic and the chair; the rooms are the ten specialists. A conf
 |---|---|---|---|
 | `all-opus` | All Opus | Opus | Opus |
 | `opus-sonnet` | Opus + Sonnet | Opus | Sonnet |
-| `competition` | Sonnet + Haiku (competition mix) | Sonnet | Haiku |
+| `competition` | Sonnet + Haiku (budget mix) | Sonnet | Haiku |
 | `deepseek` | DeepSeek | DeepSeek V4 Pro | DeepSeek Flash |
 | `deepseek-opus` | Opus + DeepSeek | Opus | DeepSeek Flash |
 | `fable-opus` | Fable + Opus | Claude Fable 5.2 | Opus |

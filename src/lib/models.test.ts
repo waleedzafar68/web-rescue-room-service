@@ -102,7 +102,7 @@ describe("configs", () => {
     expect(CONFIGS.map((c) => [c.id, c.label, c.profile.judge, c.profile.rooms])).toEqual([
       ["all-opus", "All Opus", "claude-opus-5-5", "claude-opus-5-5"],
       ["opus-sonnet", "Opus + Sonnet", "claude-opus-5-5", "claude-sonnet-5-5"],
-      ["competition", "Sonnet + Haiku (competition mix)", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      ["competition", "Sonnet + Haiku (budget mix)", "claude-sonnet-5-5", "claude-haiku-5-5"],
       ["deepseek", "DeepSeek", "deepseek-v4-pro", "deepseek-flash"],
       ["deepseek-opus", "Opus + DeepSeek", "claude-opus-5-5", "deepseek-flash"],
       ["fable-opus", "Fable + Opus", "claude-fable-5-2", "claude-opus-5-5"],
