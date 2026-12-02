@@ -610,11 +610,11 @@ PageSpeed runs on key pages only in Standard because each call makes Google load
 
 ### The crawl and politeness
 
-- robots.txt is honoured for the `WebRescueRoom` token, one parser per origin (scheme, host and port), fail closed: an unreadable robots.txt (5xx, timeout, network or TLS failure) stops the crawl of that origin. A site whose certificate has expired therefore reports that robots.txt could not be read.
+- robots.txt is honoured for the `WebRescueRoom` token, one parser per origin (scheme, host and port), fail closed: an unreadable robots.txt (5xx, timeout, network or TLS failure) stops the crawl of that origin. A site whose certificate has expired therefore reports that robots.txt could not be read. robots.txt and the trap rules are checked again on every redirect hop, before the hop is requested.
 - Pages come only from the start address, the site root, the sitemaps robots.txt names (else `/sitemap.xml`) and links written in fetched pages' HTML. Same site only (the www and apex twins count as one). No guessed paths. Links that exist only after JavaScript runs are not followed; an app-shell site with fewer than 3 pages found gets a note saying so.
 - Refused addresses: log out, cart, checkout, account, search, admin and similar paths and parameters, files, addresses with more than one query parameter, more than five clicks deep. Each refusal is listed in the report with its reason.
-- HTML documents start at most one per second per site (or the robots crawl delay, at most 60 s), doubled on each 429 or 503 with `Retry-After` honoured up to 120 s; after five in a row the audit stops reading the site. Other requests (scripts, stylesheets, images, renders) are memoised for the whole audit and limited to 4 at once per site and 6 in all. The rooms' own requests (link samples, probes) go through the same rules.
-- A byte cap of 250 MB per deep audit and a time limit (10 minutes plus 20 s a page in Standard, 90 s a page in Full) cut the report short, and the report says so.
+- HTML documents start at most one per second per site (or the robots crawl delay, at most 60 s), first come first served; a caller's time limit starts when its request leaves this queue, and a queued request whose callers have all gone is dropped unsent; doubled on each 429 or 503 with `Retry-After` honoured up to 120 s; after five in a row the audit stops reading the site. Other requests (scripts, stylesheets, images, renders) are memoised for the whole audit and limited to 4 at once per site and 6 in all. The rooms' own requests (link samples, probes) go through the same rules.
+- A byte cap of 250 MB per deep audit and a time limit (10 minutes plus 20 s a page in Standard, 90 s a page in Full) cut the report short, and the report says so, whether the crawl or the page audits were cut.
 
 ### Cost
 
@@ -638,13 +638,13 @@ Inside the reservation, each AI page gets one audit's spend ceiling, and the run
 
 - `limits.deep_audits_per_user_day` on a level's all-models row: the user's group row if set, else the global row, else 0. 0 means deep audits are off. Seeded 0 globally and 2 for Trusted. Set on `/admin/limits` (global) and on a group's page (the "Deep audits" form), saved with `setDeepAuditsLimit` and an `audit_log` row.
 - Allow-listed admins skip the count, not the spend caps, the deep share, the kill switch or suspension. One active deep audit per user; 10 active service-wide (503 `deep_busy` past it).
-- A deep audit cancelled before it started, or one that found no page, settles at zero and does not count.
+- A deep audit cancelled before it started, or one that found no page, settles at zero and does not count. One that audited any page or made a report counts, even when cancelled.
 
 ### Job lifecycle (crash-only)
 
 States: `queued -> crawling -> auditing -> summarising -> done`, or `failed`, or `cancelled`. Each page row: `pending`, `running`, `done`, `failed`, `skipped`.
 
-- The runner lives in the server process (`startDeepRunner` after the first successful migration), one job per instance at a time, FIFO. It claims a job with a database lease (60 s, renewed every 15 s by a heartbeat that also writes progress and reads `cancel_requested`), and every page and progress write is fenced by the lease.
+- The runner lives in the server process (`startDeepRunner` after the first successful migration), one job per instance at a time, FIFO. It claims a job with a database lease (60 s, renewed every 15 s by a heartbeat that also writes progress and reads `cancel_requested` and whether the account was suspended), and every page and progress write is fenced by the lease.
 - Shutdown is crash-only: `next start` exits on SIGTERM without waiting for background work, so a deploy and a crash look the same to the job. The next instance claims it when the lease lapses (within about 90 s), charges the pages caught mid-run their worst case, and resumes; pages already done are kept. A job is failed (`abandoned`) only after 3 claims in a row with no page finished; a page started 3 times is `failed`; a job still queued after 24 hours is failed (`queue_expired`) and settled at zero.
 - A sweep on every poll also settles a `runs` row left running after its job is final, so a crash between finishing and settling is repaired. `settleRun` is idempotent.
 - Cancel (owner only): a queued job is cancelled at once and settled at zero; a running one stops the pages in hand (within one heartbeat on another instance, at once on this one), marks them and the rest `cancelled`, and writes a report of the pages done, charged for what they spent.
@@ -671,7 +671,7 @@ Everything from the audited site (addresses, titles, quotes, finding text) is Re
 
 ### The PDF
 
-`report-html.ts` builds one HTML document in which every value goes through `esc` and nothing is loaded: a `default-src 'none'` CSP first in the head, no script, image, stylesheet link, font or link target. `pdf.ts` prints it in the renderer's shared Chromium inside one of the renderer's own two slots (waiting at most 15 s for one, 45 s overall), with JavaScript off, offline, service workers blocked and every request aborted and counted (`[pdf] blocked N request(s)` is logged when any was). The page is filled with `setContent` and never navigated to a URL. Checked on Playwright 1.65.1: `setContent` works with `javaScriptEnabled: false`, an inline script does not run, and an external image and stylesheet both reach the route handler and are aborted. With `RENDER_JS=0` the download answers 503 and the report page has the same content.
+`report-html.ts` builds one HTML document in which every value goes through `esc` and nothing is loaded: a `default-src 'none'` CSP first in the head, no script, image, stylesheet link, font or link target. `pdf.ts` prints it in the renderer's shared Chromium holding the deep audit's one render slot and one of the renderer's own two slots, so deep renders and PDFs together never hold more than one and a single-page audit always has a slot (waiting at most 15 s for both, 45 s overall), with JavaScript off, offline, service workers blocked and every request aborted and counted (`[pdf] blocked N request(s)` is logged when any was). The page is filled with `setContent` and never navigated to a URL. Checked on Playwright 1.65.1: `setContent` works with `javaScriptEnabled: false`, an inline script does not run, and an external image and stylesheet both reach the route handler and are aborted. With `RENDER_JS=0` the download answers 503 and the report page has the same content.
 
 ### Tests
 

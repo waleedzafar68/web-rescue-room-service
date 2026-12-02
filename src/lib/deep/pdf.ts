@@ -1,12 +1,14 @@
 // The deep audit PDF (docs/ARCHITECTURE.md "Deep audits", PDF): our own escaped HTML (report-html.ts)
 // printed by the renderer's shared Chromium. The page is never navigated to a URL: setContent puts the
 // HTML in place, JavaScript is off, the context is offline, and every request is aborted and counted.
-// The print takes one of the renderer's own two slots, so renders and PDFs never pass 2 at once.
+// The print takes the deep audit's one render slot, then one of the renderer's own two slots: deep
+// renders and PDFs together hold at most one, so a single-page audit always has a slot.
 // Server-only.
 
 import "server-only";
 import type { BrowserContextOptions } from "playwright";
 import { RENDER_SLOTS, sharedBrowser } from "@/lib/collect/render";
+import { deepRenderSlot } from "./runner";
 
 export const PDF_CONTEXT: BrowserContextOptions = { javaScriptEnabled: false, offline: true, serviceWorkers: "block", acceptDownloads: false, permissions: [] };
 
@@ -54,14 +56,20 @@ export async function htmlToPdf(html: string, opts: { headerHtml: string; footer
       resolve(null);
     }, SLOT_WAIT_MS);
   });
-  const job = RENDER_SLOTS.run(async () => {
-    if (gaveUp) return null;
-    clearTimeout(timer);
-    return print(html, opts);
-  }).catch((err) => {
-    console.warn(`[pdf] failed: ${(err as Error)?.name ?? "error"}: ${String((err as Error)?.message ?? err).split("\n")[0]}`);
-    return null;
-  });
+  const job = deepRenderSlot()
+    .run(async () =>
+      gaveUp
+        ? null
+        : RENDER_SLOTS.run(async () => {
+            if (gaveUp) return null;
+            clearTimeout(timer);
+            return print(html, opts);
+          }),
+    )
+    .catch((err) => {
+      console.warn(`[pdf] failed: ${(err as Error)?.name ?? "error"}: ${String((err as Error)?.message ?? err).split("\n")[0]}`);
+      return null;
+    });
   try {
     return await Promise.race([job, busy]);
   } finally {

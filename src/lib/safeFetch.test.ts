@@ -220,6 +220,16 @@ describe("safeFetch against a local server", () => {
     await expect(guarded(at("site.test", "/to-file"))).rejects.toMatchObject({ code: "blocked_url" });
   });
 
+  it("asks beforeRedirect about each hop before requesting it, and stops when it throws", async () => {
+    const asked: string[] = [];
+    const refuse = async (next: URL) => {
+      asked.push(next.pathname);
+      throw new SafeFetchError("blocked_url", "refused");
+    };
+    await expect(guarded(at("site.test", "/hop"), { beforeRedirect: refuse })).rejects.toMatchObject({ code: "blocked_url", message: "refused" });
+    expect(asked).toEqual(["/ok"]);
+  });
+
   it("caps redirects", async () => {
     await expect(guarded(at("site.test", "/loop"), { maxRedirects: 3 })).rejects.toMatchObject({ code: "too_many_redirects" });
   });

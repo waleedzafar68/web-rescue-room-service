@@ -231,16 +231,16 @@ export async function claimJob(db: Db, me: string): Promise<Claimed | null> {
   });
 }
 
-// Renews the lease and writes progress. null: the lease was lost.
-export async function heartbeat(db: Db, id: string, me: string, progress: { found: number; bytes: number }): Promise<{ cancel: boolean } | null> {
+// Renews the lease, writes progress and reads whether the account was suspended. null: the lease was lost.
+export async function heartbeat(db: Db, id: string, me: string, progress: { found: number; bytes: number }): Promise<{ cancel: boolean; suspended: boolean } | null> {
   const [r] = await db`
     update deep_audits set lease_until = now() + ${LEASE}::interval, pages_found = greatest(pages_found, ${progress.found}::int),
       pages_done = (select count(*) from deep_audit_pages where deep_audit_id = ${id}::uuid and status = 'done')::int,
       pages_failed = (select count(*) from deep_audit_pages where deep_audit_id = ${id}::uuid and status = 'failed')::int,
       bytes = ${progress.bytes}::bigint
     where id = ${id}::uuid and lease_owner = ${me}
-    returning cancel_requested`;
-  return r ? { cancel: r.cancel_requested as boolean } : null;
+    returning cancel_requested, coalesce((select status = 'suspended' from users where id = deep_audits.user_id), false) as suspended`;
+  return r ? { cancel: r.cancel_requested as boolean, suspended: r.suspended as boolean } : null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -360,7 +360,8 @@ export async function addSiteCost(db: Db, id: string, me: string, spend: SpendBy
   return db.begin(async (tx) => {
     const [j] = await tx`select site_cost from deep_audits where id = ${id}::uuid and lease_owner = ${me} for update`;
     if (!j) return false;
-    await tx`update deep_audits set site_cost = ${json(addSpend(j.site_cost as SpendByModel, spend))}::text::jsonb where id = ${id}::uuid`;
+    // site_plan_started back to false: the spend is recorded, so a restart before finalise charges no worst case on top.
+    await tx`update deep_audits set site_cost = ${json(addSpend(j.site_cost as SpendByModel, spend))}::text::jsonb, site_plan_started = false where id = ${id}::uuid`;
     return true;
   });
 }
@@ -460,12 +461,14 @@ export async function finalise(
     return { job, spend };
   });
   if (!done) return false;
-  await settleJob(db, done.job, status, errorCode, done.spend);
+  await settleJob(db, done.job, status, errorCode, done.spend, report !== null);
   return true;
 }
 
-async function settleJob(db: Db, job: DeepJob, status: FinalStatus, errorCode: string | null, spend: JobSpend): Promise<void> {
+async function settleJob(db: Db, job: DeepJob, status: FinalStatus, errorCode: string | null, spend: JobSpend, hasReport: boolean): Promise<void> {
   if (!job.runId) return;
+  // Uncounted only when the user got nothing: no spend, no report and no page audited.
+  const [{ n }] = await db`select count(*)::int as n from deep_audit_pages where deep_audit_id = ${job.id}::uuid and status = 'done'`;
   const models = job.ai === "live" && job.profile ? modelsOf(job.profile) : [];
   const byModel: Partial<Record<ModelId, ModelSettlement>> = {};
   for (const [m, s] of Object.entries(spend.byModel) as [ModelId, NonNullable<SpendByModel[ModelId]>][])
@@ -473,7 +476,7 @@ async function settleJob(db: Db, job: DeepJob, status: FinalStatus, errorCode: s
   await settleRun(
     db,
     { runId: job.runId, mode: job.ai === "live" ? "live" : "code-only", downgradedBy: null, reserved: Object.fromEntries(models.map((m) => [m, 0])) },
-    { status: status === "done" ? "done" : "failed", errorCode, byModel, uncounted: status !== "done" && spend.totalMicros === 0 },
+    { status: status === "done" ? "done" : "failed", errorCode, byModel, uncounted: status !== "done" && spend.totalMicros === 0 && !hasReport && n === 0 },
   );
 }
 
@@ -494,7 +497,7 @@ export async function sweepDeep(db: Db): Promise<{ expired: number; abandoned: n
   for (const r of unsettled) {
     const job = await readJob(db, r.id);
     if (!job) continue;
-    await settleJob(db, job, job.status as FinalStatus, job.errorCode, await jobSpend(db, job.id));
+    await settleJob(db, job, job.status as FinalStatus, job.errorCode, await jobSpend(db, job.id), job.report !== null);
     settled++;
   }
   return { expired, abandoned, settled };

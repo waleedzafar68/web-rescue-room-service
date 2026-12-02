@@ -79,6 +79,16 @@ describe("startDeepAudit", () => {
     for (let i = 0; i < 10; i++) expect((await start(await user(), { codeOnly: true, acceptUsd: "0" })).status).toBe(201);
     expect(await start(await user(), { codeOnly: true, acceptUsd: "0" })).toMatchObject({ status: 503, body: { error: "deep_busy" } });
     await clear();
+    // Two starts at once with one place left: only one gets it, and the other's run is freed.
+    for (let i = 0; i < 9; i++) expect((await start(await user(), { codeOnly: true, acceptUsd: "0" })).status).toBe(201);
+    const [a, b] = [await user(), await user()];
+    const both = await Promise.all([start(a, { codeOnly: true, acceptUsd: "0" }), start(b, { codeOnly: true, acceptUsd: "0" })]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 503]);
+    const [{ n }] = await t.db`select count(*)::int as n from deep_audits where status = 'queued'`;
+    expect(n).toBe(10);
+    const [{ open }] = await t.db`select count(*)::int as open from runs where user_id in (${a.id}, ${b.id}) and status = 'running'`;
+    expect(open).toBe(1);
+    await clear();
   });
 
   it("runs the estimate handshake and checks the models before reserving", async () => {

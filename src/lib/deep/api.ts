@@ -61,6 +61,8 @@ function refused(r: Refusal): ApiResult<never> {
 }
 
 const isUniqueViolation = (err: unknown) => (err as { code?: string })?.code === "23505";
+const START_LOCK = 7317010; // pg_advisory_xact_lock: the service-wide active count and the insert, one start at a time
+const BUSY = "Too many deep audits are running right now. Try again in a few minutes.";
 
 async function activeOf(db: Db, userId: string): Promise<string | null> {
   const [r] = await db`select id::text as id from deep_audits where user_id = ${userId} and status in ('queued', 'crawling', 'auditing', 'summarising') limit 1`;
@@ -78,7 +80,7 @@ export async function startDeepAudit(db: Db, user: User, raw: unknown, actor: Ac
   if (recordedOnly()) return deepError(503, "store", "Live audits are switched off on this server.");
 
   const [{ n }] = await db`select count(*)::int as n from deep_audits where status in ('queued', 'crawling', 'auditing', 'summarising')`;
-  if (n >= DEEP_MAX_ACTIVE) return deepError(503, "deep_busy", "Too many deep audits are running right now. Try again in a few minutes.");
+  if (n >= DEEP_MAX_ACTIVE) return deepError(503, "deep_busy", BUSY);
   const mine = await activeOf(db, user.id);
   if (mine) return deepError(409, "deep_active", "You already have a deep audit running. Wait for it to finish, or cancel it.", { activeId: mine });
 
@@ -111,12 +113,23 @@ export async function startDeepAudit(db: Db, user: User, raw: unknown, actor: Ac
   const site = norm.host.replace(/^www\./, "");
   let id: string;
   try {
-    const [row] = await db`
-      insert into deep_audits (user_id, run_id, url, site, mode, ai, rooms_model, judge_model, max_pages, status, estimate_usd)
-      values (${user.id}, ${res.runId}::uuid, ${norm.url}, ${site}, ${b.mode}, ${live ? "live" : "code-only"},
-              ${live ? profile.rooms : null}, ${live ? profile.judge : null}, ${b.maxPages}, 'queued', ${formatUsd(reserved)}::numeric)
-      returning id::text as id`;
-    id = row.id;
+    // Counted again under a lock: two starts that both passed the check above cannot both insert.
+    const row = await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(${START_LOCK}::bigint)`;
+      const [{ n: active }] = await tx`select count(*)::int as n from deep_audits where status in ('queued', 'crawling', 'auditing', 'summarising')`;
+      if (active >= DEEP_MAX_ACTIVE) return null;
+      const [r] = await tx`
+        insert into deep_audits (user_id, run_id, url, site, mode, ai, rooms_model, judge_model, max_pages, status, estimate_usd)
+        values (${user.id}, ${res.runId}::uuid, ${norm.url}, ${site}, ${b.mode}, ${live ? "live" : "code-only"},
+                ${live ? profile.rooms : null}, ${live ? profile.judge : null}, ${b.maxPages}, 'queued', ${formatUsd(reserved)}::numeric)
+        returning id::text as id`;
+      return r;
+    });
+    if (!row) {
+      await settleRun(db, res, { status: "failed", errorCode: "deep_busy", byModel: {}, uncounted: true });
+      return deepError(503, "deep_busy", BUSY);
+    }
+    id = row.id as string;
   } catch (err) {
     const dup = isUniqueViolation(err);
     console.error(`[deep] could not store a new deep audit (${(err as Error)?.name ?? "error"})`);

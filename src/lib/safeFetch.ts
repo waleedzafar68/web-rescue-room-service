@@ -141,6 +141,8 @@ export interface SafeFetchOptions {
   timeoutMs?: number;
   // Default 5.
   maxRedirects?: number;
+  // Runs before each redirect hop is requested; throw to refuse the hop (the deep audit's robots.txt and trap rules).
+  beforeRedirect?: (next: URL) => Promise<void> | void;
   signal?: AbortSignal;
 }
 
@@ -342,6 +344,7 @@ export function createSafeFetch(deps: SafeFetchDeps) {
             throw new SafeFetchError("network", "The site sent a redirect to an invalid address.");
           }
           url = assertFetchableUrl(next, deps.ports); // every hop is checked again
+          await opts.beforeRedirect?.(url);
           if (hop.status === 303) method = method === "HEAD" ? "HEAD" : "GET";
           continue;
         }

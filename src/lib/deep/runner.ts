@@ -134,6 +134,9 @@ const firstLine = (err: unknown) => `${(err as Error)?.name ?? "Error"}: ${Strin
 const log = (msg: string) => console.log(`[deep] ${msg}`);
 const warn = (msg: string, err: unknown) => console.error(`[deep] ${msg}: ${firstLine(err)}`);
 
+// The deep audit's one render slot, shared by its renders and the PDF export.
+export const deepRenderSlot = (): Limiter => runner().renderLimiter;
+
 // Polls every POLL_MS; idempotent. Called by server-start after migrations.
 export function startDeepRunner(): void {
   const r = runner();
@@ -200,6 +203,7 @@ export function heartbeatTick(opts: {
   progress: () => { found: number; bytes: number };
   abort: (r: Reason) => void;
   now: () => number;
+  suspend?: () => Promise<void>; // the account was suspended: record why, before the abort
 }) {
   let renewed = opts.now();
   return async (): Promise<void> => {
@@ -207,7 +211,8 @@ export function heartbeatTick(opts: {
       const res = await heartbeat(opts.db, opts.id, opts.me, opts.progress());
       if (!res) return opts.abort("lost");
       renewed = opts.now();
-      if (res.cancel) opts.abort("cancel");
+      if (res.suspended && opts.suspend) await opts.suspend();
+      if (res.cancel || res.suspended) opts.abort("cancel");
     } catch (err) {
       warn(`heartbeat for ${opts.id} failed`, err);
       // The lease may have lapsed in the database by the next beat: stop before another instance takes it.
@@ -255,7 +260,13 @@ async function runJob(db: Db, job: DeepJob, deps: DeepDeps, r: Runner): Promise<
     suspended: false,
     renderLimiter: r.renderLimiter,
   };
-  const tick = heartbeatTick({ db, id: job.id, me: r.instanceId, progress: () => ({ found: ctx.found, bytes: site.bytes() }), abort, now: deps.now });
+  // Every beat reads the account's status, so a code-only job of a suspended account stops too.
+  const suspend = async () => {
+    if (ctx.suspended) return;
+    ctx.suspended = true;
+    await setMessage(db, job.id, r.instanceId, SUSPENDED, true);
+  };
+  const tick = heartbeatTick({ db, id: job.id, me: r.instanceId, progress: () => ({ found: ctx.found, bytes: site.bytes() }), abort, now: deps.now, suspend });
   const beat = setInterval(() => void tick().catch((err) => warn("heartbeat", err)), HEARTBEAT_MS);
   beat.unref?.();
   const started = deps.now();
@@ -540,6 +551,8 @@ async function summarisePhase(ctx: Ctx): Promise<void> {
   const late = await auditSkips(db, job.id);
   const notCrawled = crawlSkips.find((s) => s.reason === "page_cap")?.count ?? 0;
   const partialReason = (["cancelled", "time_limit", "byte_limit", "site_busy"] as const).find((r) => late.some((s) => s.reason === r));
+  // The crawl itself cut short: addresses found but never read.
+  const crawlStop = crawlSkips.find((s) => s.reason === "time_limit" || s.reason === "byte_limit" || s.reason === "site_busy");
   const spend = await jobSpend(db, job.id);
   const report: SiteReport = {
     version: 1,
@@ -579,7 +592,11 @@ async function summarisePhase(ctx: Ctx): Promise<void> {
       rooms: agg.rooms,
     }),
     cost: { reservedUsd: row.estimate_usd as string, spentUsd: formatUsd(spend.totalMicros), llmCalls: spend.calls },
-    partial: partialReason ? `This report covers ${counts.done} of the ${row.pages_found as number} pages found: the deep audit ${PARTIAL[partialReason]}.` : null,
+    partial: partialReason
+      ? `This report covers ${counts.done} of the ${row.pages_found as number} pages found: the deep audit ${PARTIAL[partialReason]}.`
+      : crawlStop
+        ? `This report covers ${counts.done} of the ${row.pages_found as number} pages found: the deep audit ${PARTIAL[crawlStop.reason]} while crawling, so ${crawlStop.count} more address${crawlStop.count === 1 ? " was" : "es were"} not read.`
+        : null,
   };
   await finalise(db, job.id, final, errorCode, null, report, me);
 }

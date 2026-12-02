@@ -37,8 +37,8 @@ const DEFAULT_MAX_BYTES = 2_000_000; // safeFetch's own default
 const DEFAULT_TIMEOUT_MS = 15_000;
 const KEPT_REFUSALS = new Set(["blocked_url", "blocked_address", "too_many_redirects"]);
 
-const ROBOTS_BLOCKED = "robots.txt asks crawlers like this one not to visit this address.";
-const TRAP_BLOCKED = "A deep audit does not open addresses that could change something or never end, such as log out, cart or search.";
+export const ROBOTS_BLOCKED = "robots.txt asks crawlers like this one not to visit this address.";
+export const TRAP_BLOCKED = "A deep audit does not open addresses that could change something or never end, such as log out, cart or search.";
 const SLOWED = "The site asked the deep audit to slow down too often, so it stopped reading the site.";
 const BYTE_CAP = "The deep audit reached its download limit.";
 export const ROBOTS_UNREADABLE = "robots.txt could not be read, so the site was not crawled.";
@@ -103,6 +103,14 @@ interface Bucket {
   pausedUntil: number;
   active: number;
   run: number; // 429/503 answers in a row
+  line: object[]; // documents waiting for this site, first come first served
+}
+interface Flight {
+  p: Promise<SafeResponse>;
+  maxBytes: number;
+  started: Promise<void>; // the request left the gate
+  callers: number;
+  gone: () => void; // every caller left: drop the request if it has not started
 }
 
 function withoutHash(raw: string): URL {
@@ -137,7 +145,7 @@ export function createSiteFetch(opts: {
   const sleep = opts.sleep ?? sleepFor;
   const job = opts.signal;
   const memo = new Map<string, Entry>();
-  const inflight = new Map<string, { p: Promise<SafeResponse>; maxBytes: number }>();
+  const inflight = new Map<string, Flight>();
   const robotsMemo = new Map<string, Promise<RobotsView>>();
   const buckets = new Map<string, Bucket>();
   let wakers: (() => void)[] = [];
@@ -149,7 +157,7 @@ export function createSiteFetch(opts: {
 
   const bucket = (name: string) => {
     let b = buckets.get(name);
-    if (!b) buckets.set(name, (b = { lastDoc: -Infinity, delay: MIN_DOC_DELAY_MS, pausedUntil: 0, active: 0, run: 0 }));
+    if (!b) buckets.set(name, (b = { lastDoc: -Infinity, delay: MIN_DOC_DELAY_MS, pausedUntil: 0, active: 0, run: 0, line: [] }));
     return b;
   };
   const wake = () => {
@@ -160,20 +168,36 @@ export function createSiteFetch(opts: {
   const aborted = () => new SafeFetchError("aborted", "The request was cancelled.");
 
   // Waits for the gate, runs fn, frees the gate. Site requests obey the bucket's rules; others only the overall cap.
-  async function gated(site: Bucket | null, doc: boolean, fn: () => Promise<SafeResponse>): Promise<SafeResponse> {
-    for (;;) {
-      if (job.aborted) throw aborted();
-      const t = now();
-      const wait = site ? Math.max(site.pausedUntil - t, doc ? site.lastDoc + site.delay - t : 0) : 0;
-      if (wait > 0) {
-        await sleep(wait, job);
-        continue;
+  // drop ends the wait of a request nobody waits for any more.
+  async function gated(site: Bucket | null, doc: boolean, drop: AbortSignal, fn: () => Promise<SafeResponse>): Promise<SafeResponse> {
+    const stop = AbortSignal.any([job, drop]);
+    const line = site && doc ? site.line : null;
+    const ticket = {};
+    line?.push(ticket);
+    try {
+      for (;;) {
+        if (stop.aborted) throw aborted();
+        if (line && line[0] !== ticket) {
+          await new Promise<void>((r) => wakers.push(r));
+          continue;
+        }
+        const t = now();
+        const wait = site ? Math.max(site.pausedUntil - t, doc ? site.lastDoc + site.delay - t : 0) : 0;
+        if (wait > 0) {
+          await sleep(wait, stop);
+          continue;
+        }
+        if (active >= IN_FLIGHT || (site && !doc && site.active >= PER_BUCKET)) {
+          await new Promise<void>((r) => wakers.push(r));
+          continue;
+        }
+        break;
       }
-      if (active >= IN_FLIGHT || (site && !doc && site.active >= PER_BUCKET)) {
-        await new Promise<void>((r) => wakers.push(r));
-        continue;
+    } finally {
+      if (line) {
+        line.splice(line.indexOf(ticket), 1);
+        wake();
       }
-      break;
     }
     active++;
     if (site) {
@@ -209,10 +233,23 @@ export function createSiteFetch(opts: {
     return null;
   }
 
+  // robots.txt skips the gate: a redirect hop reads it while its own request holds a gate slot.
+  const robotsFetch: FetchImpl = async (url, o) => {
+    const key = withoutHash(url).href;
+    const want = o.maxBytes ?? DEFAULT_MAX_BYTES;
+    const hit = fromMemo(key, false, false, want);
+    if (hit) return hit;
+    counts.other++;
+    const res = await fetchImpl(key, { ...o, signal: job });
+    total += res.body.length;
+    store(key, "get", res, want);
+    return res;
+  };
+
   async function robots(origin: string): Promise<RobotsView> {
     let p = robotsMemo.get(origin);
     if (!p) {
-      p = readRobots(siteFetch, origin, job).then((v) => {
+      p = readRobots(robotsFetch, origin, job).then((v) => {
         if (v.ok) {
           const b = bucket(bucketOf(origin));
           b.delay = Math.max(b.delay, Math.min(CRAWL_DELAY_MAX_MS, Math.max(MIN_DOC_DELAY_MS, v.delayMs)));
@@ -224,11 +261,22 @@ export function createSiteFetch(opts: {
     return p;
   }
 
-  // The caller's own signal and time limit end its wait, not the shared fetch.
-  function forCaller(p: Promise<SafeResponse>, o: SafeFetchOptions, want: number, head: boolean): Promise<SafeResponse> {
+  // robots.txt and the trap rules, for a request and for each redirect hop of it.
+  async function check(u: URL, doc: boolean): Promise<void> {
+    if (!sameSite(u, opts.siteUrl) || (u.pathname === "/robots.txt" && !u.search)) return;
+    const r = await robots(u.origin);
+    if (!r.ok || !r.allowed(u.href)) throw new SafeFetchError("blocked_url", ROBOTS_BLOCKED);
+    if (doc && isTrapUrl(u.href)) throw new SafeFetchError("blocked_url", TRAP_BLOCKED);
+  }
+
+  // The caller's own signal and time limit end its wait, not the shared fetch. Its time limit starts
+  // when the request leaves the gate, so time queued behind the site's document delay does not count.
+  function forCaller(f: Flight, o: SafeFetchOptions, want: number, head: boolean): Promise<SafeResponse> {
     const ends: Promise<never>[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
+    let settled = false;
+    f.callers++;
     if (o.signal) {
       const s = o.signal;
       ends.push(
@@ -239,10 +287,18 @@ export function createSiteFetch(opts: {
         }),
       );
     }
-    ends.push(new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new SafeFetchError("timeout", "The site did not answer in time.")), o.timeoutMs ?? DEFAULT_TIMEOUT_MS))));
-    return Promise.race([p.then((r) => cut(r, want, head)), ...ends]).finally(() => {
+    ends.push(
+      new Promise<never>((_, reject) => {
+        void f.started.then(() => {
+          if (!settled) timer = setTimeout(() => reject(new SafeFetchError("timeout", "The site did not answer in time.")), o.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+        });
+      }),
+    );
+    return Promise.race([f.p.then((r) => cut(r, want, head)), ...ends]).finally(() => {
+      settled = true;
       clearTimeout(timer);
       if (onAbort) o.signal?.removeEventListener("abort", onAbort);
+      if (--f.callers === 0) f.gone();
     });
   }
 
@@ -255,11 +311,7 @@ export function createSiteFetch(opts: {
     const want = o.maxBytes ?? DEFAULT_MAX_BYTES;
     const doc = (o.accept ?? "").startsWith("text/html");
     const onSite = sameSite(u, opts.siteUrl);
-    if (onSite && !(u.pathname === "/robots.txt" && !u.search)) {
-      const r = await robots(u.origin);
-      if (!r.ok || !r.allowed(key)) throw new SafeFetchError("blocked_url", ROBOTS_BLOCKED);
-      if (doc && isTrapUrl(key)) throw new SafeFetchError("blocked_url", TRAP_BLOCKED);
-    }
+    await check(u, doc);
     const hit = fromMemo(key, head, range, want);
     if (hit) {
       counts.memoHits++;
@@ -267,15 +319,23 @@ export function createSiteFetch(opts: {
     }
     const flightKey = `${method}|${range ? 1 : 0}|${key}`;
     const shared = inflight.get(flightKey);
-    if (shared && shared.maxBytes >= want) return forCaller(shared.p, o, want, head);
+    if (shared && shared.maxBytes >= want) return forCaller(shared, o, want, head);
     if (onSite && stopped) throw new SafeFetchError("network", SLOWED);
     if (total >= opts.maxBytes) throw new SafeFetchError("network", BYTE_CAP);
 
     const site = onSite ? bucket(bucketOf(key)) : null;
-    const p = gated(site, doc, () => {
+    const drop = new AbortController();
+    let begun = false;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => (markStarted = r));
+    const p = gated(site, doc, drop.signal, () => {
+      begun = true;
+      markStarted();
       if (doc) counts.documents++;
       else counts.other++;
-      return fetchImpl(key, { ...o, signal: job, timeoutMs: Math.max(o.timeoutMs ?? DEFAULT_TIMEOUT_MS, SHARED_MIN_TIMEOUT_MS) });
+      // Each redirect hop safeFetch follows obeys robots.txt and the trap rules too.
+      const beforeRedirect = (next: URL) => check(withoutHash(next.href), doc);
+      return fetchImpl(key, { ...o, signal: job, timeoutMs: Math.max(o.timeoutMs ?? DEFAULT_TIMEOUT_MS, SHARED_MIN_TIMEOUT_MS), beforeRedirect });
     }).then(
       (res) => {
         total += res.body.length;
@@ -302,13 +362,24 @@ export function createSiteFetch(opts: {
         throw err instanceof SafeFetchError ? err : new SafeFetchError("network", "The request failed.");
       },
     );
-    const entry = { p, maxBytes: want };
-    inflight.set(flightKey, entry);
     const clear = () => {
       if (inflight.get(flightKey) === entry) inflight.delete(flightKey);
     };
+    const entry: Flight = {
+      p,
+      maxBytes: want,
+      started,
+      callers: 0,
+      gone: () => {
+        if (begun) return;
+        clear();
+        drop.abort();
+        wake();
+      },
+    };
+    inflight.set(flightKey, entry);
     p.then(clear, clear);
-    return forCaller(p, o, want, head);
+    return forCaller(entry, o, want, head);
   }
 
   return {

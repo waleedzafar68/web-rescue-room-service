@@ -10,8 +10,9 @@ import { isHtml, loadCapped, PageTooComplexError } from "@/lib/collect/page";
 import { needsRender } from "@/lib/collect/render";
 import { sameSite } from "@/lib/guard";
 import { SafeFetchError } from "@/lib/safeFetch";
+import { redactSecrets } from "@/lib/secrets";
 import type { DeepPageChoice, SkipReason, SkippedUrl, SkipSummary } from "./contracts";
-import { CRAWL_DELAY_MAX_MS, DEEP_MAX_BYTES, ROBOTS_UNREADABLE, type FetchImpl, type SiteFetch } from "./site-fetch";
+import { CRAWL_DELAY_MAX_MS, DEEP_MAX_BYTES, ROBOTS_BLOCKED, ROBOTS_UNREADABLE, TRAP_BLOCKED, type FetchImpl, type SiteFetch } from "./site-fetch";
 import { checkCandidate, dedupeKey, normalisePageUrl } from "./url-rules";
 
 export const MAX_DEPTH = 5;
@@ -238,7 +239,10 @@ export async function crawlSite(input: CrawlInput): Promise<CrawlResult> {
         res = await input.fetch(item.url, { ...PAGE_FETCH, signal: input.signal });
       } catch (err) {
         if (input.signal.aborted) break;
-        skip("fetch_failed", { url: item.url, detail: err instanceof SafeFetchError ? err.message : "The page could not be fetched." });
+        // A redirect hop that robots.txt or the trap rules refuse.
+        if (err instanceof SafeFetchError && err.message === ROBOTS_BLOCKED) skip("robots", { url: item.url });
+        else if (err instanceof SafeFetchError && err.message === TRAP_BLOCKED) skip("trap", { url: item.url });
+        else skip("fetch_failed", { url: item.url, detail: err instanceof SafeFetchError ? err.message : "The page could not be fetched." });
         continue;
       }
       if (!sameSite(res.url, start)) {
@@ -278,7 +282,7 @@ export async function crawlSite(input: CrawlInput): Promise<CrawlResult> {
         skip("duplicate", { url: item.url, detail: "canonical names another page" });
         continue;
       }
-      const title = $("title").first().text().replace(/\s+/g, " ").trim().slice(0, TITLE_CHARS) || null;
+      const title = redactSecrets($("title").first().text().replace(/\s+/g, " ").trim()).slice(0, TITLE_CHARS) || null;
       pages.push({ url: final, title, depth: item.depth, source: item.source, navFromHome: null, inbound: 0, sitemapPriority: priority.get(key) ?? null });
       keys.push(key);
       input.onFound?.(pages.length);
@@ -322,11 +326,21 @@ export async function crawlSite(input: CrawlInput): Promise<CrawlResult> {
   }
   if (!sitemapQueued) for (const l of locs) offer(l.url, l.url, 1, "sitemap", true);
 
-  // 6. What the page limit left unvisited.
+  // 6. What the page limit, the time limit, the site's slow-downs or the byte cap left unvisited.
   const left = queue.length + overflow;
-  if ((capped || pages.length >= input.maxPages) && left > 0) {
-    skips.set("page_cap", { count: left, examples: queue.slice(0, EXAMPLES).map((q) => ({ url: q.url })) });
-  }
+  const why: SkipReason | null =
+    capped || pages.length >= input.maxPages
+      ? "page_cap"
+      : input.signal.aborted
+        ? null
+        : input.site.stopped()
+          ? "site_busy"
+          : input.site.bytes() >= DEEP_MAX_BYTES
+            ? "byte_limit"
+            : input.now() - started >= CRAWL_MS
+              ? "time_limit"
+              : null;
+  if (why && left > 0) skips.set(why, { count: left, examples: queue.slice(0, EXAMPLES).map((q) => ({ url: q.url })) });
 
   // The home page: the root when kept, else the start page. Its navigation links rank pages.
   const homeKey = keys.includes(dedupeKey(root)) ? dedupeKey(root) : dedupeKey(start);

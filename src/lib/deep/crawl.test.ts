@@ -20,10 +20,12 @@ const links = (...hrefs: string[]) => hrefs.map((h) => `<a href="${h}">${h}</a>`
 function fixture(files: Record<string, File>) {
   const fetched: string[] = [];
   const served: string[] = [];
-  const impl: FetchImpl = async (url) => {
+  const impl: FetchImpl = async (url, opts) => {
     fetched.push(url);
     const f = files[url] ?? (url.endsWith("/robots.txt") ? { status: 404, body: "" } : { status: 404, body: "not found", type: "text/html" });
     if (f.redirect?.startsWith("error:")) throw new SafeFetchError("network", "The connection failed.");
+    // As safeFetch does: the hop is checked before it is requested.
+    if (f.redirect) await opts.beforeRedirect?.(new URL(f.redirect));
     const body = Buffer.isBuffer(f.body) ? f.body : Buffer.from(f.body ?? "", "utf8");
     if ((f.type ?? "text/html").includes("html")) served.push(body.toString("utf8"));
     return {
@@ -149,6 +151,35 @@ describe("crawlSite", () => {
     expect(result.pages).toHaveLength(10);
     expect(skip("page_cap")).toMatchObject({ count: 6 });
     expect(skip("page_cap")?.examples[0]).toEqual({ url: `${S}/p9` });
+  });
+
+  it("refuses a redirect into an address robots.txt disallows or a trap, before fetching it", async () => {
+    const { result, paths, fetched, skip } = await crawl({
+      [`${S}/robots.txt`]: { type: "text/plain", body: "User-agent: *\nDisallow: /private\n" },
+      [`${S}/`]: html(links("/go", "/leave")),
+      [`${S}/go`]: { ...html("secret area"), redirect: `${S}/private/page` },
+      [`${S}/leave`]: { ...html("bye"), redirect: `${S}/logout` },
+    });
+    expect(paths).toEqual(["/"]);
+    expect(fetched).not.toContain(`${S}/private/page`);
+    expect(skip("robots")?.examples).toEqual([{ url: `${S}/go` }]);
+    expect(skip("trap")?.examples).toContainEqual({ url: `${S}/leave` });
+    expect(result.pages.some((p) => p.url.includes("private"))).toBe(false);
+  });
+
+  it("records what the time limit left unvisited", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => `/p${i}`);
+    const files: Record<string, File> = { [`${S}/robots.txt`]: { type: "text/plain", body: "User-agent: *\nCrawl-delay: 60\n" }, [`${S}/`]: html(links(...many)) };
+    for (const p of many) files[`${S}${p}`] = html("");
+    const { result, skip } = await crawl(files, `${S}/`, 100);
+    expect(result.pages.length).toBeLessThan(31);
+    expect(skip("time_limit")?.count).toBe(31 - result.pages.length);
+    expect(skip("page_cap")).toBeUndefined();
+  });
+
+  it("redacts a secret-shaped page title", async () => {
+    const { result } = await crawl({ [`${S}/`]: html("", "<title>Key AKIAABCDEFGHIJKLMNOP</title>") });
+    expect(result.pages[0].title).toBe("Key [redacted AWS access key id]");
   });
 
   it("finds one page of an app shell with no sitemap and says why", async () => {

@@ -188,6 +188,37 @@ describe("the gate", () => {
     expect(at[2] - at[1]).toBeGreaterThanOrEqual(1_000);
   });
 
+  it("lets documents through first come first served, starts each caller's time limit at its turn, and drops a request nobody waits for", async () => {
+    const net = fakeNet();
+    const s = site(net.impl);
+    const leaving = new AbortController();
+    const urls = Array.from({ length: 8 }, (_, i) => `https://shop.example/link${i}`);
+    const results = urls.map((u, i) =>
+      s.fetch(u, { ...PAGE, method: "HEAD", timeoutMs: 3_000, ...(i === 5 ? { signal: leaving.signal } : {}) }).then(
+        () => "ok",
+        (e: SafeFetchError) => e.code,
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    leaving.abort();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await Promise.all(results)).toEqual(["ok", "ok", "ok", "ok", "ok", "aborted", "ok", "ok"]);
+    expect(net.pages().map((c) => c.url)).toEqual(urls.filter((_, i) => i !== 5));
+  });
+
+  it("checks robots.txt and the trap rules on each redirect hop", async () => {
+    const net = fakeNet({ "https://shop.example/robots.txt": { status: 200, body: "User-agent: *\nDisallow: /private\n", headers: { "content-type": "text/plain" } } });
+    const hop = (to: string): FetchImpl => async (url, opts) => {
+      if (!url.endsWith("/robots.txt")) await opts.beforeRedirect?.(new URL(to));
+      return net.impl(url, opts);
+    };
+    const s = site(hop("https://shop.example/private/page"));
+    await expect(s.fetch("https://shop.example/go", PAGE)).rejects.toMatchObject({ code: "blocked_url", message: expect.stringMatching(/robots\.txt/) });
+    const t = site(hop("https://shop.example/cart"));
+    await expect(t.fetch("https://shop.example/go", PAGE)).rejects.toMatchObject({ code: "blocked_url", message: expect.stringMatching(/log out, cart or search/) });
+    expect(net.pages()).toEqual([]);
+  });
+
   it("widens the gap to robots.txt's crawl delay, at most 60 s", async () => {
     for (const [delay, gap] of [
       [3, 3_000],

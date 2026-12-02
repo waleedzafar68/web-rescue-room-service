@@ -78,7 +78,8 @@ export async function auditPage(input: AuditPageInput): Promise<AuditPageOutput>
     render: (ctx) => (needsRender(ctx.html) ? input.renderLimiter.run(() => renderFn(ctx)) : renderFn(ctx)),
     chair: {
       plan: (ci, llm) => {
-        captured = ci.findings;
+        // Stored and printed in the site report: redacted like the streamed events.
+        captured = JSON.parse(redactSecrets(JSON.stringify(ci.findings))) as Finding[];
         return chairStage.plan(ci, llm);
       },
     },

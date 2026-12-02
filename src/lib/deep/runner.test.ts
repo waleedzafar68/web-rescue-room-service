@@ -319,6 +319,22 @@ describe("a deep audit job", () => {
     expect((await pageRows(id!)).some((r) => r.error === "site_busy")).toBe(true);
   });
 
+  it("says the report is partial when the crawl stopped at its time limit", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => `/q${i}`);
+    const pagesSite = site(["/", ...many]);
+    const slowRobots: FetchImpl = async (url, opts) => {
+      if (!url.endsWith("/robots.txt")) return pagesSite(url, opts);
+      const body = Buffer.from("User-agent: *\nCrawl-delay: 60\n");
+      return { url, status: 200, headers: { "content-type": "text/plain" }, setCookies: [], body, truncated: false, redirects: [], tls: null, text: () => body.toString() };
+    };
+    const j = await createJob({ live: false, maxPages: 25 });
+    await runDeepOnce(db, deps(pages(), {}, slowRobots));
+    const row = await job(j.id);
+    expect(row.status).toBe("done");
+    expect(row.report.skipped.find((s: { reason: string }) => s.reason === "time_limit")?.count).toBeGreaterThan(0);
+    expect(row.report.partial).toMatch(/the deep audit stopped at its time limit while crawling, so \d+ more addresses were not read\.$/);
+  });
+
   it("fails a site with no page, settled at zero and uncounted", async () => {
     const j = await createJob();
     await runDeepOnce(db, deps(pages(), {}, site([])));
@@ -357,6 +373,19 @@ describe("cancel", () => {
     expect(rows.filter((r) => r.status === "skipped").length).toBeGreaterThan(0);
     expect(rows.filter((r) => r.status === "skipped").every((r) => r.error === "cancelled")).toBe(true);
     expect(row.report.partial).toMatch(/the deep audit was cancelled\.$/);
+    // Pages were audited and a report made: the run counts toward the daily limit although it spent nothing.
+    expect(await run(j.runId)).toMatchObject({ status: "failed", error_code: "cancelled", units: 1, cost_usd: "0.000000" });
+  });
+
+  it("stops a code-only job at the next heartbeat once the account is suspended", async () => {
+    const j = await createJob({ live: false });
+    await claimJob(db, "me");
+    await db`update users set status = 'suspended' where id = ${j.userId}`;
+    const abort = vi.fn();
+    const suspend = vi.fn(async () => undefined);
+    await heartbeatTick({ db, id: j.id, me: "me", progress: () => ({ found: 0, bytes: 0 }), abort, now: () => 0, suspend })();
+    expect(suspend).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledWith("cancel");
   });
 });
 
@@ -444,6 +473,18 @@ describe("restarts, leases and the sweeper", () => {
     await settleRun(db, { runId: j.runId, mode: "live", downgradedBy: null, reserved: { "deepseek-flash": 0 } }, { status: "failed", byModel: { "deepseek-flash": { usd: 5, calls: 9, inputTokens: 1, outputTokens: 1 } } });
     expect(await db`select model_id, cost_usd::text as cost_usd, calls from run_model_costs where run_id = ${j.runId}::uuid`).toEqual(costs);
     expect(await run(j.runId)).toMatchObject({ status: "done", cost_usd: "0.000000" });
+  });
+
+  it("charges no worst case for a site plan whose spend was recorded before a restart", async () => {
+    const j = await createJob();
+    await runDeepOnce(db, deps(pages()));
+    const [before] = await db`select site_cost from deep_audits where id = ${j.id}::uuid`;
+    expect(usd(before.site_cost)).toBe(10_000);
+    // The process died after the site plan's spend was written and before finalise.
+    await db`update deep_audits set status = 'summarising', report = null, lease_owner = 'dead-instance', lease_until = now() - interval '60 seconds' where id = ${j.id}::uuid`;
+    await claimJob(db, "next-instance");
+    const [after] = await db`select site_cost from deep_audits where id = ${j.id}::uuid`;
+    expect(usd(after.site_cost)).toBe(10_000);
   });
 
   it("claims nothing while another instance holds the lease", async () => {

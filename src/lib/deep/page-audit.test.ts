@@ -7,6 +7,7 @@ import type { AuditDeps } from "@/lib/pipeline";
 import { critic } from "@/lib/rooms/registry";
 import { room as shield } from "@/lib/rooms/shield";
 import { fakePageContext, samplePsi } from "@/lib/testing";
+import { aggregate } from "./aggregate";
 import { auditPage, LEFT_OUT_VALUE, PAGE_EVENTS_MAX_BYTES, PSI_SKIPPED, storedEvents, type AuditPageInput } from "./page-audit";
 
 afterEach(() => {
@@ -157,6 +158,21 @@ describe("auditPage", () => {
     expect(out.issues).toEqual({ critical: 0, high: 1, medium: 1, low: 0 });
     expect(out.siteType).toMatchObject({ type: "saas-software" });
     expect(out.plan).toMatchObject({ verdict: "needs-work" });
+  });
+
+  it("stores findings with secret-shaped quotes redacted, so the site report never prints them", async () => {
+    const key = "AKIAABCDEFGHIJKLMNOP";
+    const leaky: Room = {
+      id: "searchability",
+      collect: async () => [{ id: "seo.title", value: `Hi ${key}`, source: "html" }],
+      interpret: async () => result("searchability", 50, { findings: [finding("searchability", "searchability.quote", ["seo.title"], { target: "title_tag", evidence: [`Use key ${key} to sign in`] })] }),
+    };
+    const out = await auditPage(input({}, { rooms: [leaky] }));
+    expect(JSON.stringify(out.findings)).not.toContain(key);
+    expect(JSON.stringify(out.events)).not.toContain(key); // the stored events, as the page view reads them
+    expect(out.findings[0].evidence?.[0]).toContain("[redacted AWS access key id]");
+    const agg = aggregate({ pages: [{ idx: 0, url: "https://shop.example/", findings: out.findings, psi: false, psiFindingIds: [], scores: out.scores, health: out.health, siteType: null }], homeIdx: 0 });
+    expect(JSON.stringify(agg.issues)).not.toContain(key);
   });
 
   it("reports an unreachable page as failed with its message, and an aborted one as aborted", async () => {

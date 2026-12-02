@@ -44,7 +44,7 @@ const WHY: Record<string, string> = {
   store: "usage limits could not be checked",
   aborted: "the page was closed before it finished",
   unreachable: "the site could not be reached",
-  internal: "the server could not finish it",
+  internal: "something went wrong on our side",
   deep_audits: "the daily deep audit limit was reached",
   deep_share: "a deep audit may use at most half of what is left of the daily AI budget",
   deep_active: "another deep audit was already running",
