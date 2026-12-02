@@ -13,9 +13,11 @@ select 'Anonymous', 'Visitors who are not signed in. DeepSeek V4.1 Flash only, n
 where not exists (select 1 from groups where anonymous)
 on conflict (name) do nothing;
 
--- 100 audits a day for every anonymous visitor together, $10.00 a day and $100.00 a month.
+-- 100 audits a day for every anonymous visitor together, $3.00 a day and $100.00 a month. $3.00 covers
+-- 100 Flash audits at their typical cost and keeps strangers to under a third of the seeded $10.00
+-- service pool (0002_seed.sql), which their spend also counts toward.
 insert into limits (scope, group_id, model_id, enabled, audits_per_user_day, usd_per_user_day, usd_per_user_month, updated_by)
-select 'group', id, null, true, 100, 10.00, 100.00, 'seed' from groups where anonymous
+select 'group', id, null, true, 100, 3.00, 100.00, 'seed' from groups where anonymous
 on conflict (scope, group_id, model_id) do nothing;
 
 -- Every model but Flash off. Flash inherits the group's Enabled, so that one switch turns the tier off.

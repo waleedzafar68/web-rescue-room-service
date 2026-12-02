@@ -122,7 +122,7 @@ export async function GroupBody({ params }: { params: Promise<{ id: string }> })
         {group.isAnonymous && (
           <p className="mt-2 max-w-3xl">
             Every visitor who is not signed in runs as one system user here, so audits per user per day is the cap for all of them together, and the $ per user caps are
-            their shared allowance. Audits always use DeepSeek V4.1 Flash. Each visitor may also run {ANON_AUDITS_PER_VISITOR_DAY} a day, one at a time. To turn audits
+            their shared allowance. Their spend also counts toward the service&apos;s daily AI budget. Audits always use DeepSeek V4.1 Flash. Each visitor may also run {ANON_AUDITS_PER_VISITOR_DAY} a day, one at a time. To turn audits
             without an account off, set Enabled to off on All models, or audits per user per day to 0.
           </p>
         )}

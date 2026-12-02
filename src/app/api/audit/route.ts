@@ -11,7 +11,7 @@
 // against the admin-configured limits (src/lib/ledger.ts: reserved at the run's worst-case cost,
 // settled with what the run client reports), and only then PSI and the providers.
 
-import { ANON_AUDITS_PER_VISITOR_DAY, ANON_PROFILE, ANON_USER_ID, anonymousGroup, countVisitorAudit, visitorAudits, visitorKey } from "@/lib/anonymous";
+import { ANON_AUDITS_PER_VISITOR_DAY, ANON_PROFILE, ANON_USER_ID, anonymousGroup, countVisitorAudit, oneAtATime, visitorAudits, visitorKey } from "@/lib/anonymous";
 import { actorFor } from "@/lib/audit-log";
 import { getUser, sessionUserId } from "@/lib/auth";
 import type { ErrorCode, RecordedMeta, StreamEvent } from "@/lib/contracts";
@@ -127,6 +127,9 @@ export async function POST(request: Request): Promise<Response> {
           return;
         }
 
+        // Only a page that thinks it is signed in sends a profile: say why it is not the model it picked.
+        if (visitor && body.profile !== undefined)
+          emit({ type: "error", t: 0, code: "unauthorized", message: "You are not signed in, so this audit uses DeepSeek V4.1 Flash. Sign in to choose another model.", fatal: false });
         // A replay makes no reservation, so it must not hand out a model the user's group has off.
         const db = getDb();
         const models = [...new Set(ROLES.map((r) => profile[r]))];
@@ -159,15 +162,17 @@ export async function POST(request: Request): Promise<Response> {
         }
         // The reservation is the run's worst case; the run client never spends past it. A spend
         // refusal (kill switch, a cap, the ledger unavailable) makes the run code-only instead.
-        const quota = await reserveRun(db, {
-          userId: user!.id,
-          kind: "audit",
-          url: norm.url,
-          models,
-          estimateUsd: mode === "live" ? estimateByModel(profile) : {},
-          codeOnlyFallback: true,
-          actor: actorFor("user", user!.id, request),
-        });
+        const reserve = () =>
+          reserveRun(db, {
+            userId: user!.id,
+            kind: "audit",
+            url: norm.url,
+            models,
+            estimateUsd: mode === "live" ? estimateByModel(profile) : {},
+            codeOnlyFallback: true,
+            actor: actorFor("user", user!.id, request),
+          });
+        const quota = await (visitor ? oneAtATime(reserve) : reserve());
         if (!quota.ok) {
           const r = quota.refusal;
           if (r.reason === "audits" || r.reason === "store") {
@@ -224,9 +229,10 @@ export async function POST(request: Request): Promise<Response> {
           // Settle even when the visitor left mid-run: what was spent is spent. close() stops any
           // call still queued and counts the ones in flight at their worst case.
           llm.close();
-          // An unreachable site audited nothing, so it does not use up one of the day's audits.
-          await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
-          if (visitor && failed === "unreachable") countVisitorAudit(visitor, -1);
+          // An unreachable site audited nothing, so it does not use up one of the day's audits, while
+          // the ledger frees it (MAX_UNCOUNTED_RUNS_PER_DAY); only then does the visitor get theirs back.
+          const freed = await settleRun(db, quota.reservation, { status: failed ? "failed" : "done", errorCode: failed, byModel: settlementOf([llm]), uncounted: failed === "unreachable" });
+          if (visitor && freed) countVisitorAudit(visitor, -1);
         }
         const run = events[0];
         const finished = events.at(-1)?.type === "done";

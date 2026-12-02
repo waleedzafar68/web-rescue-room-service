@@ -68,6 +68,12 @@ function Intake({ busy, compact, onStart, error, signedOut, anon, url, setUrl, m
     ...c.options.filter((o) => o.why).map((o) => ({ key: o.modelId, name: MODELS[o.modelId].displayName, why: o.why! })),
   ];
   const profileOf = (ch: ModelId | ConfigId): ModelProfile => (isConfigId(ch) ? configProfile(ch) : { rooms: ch, judge: ch });
+  // Beside the compact form it is a line under the row, so the select still lines up with the address.
+  const anonHelp = (
+    <p id="model-help" className={compact ? "text-sm lg:order-last lg:basis-full" : "mt-1 text-sm"}>
+      Without an account, audits use {MODELS["deepseek-flash"].displayName}. Sign in to choose another model.
+    </p>
+  );
   return (
     <>
     {c.block && (
@@ -149,9 +155,7 @@ function Intake({ busy, compact, onStart, error, signedOut, anon, url, setUrl, m
           </ul>
         )}
         {anon ? (
-          <p id="model-help" className="mt-1 text-sm">
-            Without an account, audits use {MODELS["deepseek-flash"].displayName}. Sign in to choose another model.
-          </p>
+          !compact && anonHelp
         ) : (
           // Hidden beside the compact form so its fields line up; still read as the select's description.
           <p id="model-help" className={`mt-1 text-sm text-ink-soft ${compact ? "lg:hidden" : ""}`}>
@@ -160,6 +164,7 @@ function Intake({ busy, compact, onStart, error, signedOut, anon, url, setUrl, m
           </p>
         )}
       </div>
+      {anon && compact && anonHelp}
       <div className="flex flex-wrap gap-2">
         <button type="submit" className="btn btn-ink" disabled={busy || liveOff}>
           Examine this site

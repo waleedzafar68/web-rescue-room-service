@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { ReactNode } from "react";
 import { getUserDetail, InputError, listGroups } from "@/lib/admin";
+import { ANON_USER_ID } from "@/lib/anonymous";
 import { listAuditLog } from "@/lib/audit-log";
 import { clerkDirectory } from "@/lib/clerk";
 import { getDb } from "@/lib/db";
@@ -80,7 +81,11 @@ export async function UserBody({ params }: { params: Promise<{ id: string }> }) 
         <h2 id="actions-h" className="sign text-2xl lg:col-span-2">
           Change this user
         </h2>
-        <UserGroupForm userId={user.id} groups={groups} groupId={user.groupId} />
+        {user.id === ANON_USER_ID ? (
+          <p>Group: {user.groupName}. This is the system user for audits without an account, so it cannot be moved.</p>
+        ) : (
+          <UserGroupForm userId={user.id} groups={groups} groupId={user.groupId} />
+        )}
         <UserStatusForm userId={user.id} status={user.status} />
       </section>
 
